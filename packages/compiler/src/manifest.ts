@@ -126,7 +126,21 @@ function dirname(path: string): string {
 
 /** Resolve a relative import specifier against the in-memory file map. */
 function resolveRelative(fromFile: string, specifier: string, files: ReadonlyMap<string, string>): string | null {
-  const base = normalizePath(`${dirname(fromFile)}/${specifier}`);
+  if (specifier.startsWith("/") || specifier.includes("\\")) return null;
+  const segments = dirname(fromFile) === "" ? [] : dirname(fromFile).split("/");
+  for (const part of specifier.split("/")) {
+    if (part === "" || part === ".") {
+      if (part === "") return null;
+      continue;
+    }
+    if (part === "..") {
+      if (segments.length === 0) return null; // escaping the app root never clamps
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  const base = segments.join("/");
   const candidates = [
     base,
     base.replace(/\.js$/, ".ts"),
@@ -1149,6 +1163,56 @@ class Extractor {
    * imported module would make the manifest describe a different app
    * than the one that registers at runtime.
    */
+
+  /**
+   * Traverse the complete static runtime import/re-export graph from
+   * the entry, including bindings the manifest never dereferences:
+   * ESM evaluates those modules too, so an unused import or barrel
+   * re-export with top-level side effects must enter validation.
+   * Type-only imports/exports are erased at runtime and excluded.
+   * Unresolved relative specifiers fail closed (EC009).
+   */
+  private loadImportGraph(entry: string): void {
+    const queue = [entry];
+    const visited = new Set<string>();
+    while (queue.length > 0) {
+      const file = queue.shift()!;
+      if (visited.has(file)) continue;
+      visited.add(file);
+      const mod = this.module(file);
+      if (!mod) continue;
+      for (const stmt of mod.source.statements) {
+        let specifier: string | undefined;
+        if (ts.isImportDeclaration(stmt)) {
+          const clause = stmt.importClause;
+          const typeOnly = clause?.isTypeOnly === true ||
+            (clause !== undefined && !clause.name &&
+              clause.namedBindings !== undefined && ts.isNamedImports(clause.namedBindings) &&
+              clause.namedBindings.elements.length > 0 &&
+              clause.namedBindings.elements.every((element) => element.isTypeOnly));
+          if (typeOnly) continue;
+          specifier = ts.isStringLiteral(stmt.moduleSpecifier)
+            ? stmt.moduleSpecifier.text : undefined;
+        } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier) {
+          if (stmt.isTypeOnly) continue;
+          specifier = ts.isStringLiteral(stmt.moduleSpecifier)
+            ? stmt.moduleSpecifier.text : undefined;
+        } else {
+          continue;
+        }
+        if (specifier === undefined || !specifier.startsWith(".")) continue;
+        const target = resolveRelative(file, specifier, this.files);
+        if (target === null) {
+          this.diag("EC009", file, stmt,
+            `relative import ${JSON.stringify(specifier)} does not resolve inside the provided sources`,
+            "include the module in files and keep imports inside the app root");
+          continue;
+        }
+        if (!visited.has(target)) queue.push(target);
+      }
+    }
+  }
+
   private validateReachableModules(entry: string): void {
     for (const mod of this.modules.values()) {
       for (const stmt of mod.source.statements) {
@@ -1334,6 +1398,7 @@ class Extractor {
       const result = this.resolveRouteElement(element, routesDeref.file, new Set());
       if (result !== FAIL) parsed.push(result);
     }
+    this.loadImportGraph(entry);
     this.validateReachableModules(entry);
     if (this.diagnostics.length > 0) return this.finish(null);
 

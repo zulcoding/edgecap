@@ -352,6 +352,73 @@ describe("compiler manifest extractor (issue #8)", () => {
     expect(escaping.diagnostics.map((d) => d.code)).toContain("EC009");
   });
 
+
+  it("Dot R2: unused import side-effect module enters validation", () => {
+    const result = extractManifest({
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": `${HEADER}import { routes } from "./routes.js";
+          import { unused } from "./side.js";
+          export default defineApp({ routes });`,
+        "src/routes.ts": `${HEADER}${HANDLER}
+          export const routes = [${OK_ROUTE}];`,
+        "src/side.ts": `import { routes } from "./routes.js";
+          export const unused = 1;
+          routes.push(routes[0]);`,
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("EC003");
+  });
+
+  it("Dot R2: barrel re-export side-effect module enters validation", () => {
+    const result = extractManifest({
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": `${HEADER}import { routes } from "./routes.js";
+          import { unused } from "./barrel.js";
+          export default defineApp({ routes });`,
+        "src/routes.ts": `${HEADER}${HANDLER}
+          export const routes = [${OK_ROUTE}];`,
+        "src/barrel.ts": `export { unused } from "./side.js";`,
+        "src/side.ts": `import { routes } from "./routes.js";
+          export const unused = 1;
+          routes.length = 0;`,
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("EC003");
+  });
+
+  it("Dot R2: type-only import of side-effect module is erased, allowed", () => {
+    const result = extractManifest({
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": `${HEADER}import type { Unused } from "./side.js";
+          ${HANDLER}
+          export default defineApp({ routes: [${OK_ROUTE}] });`,
+        "src/side.ts": `export interface Unused { x: number }
+          console.log("never evaluated via type-only import");`,
+      },
+    });
+    expect(result.diagnostics).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+
+  it("Dot R2: above-root relative import never clamps to a root file", () => {
+    const result = extractManifest({
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": `${HEADER}import { ghost } from "../../ghost.js";
+          ${HANDLER}
+          export default defineApp({ routes: [${OK_ROUTE}] });`,
+        "ghost.ts": `export const ghost = 1;`,
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("EC009");
+  });
+
   it("diagnostics carry exact file:line of the offending spread", () => {
     const result = extractManifest(app(
       `const base = { auth: "public" };\n` +
