@@ -275,6 +275,89 @@ describe("admin + inquiry wiring", () => {
   });
 });
 
+describe("admin save round-trip + locale preservation (Dot PR33 findings)", () => {
+  // Execute the shipped app.js field conversion, not a copy of it.
+  const fieldValue = new Function(
+    `${APP_JS.slice(0, APP_JS.indexOf("document."))}; return fieldValue;`,
+  )() as (name: string, value: string) => [string, unknown];
+  const field = (html: string, name: string): string | null =>
+    new RegExp(`name="${name}"[^>]*value="([^"]*)"`).exec(html)?.[1] ??
+    new RegExp(`value="([^"]*)"[^>]*name="${name}"`).exec(html)?.[1] ??
+    null;
+
+  it("no-op save retains exact sen: Rp1.500,50 stays priceMinor 150050", () => {
+    const html = renderAdminProduct({
+      locale: "id",
+      shopName: "S",
+      product: { ...product({ priceMinor: 150_050 }), status: "published" },
+      categories: [{ id: "c1", name: "Kopi" }],
+    });
+    expect(html).toContain('step="0.01"');
+    const price = field(html, "priceRupiah");
+    expect(price).toBe("1500.50");
+    expect(fieldValue("priceRupiah", price as string)).toEqual(["priceMinor", 150_050]);
+    // Whole-rupiah and sub-rupiah edges round-trip too.
+    for (const minor of [0, 1, 99, 100, 150_000_00, 999_999_999_99]) {
+      const page = renderAdminProduct({
+        locale: "id",
+        shopName: "S",
+        product: { ...product({ priceMinor: minor }), status: "draft" },
+      });
+      expect(fieldValue("priceRupiah", field(page, "priceRupiah") as string)).toEqual([
+        "priceMinor",
+        minor,
+      ]);
+    }
+  });
+
+  it("edit form carries existing mediaId; absent media stays absent", () => {
+    const withMedia = renderAdminProduct({
+      locale: "id",
+      shopName: "S",
+      product: { ...product({ mediaId: "m-42" }), status: "published" },
+    });
+    // PUT maps omitted mediaId -> null, so the hidden field is what
+    // keeps a stock/name-only save from clearing the image.
+    expect(withMedia).toContain('<input type="hidden" name="mediaId" value="m-42">');
+    expect(fieldValue("mediaId", field(withMedia, "mediaId") as string)).toEqual([
+      "mediaId",
+      "m-42",
+    ]);
+    const without = renderAdminProduct({
+      locale: "id",
+      shopName: "S",
+      product: { ...product({ mediaId: null }), status: "draft" },
+    });
+    expect(without).not.toContain('name="mediaId"');
+  });
+
+  it("en locale survives search submit, product links, and back/brand nav", () => {
+    const catalog = renderCatalog({ locale: "en", shopName: "S", products: [product()] });
+    expect(catalog).toContain('<input type="hidden" name="lang" value="en">');
+    expect(catalog.match(/href="\/products\/kopi-arabika\?lang=en"/g)).toHaveLength(2);
+    expect(catalog).toContain('<a class="brand" href="/?lang=en">');
+    const page = renderProduct({ locale: "en", shopName: "S", product: product() });
+    expect(page).toContain('<a href="/?lang=en">');
+    expect(renderNotFound({ locale: "en", shopName: "S" })).toContain('<a href="/?lang=en">');
+    const admin = renderAdminProduct({
+      locale: "en",
+      shopName: "S",
+      product: { ...product(), status: "draft" },
+    });
+    expect(admin).toContain('data-edgecap-redirect="/admin?lang=en"');
+  });
+
+  it("default id locale stays bare (no lang field, canonical links)", () => {
+    const catalog = renderCatalog({ locale: "id", shopName: "S", products: [product()] });
+    expect(catalog).not.toContain('name="lang"');
+    expect(catalog.match(/href="\/products\/kopi-arabika"/g)).toHaveLength(2);
+    expect(catalog).toContain('<a class="brand" href="/">');
+    expect(renderProduct({ locale: "id", shopName: "S", product: product() })).toContain(
+      '<a href="/">',
+    );
+  });
+});
+
 describe("LLMS.md drift", () => {
   it("API route summary equals the real contract descriptor", () => {
     const repo = {} as UmkmRepository;

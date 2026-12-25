@@ -47,6 +47,26 @@ export function formatIdr(priceMinor: number): string {
   return sen === 0 ? `Rp${grouped}` : `Rp${grouped},${String(sen).padStart(2, "0")}`;
 }
 
+/**
+ * Locale suffix for internal links/forms: default "id" stays bare
+ * (canonical URLs unchanged), any other locale is carried explicitly
+ * or navigation would silently reset the page language to id.
+ */
+function localeQuery(locale: Locale): string {
+  return locale === "id" ? "" : `?lang=${locale}`;
+}
+
+/**
+ * Exact admin price input value: rupiah with two sen digits, built
+ * from integer minor units (never float division) so a no-op save
+ * round-trips priceMinor exactly through app.js (round(value*100)).
+ * Flooring to whole rupiah here would destroy sen on any save.
+ */
+function priceInputValue(priceMinor: number): string {
+  const minor = Number.isFinite(priceMinor) && priceMinor > 0 ? Math.floor(priceMinor) : 0;
+  return `${Math.floor(minor / 100)}.${String(minor % 100).padStart(2, "0")}`;
+}
+
 export interface PageRoute {
   readonly method: "GET";
   readonly path: string;
@@ -96,7 +116,7 @@ function layout(input: {
     `<a class="skip" href="#main">${escapeHtml(t("skipToContent"))}</a>`,
     "<header>",
     `<nav aria-label="${escapeAttr(input.shopName)}">`,
-    `<a class="brand" href="/">${escapeHtml(input.shopName)}</a>`,
+    `<a class="brand" href="/${localeQuery(input.locale)}">${escapeHtml(input.shopName)}</a>`,
     `<a href="/?lang=id">ID</a> <a href="/?lang=en">EN</a>`,
     "</nav>",
     "</header>",
@@ -125,10 +145,10 @@ function productCard(locale: Locale, product: ProductRow): string {
     "<li>",
     "<article>",
     img,
-    `<h2><a href="/products/${slug}">${escapeHtml(product.name)}</a></h2>`,
+    `<h2><a href="/products/${slug}${localeQuery(locale)}">${escapeHtml(product.name)}</a></h2>`,
     `<p class="price">${escapeHtml(t("priceLabel"))}: ${formatIdr(product.priceMinor)}</p>`,
     `<p>${stock}</p>`,
-    `<p><a href="/products/${slug}">${escapeHtml(t("productDetail"))}: ${escapeHtml(product.name)}</a></p>`,
+    `<p><a href="/products/${slug}${localeQuery(locale)}">${escapeHtml(t("productDetail"))}: ${escapeHtml(product.name)}</a></p>`,
     "</article>",
     "</li>",
   ].join("\n");
@@ -209,6 +229,11 @@ export function renderCatalog(input: {
   const body = [
     `<h1>${escapeHtml(t("catalogHeading"))}</h1>`,
     '<form method="get" action="/" role="search">',
+    // GET submit rebuilds the query from fields only; without this
+    // hidden field an en search would land back on the id catalog.
+    ...(input.locale === "id"
+      ? []
+      : [`<input type="hidden" name="lang" value="${input.locale}">`]),
     `<label for="q">${escapeHtml(t("searchLabel"))}</label>`,
     `<input id="q" name="q" type="search" maxlength="80" value="${escapeAttr(input.query ?? "")}" placeholder="${escapeAttr(t("searchPlaceholder"))}">`,
     `<label for="categoryId">${escapeHtml(t("categoryLabel"))}</label>`,
@@ -234,7 +259,7 @@ export function renderProduct(input: {
       ? ""
       : `<img src="/media/${encodeURIComponent(p.mediaId)}" alt="${escapeAttr(p.name)}">`;
   const body = [
-    `<p><a href="/">${escapeHtml(t("backToCatalog"))}</a></p>`,
+    `<p><a href="/${localeQuery(input.locale)}">${escapeHtml(t("backToCatalog"))}</a></p>`,
     `<h1>${escapeHtml(p.name)}</h1>`,
     img,
     `<p class="price">${escapeHtml(t("priceLabel"))}: ${formatIdr(p.priceMinor)}</p>`,
@@ -290,7 +315,10 @@ const STATUS_KEYS: Readonly<Record<AdminProduct["status"], MessageKey>> = {
  * Owner admin edit form. Submits JSON PUT /api/admin/products/:id and
  * DELETE on the same path via /assets/app.js; the API enforces role +
  * owner predicate, so a guessed id is 404, never another owner's row.
- * Price input is whole rupiah; app.js converts to priceMinor sen.
+ * Price input is rupiah with sen (step 0.01, exact minor value);
+ * app.js converts to priceMinor sen. Existing mediaId rides as a
+ * hidden field: the PUT treats omitted mediaId as null, so leaving
+ * it out would clear the product image on any unrelated save.
  * Password login stays OFF by default (core auth): the notice is
  * rendered when the caller says login is disabled, never a password
  * form that would imply otherwise.
@@ -331,17 +359,20 @@ export function renderAdminProduct(input: {
     `<label for="admin-description">${escapeHtml(t("adminDescription"))}</label>`,
     `<textarea id="admin-description" name="description" maxlength="2000" rows="4">${escapeHtml(p.description)}</textarea>`,
     `<label for="admin-price">${escapeHtml(t("adminPrice"))}</label>`,
-    `<input id="admin-price" name="priceRupiah" type="number" required min="0" step="1" value="${Math.floor(p.priceMinor / 100)}">`,
+    `<input id="admin-price" name="priceRupiah" type="number" required min="0" step="0.01" value="${priceInputValue(p.priceMinor)}">`,
     `<label for="admin-stock">${escapeHtml(t("adminStock"))}</label>`,
     `<input id="admin-stock" name="stock" type="number" required min="0" step="1" value="${p.stock}">`,
     `<label for="admin-status">${escapeHtml(t("adminStatus"))}</label>`,
     `<select id="admin-status" name="status">${statusOptions}</select>`,
     `<label for="admin-category">${escapeHtml(t("adminCategory"))}</label>`,
     `<select id="admin-category" name="categoryId">${categoryOptions}</select>`,
+    ...(p.mediaId === null
+      ? []
+      : [`<input type="hidden" name="mediaId" value="${escapeAttr(p.mediaId)}">`]),
     `<button type="submit">${escapeHtml(t("adminSave"))}</button>`,
     '<p data-edgecap-status role="status"></p>',
     "</form>",
-    `<form data-edgecap-method="DELETE" data-edgecap-action="${escapeAttr(action)}" data-edgecap-redirect="/admin">`,
+    `<form data-edgecap-method="DELETE" data-edgecap-action="${escapeAttr(action)}" data-edgecap-redirect="/admin${localeQuery(input.locale)}">`,
     `<button type="submit">${escapeHtml(t("adminDelete"))}</button>`,
     '<p data-edgecap-status role="status"></p>',
     "</form>",
@@ -354,7 +385,7 @@ export function renderNotFound(input: { readonly locale: Locale; readonly shopNa
   const body = [
     `<h1>${escapeHtml(t("notFoundTitle"))}</h1>`,
     `<p>${escapeHtml(t("notFoundBody"))}</p>`,
-    `<p><a href="/">${escapeHtml(t("backToCatalog"))}</a></p>`,
+    `<p><a href="/${localeQuery(input.locale)}">${escapeHtml(t("backToCatalog"))}</a></p>`,
   ].join("\n");
   return layout({ locale: input.locale, title: t("notFoundTitle"), shopName: input.shopName, body });
 }
