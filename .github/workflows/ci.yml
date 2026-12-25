@@ -37,11 +37,11 @@ jobs:
           printf 'aws_access_key_id = AKIA%s\n' "SYNTHETIC0000000" > "$work/neg/fixture.txt"
           printf 'this is [not valid toml\n' > "$work/bad.toml"
           img=zricethezav/gitleaks:v8.24.3
-          docker run --rm -v "$work/clean:/scan:ro" -v "$PWD/.gitleaks.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42
-          rc_clean=$?
+          docker run --rm -v "$work/clean:/scan:ro" -v "$PWD/.gitleaks.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42 || rc_clean=$?
+          rc_clean=${rc_clean:-0}
           if [ "$rc_clean" -ne 0 ]; then echo "ERROR: clean fixture rc=$rc_clean, want 0" >&2; exit 1; fi
-          docker run --rm -v "$work/neg:/scan" -v "$PWD/.gitleaks.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42 --report-format json --report-path /scan/report.json
-          rc_neg=$?
+          docker run --rm -v "$work/neg:/scan" -v "$PWD/.gitleaks.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42 --report-format json --report-path /scan/report.json || rc_neg=$?
+          rc_neg=${rc_neg:-0}
           if [ "$rc_neg" -ne 42 ]; then echo "ERROR: synthetic fixture rc=$rc_neg, want exactly 42 (leak found); other codes are infra/config failure" >&2; exit 1; fi
           python3 - "$work/neg/report.json" <<'EOF'
           import json, sys
@@ -52,7 +52,7 @@ jobs:
           assert "aws" in row.get("RuleID", "").lower(), row.get("RuleID")
           print("OK: exactly 1 redacted finding, rule", row["RuleID"], "file", row["File"])
           EOF
-          docker run --rm -v "$work/clean:/scan:ro" -v "$work/bad.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42
-          rc_bad=$?
+          docker run --rm -v "$work/clean:/scan:ro" -v "$work/bad.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42 || rc_bad=$?
+          rc_bad=${rc_bad:-0}
           if [ "$rc_bad" -eq 0 ] || [ "$rc_bad" -eq 42 ]; then echo "ERROR: malformed config rc=$rc_bad must be a distinct infra failure" >&2; exit 1; fi
           echo "OK: clean=0 synthetic=42 malformed-config=$rc_bad (distinct)"
