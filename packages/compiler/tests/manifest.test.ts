@@ -266,16 +266,7 @@ describe("compiler manifest extractor (issue #8)", () => {
     }
   });
 
-  it("keeps __proto__ as an own schema shape key (no prototype pollution)", () => {
-    const result = extractManifest(app(
-      `export default defineApp({ routes: [route({ method: "POST", path: "/x",
-         auth: "session", cache: "none",
-         budget: { internal: 1, external: 0, maxBytes: 512 },
-         input: { body: s.obj({ ["__proto__"]: s.str({ max: 8 }) }) },
-         output: s.obj({ ok: s.bool() }), handler })] });`,
-    ));
-    // Computed key is EC002 fail-closed; the literal-key form must round-trip.
-    expect(result.ok).toBe(false);
+  it("rejects __proto__ literal keys (prototype-setting JS semantics)", () => {
     const literal = extractManifest(app(
       `export default defineApp({ routes: [route({ method: "POST", path: "/x",
          auth: "session", cache: "none",
@@ -283,9 +274,82 @@ describe("compiler manifest extractor (issue #8)", () => {
          input: { body: s.obj({ "__proto__": s.str({ max: 8 }) }) },
          output: s.obj({ ok: s.bool() }), handler })] });`,
     ));
-    expect(literal.ok).toBe(true);
-    expect(literal.manifestJson).toContain('"__proto__"');
+    expect(literal.ok).toBe(false);
+    expect(literal.diagnostics.map((d) => d.code)).toContain("EC002");
     expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  });
+
+  it("Dot R1: conditional defineApp registration is EC003", () => {
+    const result = extractManifest(app(
+      `const enabled = true;
+       export const app = enabled ? defineApp({ routes: [${OK_ROUTE}] }) : null;`,
+    ));
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("EC003");
+  });
+
+  it("Dot R1: imported const routes mutated after declaration is EC003", () => {
+    const result = extractManifest({
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": `${HEADER}import { routes } from "./routes.js";
+          export default defineApp({ routes });`,
+        "src/routes.ts": `${HEADER}${HANDLER}
+          export const routes = [${OK_ROUTE}];
+          routes.push(${OK_ROUTE});`,
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("EC003");
+  });
+
+  it("Dot R1: top-level side effect in imported module is EC003", () => {
+    const result = extractManifest({
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": `${HEADER}import { list } from "./r.js";
+          export default defineApp({ routes: [list] });`,
+        "src/r.ts": `${HEADER}${HANDLER}
+          console.log("boot");
+          export const list = ${OK_ROUTE};`,
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("EC003");
+  });
+
+  it("Dot R1: namespace handler must be callable", () => {
+    const result = extractManifest({
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": `${HEADER}import * as handlers from "./h.js";
+          export default defineApp({ routes: [route({ method: "GET", path: "/x",
+            auth: "public", cache: "none",
+            budget: { internal: 1, external: 0, maxBytes: 512 },
+            input: {}, output: s.obj({ ok: s.bool() }), handler: handlers.notFn })] });`,
+        "src/h.ts": `export const notFn = 42;`,
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("EC009");
+  });
+
+  it("Dot R1: duplicate normalized / escaping source paths are EC009", () => {
+    const duplicate = extractManifest({
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": `${HEADER}${HANDLER}export default defineApp({ routes: [${OK_ROUTE}] });`,
+        "./src/app.ts": `${HEADER}export default defineApp({ routes: [] });`,
+      },
+    });
+    expect(duplicate.ok).toBe(false);
+    expect(duplicate.diagnostics.map((d) => d.code)).toContain("EC009");
+    const escaping = extractManifest({
+      entry: "../app.ts",
+      files: { "../app.ts": `${HEADER}export default defineApp({ routes: [] });` },
+    });
+    expect(escaping.ok).toBe(false);
+    expect(escaping.diagnostics.map((d) => d.code)).toContain("EC009");
   });
 
   it("diagnostics carry exact file:line of the offending spread", () => {

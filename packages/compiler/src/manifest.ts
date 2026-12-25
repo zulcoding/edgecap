@@ -561,6 +561,11 @@ class Extractor {
             "shorthand default value in a static contract object",
             "assign the static value explicitly");
         }
+        if (prop.name.text === "__proto__") {
+          return this.diag("EC002", file, prop,
+            "\"__proto__\" literal key has prototype-setting JS semantics, not an own field",
+            "rename the field; __proto__ cannot round-trip through the contract");
+        }
         if (props.has(prop.name.text)) {
           return this.diag("EC002", file, prop, `duplicate key "${prop.name.text}"`,
             "keep exactly one value per key");
@@ -579,6 +584,11 @@ class Extractor {
           "use a literal field name");
       }
       const key = prop.name.text;
+      if (key === "__proto__") {
+        return this.diag("EC002", file, prop,
+          "\"__proto__\" literal key has prototype-setting JS semantics, not an own field",
+          "rename the field; __proto__ cannot round-trip through the contract");
+      }
       if (props.has(key)) {
         return this.diag("EC002", file, prop, `duplicate key "${key}"`,
           "keep exactly one value per key");
@@ -840,15 +850,18 @@ class Extractor {
           "point the handler at a real function declaration");
       }
       seen.add(seenKey);
+      const binding = this.modules.get(file)?.imports.get(node.text);
       const resolved = this.resolveLocal(file, node.text, stack, { file, node });
       if (resolved === FAIL) return FAIL;
-      if ("fn" in resolved) return { file: resolved.file, name: resolved.fn };
+      if ("fn" in resolved) {
+        return binding?.kind === "local"
+          ? { file: binding.file, name: binding.exportName }
+          : { file: resolved.file, name: resolved.fn };
+      }
       if (ts.isArrowFunction(resolved.expr) || ts.isFunctionExpression(resolved.expr)) {
-        const binding = this.modules.get(file)?.imports.get(node.text);
-        return {
-          file: resolved.file,
-          name: binding?.kind === "local" ? binding.exportName : node.text,
-        };
+        return binding?.kind === "local"
+          ? { file: binding.file, name: binding.exportName }
+          : { file: resolved.file, name: node.text };
       }
       if (ts.isIdentifier(resolved.expr)) {
         return this.resolveHandler(resolved.expr, resolved.file, stack, seen);
@@ -859,7 +872,19 @@ class Extractor {
       if (binding?.kind === "local-namespace") {
         const resolved = this.resolveExport(binding.file, node.name.text, stack, { file, node });
         if (resolved === FAIL) return FAIL;
-        return { file: resolved.file, name: node.name.text };
+        const callable = "fn" in resolved ||
+          ts.isArrowFunction(resolved.expr) || ts.isFunctionExpression(resolved.expr) ||
+          ts.isIdentifier(resolved.expr);
+        if (!callable) {
+          return this.diag("EC009", file, node,
+            `handler "${node.name.text}" exported by ${binding.file} is not a function`,
+            "point the handler at a function declaration or const arrow export");
+        }
+        if (!("fn" in resolved) && ts.isIdentifier(resolved.expr)) {
+          const inner = this.resolveHandler(resolved.expr, resolved.file, stack, seen);
+          if (inner === FAIL) return FAIL;
+        }
+        return { file: binding.file, name: node.name.text };
       }
     }
     const derefed = this.deref(node, file, stack);
@@ -1117,25 +1142,136 @@ class Extractor {
       "register routes statically in the defineApp routes array; loops/conditionals/maps are dynamic registration");
   }
 
+  /**
+   * Static-fidelity guard: every reachable contract module must be
+   * side-effect-free at top level. A const routes array mutated after
+   * declaration, a top-level push/call/loop, or a defineApp in an
+   * imported module would make the manifest describe a different app
+   * than the one that registers at runtime.
+   */
+  private validateReachableModules(entry: string): void {
+    for (const mod of this.modules.values()) {
+      for (const stmt of mod.source.statements) {
+        if (ts.isImportDeclaration(stmt)) {
+          if (!stmt.importClause) {
+            this.diag("EC003", mod.file, stmt,
+              "side-effect import in a reachable contract module",
+              "remove the side-effect import; contract modules must be pure declarations");
+          }
+          continue;
+        }
+        if (ts.isFunctionDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) ||
+            ts.isTypeAliasDeclaration(stmt) || ts.isExportDeclaration(stmt)) {
+          continue;
+        }
+        if (ts.isVariableStatement(stmt)) {
+          if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) {
+            this.diag("EC003", mod.file, stmt,
+              "top-level let/var in a reachable contract module (mutable registration state)",
+              "use const declarations only in contract modules");
+            continue;
+          }
+          for (const decl of stmt.declarationList.declarations) {
+            if (decl.initializer) this.validateStaticInitializer(decl.initializer, mod.file, entry);
+          }
+          continue;
+        }
+        if (ts.isExportAssignment(stmt)) {
+          this.validateStaticInitializer(stmt.expression, mod.file, entry);
+          continue;
+        }
+        this.diag("EC003", mod.file, stmt,
+          `top-level ${ts.SyntaxKind[stmt.kind]} in a reachable contract module (side effect / dynamic registration)`,
+          "contract modules may only import, declare consts/functions/types, and export; move side effects into handlers");
+      }
+    }
+  }
+
+  private validateStaticInitializer(node: ts.Node, file: string, entry: string): void {
+    const walk = (current: ts.Node): void => {
+      if (ts.isArrowFunction(current) || ts.isFunctionExpression(current) ||
+          ts.isFunctionDeclaration(current) || ts.isMethodDeclaration(current)) {
+        return;
+      }
+      if (ts.isCallExpression(current)) {
+        const callee = this.contractCallee(current, file);
+        const schemaKind = this.schemaKindOf(current, file) ??
+          this.namespaceSchemaKindOf(current, file);
+        if (callee === "defineApp" && file !== entry) {
+          this.diag("EC003", file, current,
+            "defineApp(...) in an imported module (only the entry registers the app)",
+            "register the single app in the entry module");
+        } else if (callee === null && schemaKind === null) {
+          this.diag("EC003", file, current,
+            "top-level call in a reachable contract module (possible mutation of static contract state)",
+            "top-level initializers may only call route/s/defineApp from @edgecap/contract; move other calls into handlers");
+        }
+      }
+      if (ts.isTaggedTemplateExpression(current)) {
+        const tag = current.tag;
+        const binding = ts.isIdentifier(tag)
+          ? this.modules.get(file)?.imports.get(tag.text)
+          : undefined;
+        if (!(binding?.kind === "contract" && binding.name === "sql")) {
+          this.diag("EC003", file, current,
+            "top-level tagged template in a reachable contract module",
+            "only the contract sql tag is allowed at top level");
+        }
+      }
+      if (ts.isBinaryExpression(current) &&
+          current.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          current.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+        this.diag("EC003", file, current,
+          "top-level assignment/mutation in a reachable contract module",
+          "contract state is immutable const declarations; never mutate routes/schemas after declaration");
+      }
+      if ((ts.isPrefixUnaryExpression(current) || ts.isPostfixUnaryExpression(current)) &&
+          (current.operator === ts.SyntaxKind.PlusPlusToken ||
+           current.operator === ts.SyntaxKind.MinusMinusToken)) {
+        this.diag("EC003", file, current,
+          "top-level update expression in a reachable contract module",
+          "contract state is immutable const declarations");
+      }
+      if (ts.isDeleteExpression(current) || ts.isAwaitExpression(current) ||
+          ts.isYieldExpression(current) || ts.isNewExpression(current) ||
+          ts.isClassExpression(current)) {
+        this.diag("EC003", file, current,
+          `top-level ${ts.SyntaxKind[current.kind]} in a reachable contract module`,
+          "top-level initializers must be static contract declarations");
+      }
+      current.forEachChild(walk);
+    };
+    walk(node);
+  }
+
   extract(entry: string): ExtractResult {
     const entryMod = this.load(entry);
     if (!entryMod || this.diagnostics.length > 0) return this.finish(null);
 
-    // Exactly one defineApp call, at top level of the entry module.
-    const defineAppCalls: { call: ts.CallExpression; topLevel: boolean }[] = [];
-    const visit = (node: ts.Node, topLevel: boolean): void => {
+    // Exactly one defineApp call, as a direct top-level initializer or
+    // export. Conditional/loop/function-wrapped registration would make
+    // the manifest claim an app that may never register at runtime.
+    const defineAppCalls: ts.CallExpression[] = [];
+    const directCalls = new Set<ts.Node>();
+    const visit = (node: ts.Node): void => {
       if (ts.isCallExpression(node) && this.contractCallee(node, entry) === "defineApp") {
-        defineAppCalls.push({ call: node, topLevel });
+        defineAppCalls.push(node);
       }
-      node.forEachChild((child) => visit(child, false));
+      node.forEachChild(visit);
     };
     for (const stmt of entryMod.source.statements) {
-      if (ts.isExpressionStatement(stmt)) {
-        this.diag("EC003", entry, stmt,
-          "top-level statement in the app entry module (dynamic registration/side effect)",
-          "the entry module only imports, declares const routes, and exports defineApp({ routes })");
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (decl.initializer && ts.isCallExpression(decl.initializer) &&
+              this.contractCallee(decl.initializer, entry) === "defineApp") {
+            directCalls.add(decl.initializer);
+          }
+        }
+      } else if (ts.isExportAssignment(stmt) && ts.isCallExpression(stmt.expression) &&
+          this.contractCallee(stmt.expression, entry) === "defineApp") {
+        directCalls.add(stmt.expression);
       }
-      visit(stmt, true);
+      visit(stmt);
     }
     if (defineAppCalls.length !== 1) {
       this.diag("EC003", entry, entryMod.source,
@@ -1143,22 +1279,11 @@ class Extractor {
         "export a single defineApp({ routes: [...] }) from the entry module");
       return this.finish(null);
     }
-    const { call } = defineAppCalls[0]!;
-    // The call must be a top-level initializer / export, not nested in a
-    // function, conditional, or loop.
-    let nested = false;
-    const findParent = (node: ts.Node, insideFunction: boolean): void => {
-      if (node === call && insideFunction) nested = true;
-      const childInside = insideFunction ||
-        ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) ||
-        ts.isFunctionExpression(node) || ts.isMethodDeclaration(node);
-      node.forEachChild((child) => findParent(child, childInside));
-    };
-    findParent(entryMod.source, false);
-    if (nested) {
+    const call = defineAppCalls[0]!;
+    if (!directCalls.has(call)) {
       this.diag("EC003", entry, call,
-        "defineApp(...) nested inside a function is dynamic registration",
-        "call defineApp once at the top level of the entry module");
+        "defineApp(...) must be a direct top-level initializer/export, not conditional, loop, or function-wrapped registration",
+        "write export default defineApp({ routes: [...] }) or const app = defineApp({ routes: [...] }) at the top level");
       return this.finish(null);
     }
     if (call.arguments.length !== 1) {
@@ -1209,6 +1334,7 @@ class Extractor {
       const result = this.resolveRouteElement(element, routesDeref.file, new Set());
       if (result !== FAIL) parsed.push(result);
     }
+    this.validateReachableModules(entry);
     if (this.diagnostics.length > 0) return this.finish(null);
 
     // Duplicate + param-shape conflicts.
@@ -1281,10 +1407,54 @@ export function stableStringify(value: unknown): string {
  * manifest. Shuffling route order, object key order, or the file map
  * yields byte-identical `manifestJson` and the same `sha256`.
  */
+/** Strict source-path normalization: no absolute, escaping, or ambiguous keys. */
+function strictNormalizePath(path: string): string | null {
+  if (path.length === 0 || path.startsWith("/") || path.startsWith("\\") ||
+      /^[A-Za-z]:/.test(path) || path.includes("\\")) {
+    return null;
+  }
+  const out: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "") return null;
+    if (part === ".") continue;
+    if (part === "..") {
+      if (out.length === 0) return null;
+      out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return out.length === 0 ? null : out.join("/");
+}
+
 export function extractManifest(input: ExtractInput): ExtractResult {
   const files = new Map<string, string>();
+  const diagnostics: CompilerDiagnostic[] = [];
+  const reject = (file: string, message: string): void => {
+    diagnostics.push({
+      code: "EC009", severity: "error", file, line: 1, column: 1, message,
+      fix: "key sources by unique posix relative paths inside the app root, e.g. \"src/app.ts\"",
+    });
+  };
   for (const [path, text] of Object.entries(input.files)) {
-    files.set(normalizePath(path), text);
+    const normalized = strictNormalizePath(path);
+    if (normalized === null) {
+      reject(path, `source path ${JSON.stringify(path)} is absolute, escaping, or ambiguous`);
+      continue;
+    }
+    if (files.has(normalized)) {
+      reject(normalized,
+        `duplicate source path after normalization: ${JSON.stringify(path)} collides with an earlier key for "${normalized}"`);
+      continue;
+    }
+    files.set(normalized, text);
   }
-  return new Extractor(files).extract(normalizePath(input.entry));
+  const entry = strictNormalizePath(input.entry);
+  if (entry === null) {
+    reject(input.entry, `entry path ${JSON.stringify(input.entry)} is absolute, escaping, or ambiguous`);
+  }
+  if (diagnostics.length > 0 || entry === null) {
+    return { ok: false, diagnostics };
+  }
+  return new Extractor(files).extract(entry);
 }
