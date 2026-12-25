@@ -67,6 +67,9 @@ export interface CategoryOption {
   readonly name: string;
 }
 
+// Meta CSP cannot carry frame-ancestors (ignored there per spec);
+// the worker/deploy slice must also emit this policy, including
+// frame-ancestors 'none', as an HTTP response header.
 const CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; " +
   "base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -188,10 +191,21 @@ export function renderCatalog(input: {
     input.products.length === 0
       ? `<p>${escapeHtml(t("noResults"))}</p>`
       : `<ul class="grid">\n${input.products.map((p) => productCard(input.locale, p)).join("\n")}\n</ul>`;
+  // Next-page link preserves the active search/filter/locale, or
+  // page 2 would silently paginate the unfiltered catalog in id.
+  const nextParams = new URLSearchParams();
+  if (input.query !== undefined && input.query.length > 0) nextParams.set("q", input.query);
+  if (input.categoryId !== undefined && input.categoryId.length > 0) {
+    nextParams.set("categoryId", input.categoryId);
+  }
+  if (input.locale !== "id") nextParams.set("lang", input.locale);
+  if (input.nextCursor !== null && input.nextCursor !== undefined) {
+    nextParams.set("cursor", input.nextCursor);
+  }
   const next =
     input.nextCursor === null || input.nextCursor === undefined
       ? ""
-      : `<nav aria-label="${escapeAttr(t("pageLabel"))}"><a rel="next" href="/?cursor=${encodeURIComponent(input.nextCursor)}">${escapeHtml(t("nextPage"))}</a></nav>`;
+      : `<nav aria-label="${escapeAttr(t("pageLabel"))}"><a rel="next" href="/?${escapeAttr(nextParams.toString())}">${escapeHtml(t("nextPage"))}</a></nav>`;
   const body = [
     `<h1>${escapeHtml(t("catalogHeading"))}</h1>`,
     '<form method="get" action="/" role="search">',
@@ -327,7 +341,7 @@ export function renderAdminProduct(input: {
     `<button type="submit">${escapeHtml(t("adminSave"))}</button>`,
     '<p data-edgecap-status role="status"></p>',
     "</form>",
-    `<form data-edgecap-method="DELETE" data-edgecap-action="${escapeAttr(action)}">`,
+    `<form data-edgecap-method="DELETE" data-edgecap-action="${escapeAttr(action)}" data-edgecap-redirect="/admin">`,
     `<button type="submit">${escapeHtml(t("adminDelete"))}</button>`,
     '<p data-edgecap-status role="status"></p>',
     "</form>",

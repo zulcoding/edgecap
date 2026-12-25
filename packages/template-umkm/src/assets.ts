@@ -66,7 +66,9 @@ document.querySelectorAll("form[data-edgecap-method]").forEach(function (form) {
     }
     fetch(action, init).then(function (res) {
       if (status) status.textContent = res.ok ? "OK" : "Error " + res.status;
-      if (res.ok && method !== "POST") window.location.reload();
+      var redirect = form.getAttribute("data-edgecap-redirect");
+      if (res.ok && redirect) window.location.assign(redirect);
+      else if (res.ok && method !== "POST") window.location.reload();
       if (res.ok && method === "POST") form.reset();
     }).catch(function () {
       if (status) status.textContent = "Network error";

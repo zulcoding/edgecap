@@ -162,6 +162,18 @@ describe("pagination bounds", () => {
     });
     expect(withNext).toContain('rel="next"');
     expect(withNext).toContain("cursor=1700000000000%3Ap1");
+    const filtered = renderCatalog({
+      locale: "en",
+      shopName: "S",
+      products: [product()],
+      query: "kopi & teh",
+      categoryId: "c1",
+      nextCursor: "1700000000000:p1",
+    });
+    expect(filtered).toContain("q=kopi+%26+teh");
+    expect(filtered).toContain("categoryId=c1");
+    expect(filtered).toContain("lang=en");
+    expect(filtered).toContain("cursor=1700000000000%3Ap1");
     const without = renderCatalog({ locale: "id", shopName: "S", products: [product()] });
     expect(without).not.toContain('rel="next"');
   });
@@ -190,6 +202,7 @@ describe("admin + inquiry wiring", () => {
     expect(html).toContain('data-edgecap-method="PUT"');
     expect(html).toContain('data-edgecap-action="/api/admin/products/p%2F1%20x"');
     expect(html).toContain('data-edgecap-method="DELETE"');
+    expect(html).toContain('data-edgecap-redirect="/admin"');
     expect(html).toContain("Login kata sandi nonaktif");
     expect(html).not.toContain('type="password"');
     const enabled = renderAdminProduct({
