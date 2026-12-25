@@ -5,8 +5,7 @@
  * config snapshot plus account usage declared by the caller. This module
  * never reads files, never executes config code, and never calls the
  * Cloudflare network. The SQL EXPLAIN gate EC104/EC105 lives in
- * ./explain.ts (issue #5); AST/source rules (EC101-EC103, EC106,
- * EC109-EC111, EC201-EC204) are a later slice (#4).
+ * ./explain.ts (issue #5); AST/source rules live in ./ast.ts (#4).
  *
  * Rule registry reconciliation: EC205 was an early duplicate ID for the
  * Workers Cache + assets trap. It is retired as an alias of EC107 and is
@@ -23,6 +22,17 @@ export const FREE_CPU_MS_LIMIT = 10;
 
 export type DiagnosticSeverity = "error" | "warning";
 export type DiagnosticCode =
+  | "EC101"
+  | "EC102"
+  | "EC103"
+  | "EC106"
+  | "EC109"
+  | "EC110"
+  | "EC111"
+  | "EC201"
+  | "EC202"
+  | "EC203"
+  | "EC204"
   | "EC104"
   | "EC105"
   | "EC107"
@@ -39,6 +49,10 @@ export interface Diagnostic {
   message: string;
   /** Concrete replacement/fix, safe to show to a non-dev builder or an AI. */
   fix: string;
+  /** Source rules (#4) only: file of the diagnostic. */
+  file?: string;
+  line?: number;
+  column?: number;
 }
 
 export interface RuleInfo {
@@ -50,6 +64,17 @@ export interface RuleInfo {
 }
 
 export const RULES: readonly RuleInfo[] = [
+  { code: "EC101", severity: "error", title: "Auth/mutating route with public cache (nonsuppressible)", aliases: [] },
+  { code: "EC102", severity: "error", title: "Raw unbounded request body read", aliases: [] },
+  { code: "EC103", severity: "error", title: "SQL string interpolation/concatenation", aliases: [] },
+  { code: "EC106", severity: "error", title: "N+1 I/O inside loop/map (incl. 2-hop helper)", aliases: [] },
+  { code: "EC109", severity: "error", title: "KV session write or KV write in GET/auth route (1k writes/day)", aliases: [] },
+  { code: "EC110", severity: "error", title: "Safe-mode reject: any/suppression/dynamic/unproven import or raw bypass", aliases: [] },
+  { code: "EC111", severity: "error", title: "Body/upload cap over Free limits (JSON 64KiB, upload 512KiB)", aliases: [] },
+  { code: "EC201", severity: "warning", title: "Public GET without cache policy burns Worker quota", aliases: [] },
+  { code: "EC202", severity: "warning", title: "External fetch UNPROVEN vs 50 subrequest limit / redirects", aliases: [] },
+  { code: "EC203", severity: "warning", title: "KV write against 1,000/day Free limit", aliases: [] },
+  { code: "EC204", severity: "warning", title: "Declared budget over Free subrequest limits (50 external / 1000 internal)", aliases: [] },
   {
     code: "EC104",
     severity: "error",
@@ -515,3 +540,5 @@ export function formatCheckResult(result: CheckResult): string {
 
 /** SQL EXPLAIN gate EC104/EC105 (issue #5); see ./explain.ts. */
 export * from "./explain.js";
+/** TS AST/source rules EC101-EC111/EC201-EC204 (issue #4); see ./ast.ts. */
+export * from "./ast.js";
