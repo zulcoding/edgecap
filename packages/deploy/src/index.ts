@@ -1,2 +1,1225 @@
-/** @edgecap/deploy — pre-alpha stub. No features yet; see docs/PRD.md and issue tracker. */
+/**
+ * @edgecap/deploy — deploy state machine + Cloudflare REST boundary (issue #15).
+ *
+ * Pure, offline, mocked: this module never calls the Cloudflare network,
+ * never reads credentials from disk, and never builds app code. The deployer
+ * is a trusted REST client over a verified immutable manifest only
+ * (Dot R4 amendment 3). A real REST adapter is a later, separately approved
+ * slice (#16 Temporary, #17 OAuth/token); here the client is an interface
+ * exercised exclusively through mocks in tests.
+ *
+ * Safety invariants (Dot R4 amendments 2 + C, issue #15 AC):
+ * - Tenant fence: once an account id is bound to a deployment record, every
+ *   event/step carrying a different account id is refused. Resource identity
+ *   is by actual id (D1 UUID, worker version id), never by name/prefix
+ *   alone; names must still carry the `bpai-` prefix for this app slug, and
+ *   non-`bpai-` resources are refused.
+ * - No duplicate D1: provisioning lists first and adopts the existing
+ *   `bpai-<slug>-db`; creation uses a deterministic idempotency key.
+ * - Unknown outcome: a non-idempotent step whose result is unknown is
+ *   reconciled by reading actual state before any retry. Blind retry of a
+ *   possibly-applied write never happens; a redo reuses the same
+ *   idempotency key.
+ * - AUTH_EXPIRED (401) parks the deployment in `auth_expired` with its
+ *   resume state; re-auth resumes without orphaning resources.
+ * - Rollback is Worker-version rollback ONLY, on top of forward-compatible
+ *   expand migrations. There is deliberately no client method for D1 Time
+ *   Travel restore, remote DB push/import, or destructive schema change:
+ *   automatic DB restore is impossible by construction, not by convention.
+ * - Paid-plan refusal: a non-free account plan is refused outright (no
+ *   upsell), and creating an 11th D1 database on a free account is refused
+ *   before any write.
+ * - Logs are scrubbed: secret values and bearer/token-shaped strings never
+ *   reach the log sink; the manifest carries secret NAMES only.
+ */
+import { createHash } from "node:crypto";
+
 export const PACKAGE_NAME = "@edgecap/deploy" as const;
+
+/** Cloudflare Free plan: at most 10 D1 databases per account. */
+export const FREE_D1_DATABASE_LIMIT = 10;
+/** Every resource this deployer may touch carries this prefix. */
+export const RESOURCE_PREFIX = "bpai-" as const;
+
+/* ------------------------------------------------------------------ */
+/* Errors                                                              */
+/* ------------------------------------------------------------------ */
+
+export type DeployErrorCode =
+  | "ILLEGAL_TRANSITION"
+  | "WRONG_ACCOUNT"
+  | "MANIFEST_MISMATCH"
+  | "MANIFEST_INVALID"
+  | "RESOURCE_FENCE"
+  | "LEASE_HELD"
+  | "CONCURRENT_WRITE"
+  | "PAID_PLAN_REFUSED"
+  | "D1_LIMIT_REFUSED"
+  | "AUTH_EXPIRED"
+  | "UNKNOWN_OUTCOME"
+  | "NO_ROLLBACK_TARGET"
+  | "RECORD_INVALID";
+
+export class DeployError extends Error {
+  readonly code: DeployErrorCode;
+  constructor(code: DeployErrorCode, message: string) {
+    super(message);
+    this.name = "DeployError";
+    this.code = code;
+  }
+}
+
+/** Error shape a Cloudflare REST adapter must throw; mocks throw this too. */
+export class CfApiError extends Error {
+  readonly status: number;
+  readonly cfCode: string;
+  /** True when the request may have been applied but the reply was lost. */
+  readonly outcomeUnknown: boolean;
+  constructor(status: number, cfCode: string, message: string, outcomeUnknown = false) {
+    super(message);
+    this.name = "CfApiError";
+    this.status = status;
+    this.cfCode = cfCode;
+    this.outcomeUnknown = outcomeUnknown;
+  }
+  get isAuthExpired(): boolean {
+    return this.status === 401 || this.cfCode === "AUTH_EXPIRED";
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Immutable deploy manifest                                           */
+/* ------------------------------------------------------------------ */
+
+export interface ManifestMigration {
+  id: string;
+  /** sha256 hex of the migration SQL; SQL itself never travels in logs. */
+  sqlSha256: string;
+  /**
+   * Forward-compatible expand only. Contract/destructive phases are not
+   * representable in v1, so Worker rollback always lands on a schema the
+   * previous version can read.
+   */
+  phase: "expand";
+}
+
+export interface ManifestBinding {
+  binding: string;
+  /** D1 database name (must be `bpai-<slug>-db`) for kind "d1". */
+  databaseName?: string;
+  kind: "d1" | "assets" | "var" | "secret";
+  /** For kind "secret"/"var": the NAME only. Values never enter a manifest. */
+  name?: string;
+}
+
+export interface DeployManifestInput {
+  appSlug: string;
+  /** sha256 hex of the exact worker bundle bytes. */
+  bundleSha256: string;
+  /** sha256 hex of the static-assets manifest, when the app ships assets. */
+  assetsSha256?: string;
+  compatibilityDate: string;
+  migrations: readonly ManifestMigration[];
+  bindings: readonly ManifestBinding[];
+}
+
+export interface DeployManifest extends DeployManifestInput {
+  workerName: string;
+  databaseName: string;
+  /** sha256 of the canonical manifest JSON; the pinned deploy identity. */
+  digest: string;
+}
+
+const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+export const workerNameFor = (appSlug: string): string => `${RESOURCE_PREFIX}${appSlug}`;
+export const databaseNameFor = (appSlug: string): string => `${RESOURCE_PREFIX}${appSlug}-db`;
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+export const sha256Hex = (text: string): string =>
+  createHash("sha256").update(text, "utf8").digest("hex");
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const v of Object.values(value as Record<string, unknown>)) deepFreeze(v);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function manifestInvalid(message: string): never {
+  throw new DeployError("MANIFEST_INVALID", message);
+}
+
+/**
+ * Validate + pin a deploy manifest. The returned object is deep-frozen;
+ * `digest` covers bundle, assets, migrations and bindings, so deploying a
+ * different artifact under an approved digest is impossible without
+ * detection. Secret/var bindings carry names only — an input smuggling a
+ * `value` field is rejected, not silently dropped.
+ */
+export function createDeployManifest(input: DeployManifestInput): DeployManifest {
+  if (!SLUG_RE.test(input.appSlug)) manifestInvalid(`invalid app slug: ${input.appSlug}`);
+  if (!SHA256_RE.test(input.bundleSha256)) manifestInvalid("bundleSha256 must be sha256 hex");
+  if (input.assetsSha256 !== undefined && !SHA256_RE.test(input.assetsSha256)) {
+    manifestInvalid("assetsSha256 must be sha256 hex");
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.compatibilityDate)) {
+    manifestInvalid("compatibilityDate must be YYYY-MM-DD");
+  }
+  const seenMigrations = new Set<string>();
+  for (const m of input.migrations) {
+    if (!m.id || seenMigrations.has(m.id)) manifestInvalid(`duplicate/empty migration id: ${m.id}`);
+    seenMigrations.add(m.id);
+    if (!SHA256_RE.test(m.sqlSha256)) manifestInvalid(`migration ${m.id}: sqlSha256 must be sha256 hex`);
+    if (m.phase !== "expand") {
+      manifestInvalid(`migration ${m.id}: only forward-compatible expand migrations may deploy`);
+    }
+  }
+  const databaseName = databaseNameFor(input.appSlug);
+  let d1Count = 0;
+  for (const b of input.bindings) {
+    const extra = Object.keys(b).filter(
+      (k) => !["binding", "databaseName", "kind", "name"].includes(k),
+    );
+    if (extra.length > 0) {
+      manifestInvalid(`binding ${b.binding}: unexpected fields ${extra.join(",")} (values never enter a manifest)`);
+    }
+    if (b.kind === "d1") {
+      d1Count += 1;
+      if (b.databaseName !== databaseName) {
+        manifestInvalid(`d1 binding must target ${databaseName}, got ${b.databaseName ?? "(none)"}`);
+      }
+    }
+    if ((b.kind === "secret" || b.kind === "var") && !b.name) {
+      manifestInvalid(`${b.kind} binding ${b.binding} needs a name`);
+    }
+  }
+  if (d1Count > 1) manifestInvalid("v1 is exactly one D1 database per app");
+
+  const body = {
+    appSlug: input.appSlug,
+    assetsSha256: input.assetsSha256,
+    bindings: [...input.bindings],
+    bundleSha256: input.bundleSha256,
+    compatibilityDate: input.compatibilityDate,
+    databaseName,
+    migrations: [...input.migrations],
+    workerName: workerNameFor(input.appSlug),
+  };
+  const digest = sha256Hex(canonicalJson(body));
+  return deepFreeze({
+    ...input,
+    migrations: [...input.migrations],
+    bindings: [...input.bindings],
+    workerName: body.workerName,
+    databaseName,
+    digest,
+  });
+}
+
+/** Recompute and compare; a tampered or swapped manifest fails closed. */
+export function verifyDeployManifest(manifest: DeployManifest): boolean {
+  try {
+    const rebuilt = createDeployManifest({
+      appSlug: manifest.appSlug,
+      bundleSha256: manifest.bundleSha256,
+      ...(manifest.assetsSha256 !== undefined ? { assetsSha256: manifest.assetsSha256 } : {}),
+      compatibilityDate: manifest.compatibilityDate,
+      migrations: manifest.migrations,
+      bindings: manifest.bindings,
+    });
+    return rebuilt.digest === manifest.digest && rebuilt.workerName === manifest.workerName;
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* State machine                                                       */
+/* ------------------------------------------------------------------ */
+
+export type DeployState =
+  | "draft"
+  | "checking"
+  | "preview_temp"
+  | "claimed"
+  | "oauth_connected"
+  | "provisioning"
+  | "deploying"
+  | "live"
+  | "auth_expired"
+  | "reconciling"
+  | "failed"
+  | "rolling_back"
+  | "rolled_back";
+
+export type DeployStep = "ensure_d1" | "apply_migrations" | "upload_worker" | "health_check";
+
+export interface DeployLease {
+  holder: string;
+  expiresAt: number;
+}
+
+export interface DeployResources {
+  d1DatabaseId?: string;
+  workerVersionId?: string;
+  previousWorkerVersionId?: string;
+  subdomain?: string;
+}
+
+export interface DeployFailure {
+  code: string;
+  message: string;
+  retryable: boolean;
+  resumeState: DeployState;
+}
+
+export interface DeployHistoryEntry {
+  from: DeployState;
+  to: DeployState;
+  event: string;
+  at: number;
+}
+
+export interface DeploymentRecord {
+  version: 1;
+  deploymentId: string;
+  appSlug: string;
+  /** Bound tenant account; null until claim/OAuth. Immutable once set. */
+  accountId: string | null;
+  state: DeployState;
+  manifestDigest: string;
+  /** Deterministic per deployment+manifest; step keys derive from it. */
+  idempotencyKey: string;
+  revision: number;
+  lease: DeployLease | null;
+  resources: DeployResources;
+  /** Step whose client call is in flight / may have applied (crash marker). */
+  pendingStep: DeployStep | null;
+  /** State to return to from auth_expired / failed / reconciling. */
+  resumeState: DeployState | null;
+  failure: DeployFailure | null;
+  attempts: number;
+  history: DeployHistoryEntry[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type DeployEvent =
+  | { type: "START_CHECK"; manifestDigest: string }
+  | { type: "CHECK_PASSED_TEMP" }
+  | { type: "CHECK_PASSED_OAUTH"; accountId: string }
+  | { type: "CHECK_FAILED"; message: string }
+  | { type: "CLAIM_CONFIRMED"; accountId: string }
+  | { type: "OAUTH_CONNECTED"; accountId: string }
+  | { type: "START_PROVISIONING"; accountId: string }
+  | { type: "D1_READY"; accountId: string; d1DatabaseId: string; databaseName: string }
+  | { type: "START_DEPLOYING"; accountId: string }
+  | { type: "DEPLOYED_LIVE"; accountId: string; workerVersionId: string; subdomain?: string }
+  | { type: "REDEPLOY"; manifestDigest: string }
+  | { type: "AUTH_EXPIRED" }
+  | { type: "AUTH_RESTORED"; accountId: string }
+  | { type: "STEP_UNKNOWN_OUTCOME"; step: DeployStep }
+  | { type: "RECONCILED"; applied: boolean }
+  | { type: "STEP_FAILED"; code: string; message: string; retryable: boolean }
+  | { type: "RETRY" }
+  | { type: "START_ROLLBACK" }
+  | { type: "ROLLBACK_DONE"; workerVersionId: string };
+
+/** Legal non-dynamic transitions; dynamic targets resolved in transition(). */
+const TRANSITIONS: Readonly<
+  Record<DeployState, Readonly<Partial<Record<DeployEvent["type"], DeployState>>>>
+> = {
+  draft: { START_CHECK: "checking" },
+  checking: {
+    CHECK_PASSED_TEMP: "preview_temp",
+    CHECK_PASSED_OAUTH: "oauth_connected",
+    CHECK_FAILED: "failed",
+  },
+  preview_temp: { CLAIM_CONFIRMED: "claimed", AUTH_EXPIRED: "auth_expired", STEP_FAILED: "failed" },
+  claimed: { OAUTH_CONNECTED: "oauth_connected", AUTH_EXPIRED: "auth_expired" },
+  oauth_connected: {
+    START_PROVISIONING: "provisioning",
+    AUTH_EXPIRED: "auth_expired",
+    STEP_FAILED: "failed",
+  },
+  provisioning: {
+    D1_READY: "provisioning",
+    START_DEPLOYING: "deploying",
+    AUTH_EXPIRED: "auth_expired",
+    STEP_UNKNOWN_OUTCOME: "reconciling",
+    STEP_FAILED: "failed",
+  },
+  deploying: {
+    DEPLOYED_LIVE: "live",
+    AUTH_EXPIRED: "auth_expired",
+    STEP_UNKNOWN_OUTCOME: "reconciling",
+    STEP_FAILED: "failed",
+  },
+  live: { REDEPLOY: "deploying", START_ROLLBACK: "rolling_back" },
+  auth_expired: { AUTH_RESTORED: "oauth_connected" }, // dynamic: resumeState
+  reconciling: { RECONCILED: "provisioning" }, // dynamic: resumeState
+  failed: { RETRY: "provisioning", START_ROLLBACK: "rolling_back" }, // RETRY dynamic
+  rolling_back: { ROLLBACK_DONE: "rolled_back", STEP_FAILED: "failed", AUTH_EXPIRED: "auth_expired" },
+  rolled_back: { REDEPLOY: "deploying" },
+};
+
+export function createDeployment(input: {
+  deploymentId: string;
+  manifest: DeployManifest;
+  now: number;
+}): DeploymentRecord {
+  if (!verifyDeployManifest(input.manifest)) {
+    throw new DeployError("MANIFEST_INVALID", "manifest digest does not verify");
+  }
+  return {
+    version: 1,
+    deploymentId: input.deploymentId,
+    appSlug: input.manifest.appSlug,
+    accountId: null,
+    state: "draft",
+    manifestDigest: input.manifest.digest,
+    idempotencyKey: sha256Hex(`${input.deploymentId}:${input.manifest.digest}`),
+    revision: 0,
+    lease: null,
+    resources: {},
+    pendingStep: null,
+    resumeState: null,
+    failure: null,
+    attempts: 0,
+    history: [],
+    createdAt: input.now,
+    updatedAt: input.now,
+  };
+}
+
+/** Deterministic per-step idempotency key; a redo reuses the exact key. */
+export const stepIdempotencyKey = (record: DeploymentRecord, step: DeployStep): string =>
+  sha256Hex(`${record.idempotencyKey}:${step}`);
+
+function fenceAccount(record: DeploymentRecord, accountId: string | undefined): void {
+  if (accountId === undefined) return;
+  if (record.accountId !== null && record.accountId !== accountId) {
+    throw new DeployError(
+      "WRONG_ACCOUNT",
+      `deployment is fenced to account ${record.accountId}; refusing account ${accountId}`,
+    );
+  }
+}
+
+/**
+ * Pure transition: returns a new record, never mutates the input. Illegal
+ * transitions, wrong-account events, manifest swaps and resource-fence
+ * violations throw DeployError and leave the caller's record untouched.
+ */
+export function transition(
+  record: DeploymentRecord,
+  event: DeployEvent,
+  now: number,
+): DeploymentRecord {
+  const legal = TRANSITIONS[record.state][event.type];
+  if (legal === undefined) {
+    throw new DeployError("ILLEGAL_TRANSITION", `${event.type} is not legal from ${record.state}`);
+  }
+  if ("accountId" in event) fenceAccount(record, event.accountId);
+
+  const next: DeploymentRecord = {
+    ...record,
+    resources: { ...record.resources },
+    history: [...record.history],
+    revision: record.revision + 1,
+    updatedAt: now,
+  };
+  let to: DeployState = legal;
+
+  switch (event.type) {
+    case "START_CHECK":
+    case "REDEPLOY":
+      if (event.manifestDigest !== record.manifestDigest) {
+        throw new DeployError(
+          "MANIFEST_MISMATCH",
+          "event manifest digest differs from the pinned deployment manifest",
+        );
+      }
+      if (event.type === "REDEPLOY") next.attempts = record.attempts + 1;
+      next.failure = null;
+      break;
+    case "CHECK_PASSED_OAUTH":
+    case "CLAIM_CONFIRMED":
+    case "OAUTH_CONNECTED":
+      next.accountId = event.accountId; // first bind, or same account reaffirmed
+      break;
+    case "CHECK_FAILED":
+      next.failure = { code: "CHECK_FAILED", message: event.message, retryable: false, resumeState: "draft" };
+      next.resumeState = "draft";
+      break;
+    case "D1_READY": {
+      if (event.databaseName !== databaseNameFor(record.appSlug)) {
+        throw new DeployError("RESOURCE_FENCE", `refusing non-app database ${event.databaseName}`);
+      }
+      const bound = record.resources.d1DatabaseId;
+      if (bound !== undefined && bound !== event.d1DatabaseId) {
+        throw new DeployError(
+          "RESOURCE_FENCE",
+          `D1 already bound to ${bound}; refusing different id ${event.d1DatabaseId}`,
+        );
+      }
+      next.resources.d1DatabaseId = event.d1DatabaseId;
+      break;
+    }
+    case "START_DEPLOYING":
+      if (record.resources.d1DatabaseId === undefined) {
+        throw new DeployError("RESOURCE_FENCE", "cannot deploy before D1 is bound by actual id");
+      }
+      break;
+    case "DEPLOYED_LIVE": {
+      const prior = record.resources.workerVersionId;
+      if (prior !== undefined && prior !== event.workerVersionId) {
+        next.resources.previousWorkerVersionId = prior;
+      }
+      next.resources.workerVersionId = event.workerVersionId;
+      if (event.subdomain !== undefined) next.resources.subdomain = event.subdomain;
+      next.pendingStep = null;
+      next.failure = null;
+      next.resumeState = null;
+      break;
+    }
+    case "AUTH_EXPIRED":
+      next.resumeState = record.state;
+      break;
+    case "AUTH_RESTORED":
+      to = record.resumeState ?? "oauth_connected";
+      next.resumeState = null;
+      break;
+    case "STEP_UNKNOWN_OUTCOME":
+      next.pendingStep = event.step;
+      next.resumeState = record.state;
+      break;
+    case "RECONCILED":
+      // Applied or not, return to the interrupted state; the orchestrator
+      // re-derives progress from actual resource ids, and any redo reuses
+      // the same idempotency key. pendingStep clears only on proof.
+      to = record.resumeState ?? "provisioning";
+      next.resumeState = null;
+      if (!event.applied) next.pendingStep = null;
+      break;
+    case "STEP_FAILED":
+      next.failure = {
+        code: event.code,
+        message: event.message,
+        retryable: event.retryable,
+        resumeState: record.state,
+      };
+      next.resumeState = record.state;
+      next.pendingStep = null;
+      break;
+    case "RETRY":
+      if (record.failure === null || !record.failure.retryable) {
+        throw new DeployError("ILLEGAL_TRANSITION", "RETRY requires a retryable failure");
+      }
+      to = record.failure.resumeState;
+      next.failure = null;
+      next.resumeState = null;
+      next.attempts = record.attempts + 1;
+      break;
+    case "START_ROLLBACK":
+      if (record.resources.previousWorkerVersionId === undefined) {
+        throw new DeployError(
+          "NO_ROLLBACK_TARGET",
+          "no previous worker version recorded; nothing to roll back to",
+        );
+      }
+      break;
+    case "ROLLBACK_DONE": {
+      const current = record.resources.workerVersionId;
+      next.resources.workerVersionId = event.workerVersionId;
+      if (current !== undefined && current !== event.workerVersionId) {
+        next.resources.previousWorkerVersionId = current;
+      }
+      next.pendingStep = null;
+      break;
+    }
+    default:
+      break;
+  }
+
+  next.state = to;
+  next.history.push({ from: record.state, to, event: event.type, at: now });
+  return next;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lease (concurrent writers)                                          */
+/* ------------------------------------------------------------------ */
+
+export function acquireLease(
+  record: DeploymentRecord,
+  holder: string,
+  now: number,
+  ttlMs: number,
+): DeploymentRecord {
+  const lease = record.lease;
+  if (lease !== null && lease.holder !== holder && lease.expiresAt > now) {
+    throw new DeployError("LEASE_HELD", `deploy lease held by ${lease.holder} until ${lease.expiresAt}`);
+  }
+  return {
+    ...record,
+    lease: { holder, expiresAt: now + ttlMs },
+    revision: record.revision + 1,
+    updatedAt: now,
+  };
+}
+
+export function releaseLease(
+  record: DeploymentRecord,
+  holder: string,
+  now: number,
+): DeploymentRecord {
+  if (record.lease === null || record.lease.holder !== holder) return record;
+  return { ...record, lease: null, revision: record.revision + 1, updatedAt: now };
+}
+
+/* ------------------------------------------------------------------ */
+/* Persistence (crash recovery)                                        */
+/* ------------------------------------------------------------------ */
+
+export interface DeployStore {
+  load(deploymentId: string): Promise<DeploymentRecord | null>;
+  /** Compare-and-swap on revision; stale writers get CONCURRENT_WRITE. */
+  save(record: DeploymentRecord, expectedRevision: number): Promise<void>;
+}
+
+export class InMemoryDeployStore implements DeployStore {
+  private readonly records = new Map<string, DeploymentRecord>();
+  async load(deploymentId: string): Promise<DeploymentRecord | null> {
+    const found = this.records.get(deploymentId);
+    return found === undefined ? null : structuredClone(found);
+  }
+  async save(record: DeploymentRecord, expectedRevision: number): Promise<void> {
+    const current = this.records.get(record.deploymentId);
+    if (current !== undefined && current.revision !== expectedRevision) {
+      throw new DeployError(
+        "CONCURRENT_WRITE",
+        `record at revision ${current.revision}, writer expected ${expectedRevision}`,
+      );
+    }
+    this.records.set(record.deploymentId, structuredClone(record));
+  }
+}
+
+const STATES: readonly DeployState[] = [
+  "draft", "checking", "preview_temp", "claimed", "oauth_connected", "provisioning",
+  "deploying", "live", "auth_expired", "reconciling", "failed", "rolling_back", "rolled_back",
+];
+
+export const serializeRecord = (record: DeploymentRecord): string => JSON.stringify(record);
+
+/** Parse a persisted record; anything malformed fails closed. */
+export function deserializeRecord(json: string): DeploymentRecord {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    throw new DeployError("RECORD_INVALID", "persisted deployment record is not JSON");
+  }
+  const r = parsed as Partial<DeploymentRecord>;
+  if (
+    r.version !== 1 ||
+    typeof r.deploymentId !== "string" ||
+    typeof r.appSlug !== "string" ||
+    !SLUG_RE.test(r.appSlug) ||
+    (r.accountId !== null && typeof r.accountId !== "string") ||
+    r.state === undefined ||
+    !STATES.includes(r.state) ||
+    typeof r.manifestDigest !== "string" ||
+    !SHA256_RE.test(r.manifestDigest) ||
+    typeof r.revision !== "number"
+  ) {
+    throw new DeployError("RECORD_INVALID", "persisted deployment record failed validation");
+  }
+  return r as DeploymentRecord;
+}
+
+/* ------------------------------------------------------------------ */
+/* Preflight guards                                                    */
+/* ------------------------------------------------------------------ */
+
+export interface PreflightInput {
+  plan: string;
+  d1DatabaseCount: number;
+  needsNewD1: boolean;
+  accountId: string;
+  expectedAccountId: string | null;
+}
+
+export interface PreflightResult {
+  ok: boolean;
+  refusals: { code: DeployErrorCode; message: string }[];
+}
+
+/**
+ * Refuse before any write: wrong account, paid plan (explicit refusal, no
+ * upsell path), or an 11th D1 database on the free account.
+ */
+export function evaluatePreflight(input: PreflightInput): PreflightResult {
+  const refusals: PreflightResult["refusals"] = [];
+  if (input.expectedAccountId !== null && input.accountId !== input.expectedAccountId) {
+    refusals.push({
+      code: "WRONG_ACCOUNT",
+      message: `client is authenticated to ${input.accountId}, deployment is fenced to ${input.expectedAccountId}`,
+    });
+  }
+  if (input.plan !== "free") {
+    refusals.push({
+      code: "PAID_PLAN_REFUSED",
+      message: `account plan is "${input.plan}"; edgecap deploys to Cloudflare Free only and will not use a paid plan`,
+    });
+  }
+  if (input.needsNewD1 && input.d1DatabaseCount >= FREE_D1_DATABASE_LIMIT) {
+    refusals.push({
+      code: "D1_LIMIT_REFUSED",
+      message: `account already has ${input.d1DatabaseCount} D1 databases (free limit ${FREE_D1_DATABASE_LIMIT}); refusing to create another`,
+    });
+  }
+  return { ok: refusals.length === 0, refusals };
+}
+
+/* ------------------------------------------------------------------ */
+/* Log scrubbing                                                       */
+/* ------------------------------------------------------------------ */
+
+const TOKEN_PATTERNS: readonly RegExp[] = [
+  /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /\b(?:api[_-]?token|access[_-]?token|refresh[_-]?token|secret|password|authorization)\b\s*[:=]\s*\S+/gi,
+  /claim[_-]?url\s*[:=]\s*\S+/gi,
+];
+
+/** Remove known secret values and token-shaped strings from a log line. */
+export function scrubSecrets(text: string, secretValues: readonly string[] = []): string {
+  let out = text;
+  for (const secret of secretValues) {
+    if (secret.length >= 4) out = out.split(secret).join("[redacted]");
+  }
+  for (const pattern of TOKEN_PATTERNS) out = out.replace(pattern, "[redacted]");
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cloudflare REST boundary (mocked in tests; no live adapter yet)     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The complete write surface the deployer may use. Note what is absent:
+ * no database restore/delete, no remote data push, no resource deletion,
+ * no billing/plan change. Rollback safety is enforced by this shape.
+ */
+export interface CloudflareDeployClient {
+  getAccount(): Promise<{ accountId: string; plan: string }>;
+  listD1Databases(): Promise<readonly { id: string; name: string }[]>;
+  createD1Database(name: string, idempotencyKey: string): Promise<{ id: string; name: string }>;
+  listAppliedMigrations(databaseId: string): Promise<readonly string[]>;
+  applyMigrations(
+    databaseId: string,
+    migrations: readonly ManifestMigration[],
+    idempotencyKey: string,
+  ): Promise<{ appliedIds: readonly string[] }>;
+  getWorker(name: string): Promise<{ versionId: string; bundleSha256: string } | null>;
+  uploadWorker(request: {
+    name: string;
+    bundleSha256: string;
+    compatibilityDate: string;
+    bindings: readonly ManifestBinding[];
+    idempotencyKey: string;
+  }): Promise<{ versionId: string }>;
+  rollbackWorker(
+    name: string,
+    versionId: string,
+    idempotencyKey: string,
+  ): Promise<{ versionId: string }>;
+  healthCheck(workerName: string): Promise<{ ok: boolean; status: number }>;
+}
+
+/* ------------------------------------------------------------------ */
+/* Orchestrator                                                        */
+/* ------------------------------------------------------------------ */
+
+export interface DeployRunOptions {
+  holder: string;
+  store: DeployStore;
+  now: () => number;
+  leaseTtlMs?: number;
+  /** Secret values to scrub from logs/errors; never persisted. */
+  secretValues?: readonly string[];
+  log?: (line: string) => void;
+}
+
+export interface DeployRunResult {
+  status: "live" | "auth_expired" | "failed" | "reconciling" | "rolled_back";
+  record: DeploymentRecord;
+  error?: { code: string; message: string };
+}
+
+const DEFAULT_LEASE_TTL_MS = 5 * 60_000;
+
+class Runner {
+  private record: DeploymentRecord;
+  private readonly manifest: DeployManifest;
+  private readonly client: CloudflareDeployClient;
+  private readonly opts: DeployRunOptions;
+
+  constructor(
+    record: DeploymentRecord,
+    manifest: DeployManifest,
+    client: CloudflareDeployClient,
+    opts: DeployRunOptions,
+  ) {
+    this.record = record;
+    this.manifest = manifest;
+    this.client = client;
+    this.opts = opts;
+  }
+
+  private log(line: string): void {
+    this.opts.log?.(scrubSecrets(line, this.opts.secretValues ?? []));
+  }
+
+  private async persist(next: DeploymentRecord): Promise<void> {
+    await this.opts.store.save(next, this.record.revision);
+    this.record = next;
+  }
+
+  private async apply(event: DeployEvent): Promise<void> {
+    await this.persist(transition(this.record, event, this.opts.now()));
+  }
+
+  /** Mark a step in flight BEFORE the client call: the crash marker. */
+  private async beginStep(step: DeployStep): Promise<void> {
+    await this.persist({
+      ...this.record,
+      pendingStep: step,
+      revision: this.record.revision + 1,
+      updatedAt: this.opts.now(),
+    });
+  }
+
+  private async endStep(): Promise<void> {
+    if (this.record.pendingStep === null) return;
+    await this.persist({
+      ...this.record,
+      pendingStep: null,
+      revision: this.record.revision + 1,
+      updatedAt: this.opts.now(),
+    });
+  }
+
+  private result(
+    status: DeployRunResult["status"],
+    error?: { code: string; message: string },
+  ): DeployRunResult {
+    const scrubbed = error
+      ? { code: error.code, message: scrubSecrets(error.message, this.opts.secretValues ?? []) }
+      : undefined;
+    return scrubbed
+      ? { status, record: this.record, error: scrubbed }
+      : { status, record: this.record };
+  }
+
+  /**
+   * Run one client step with the full failure taxonomy:
+   * 401 -> auth_expired park; unknown outcome -> reconcile by reading
+   * actual state, redo once with the same idempotency key only on proof
+   * of non-application; other API errors -> failed (retryable by status).
+   * Non-CfApiError throws propagate untouched: that is the crash path, and
+   * the persisted pendingStep marker drives resume reconciliation.
+   */
+  private async step<T>(
+    step: DeployStep,
+    call: () => Promise<T>,
+    reconcile: () => Promise<T | null>,
+  ): Promise<{ ok: true; value: T } | { ok: false; result: DeployRunResult }> {
+    await this.beginStep(step);
+    try {
+      const value = await call();
+      await this.endStep();
+      return { ok: true, value };
+    } catch (err) {
+      if (!(err instanceof CfApiError)) throw err; // crash: marker stays persisted
+      if (err.isAuthExpired) {
+        await this.apply({ type: "AUTH_EXPIRED" });
+        this.log(`deploy ${this.record.deploymentId} auth expired during ${step}; parked for re-auth`);
+        return {
+          ok: false,
+          result: this.result("auth_expired", { code: "AUTH_EXPIRED", message: err.message }),
+        };
+      }
+      if (err.outcomeUnknown) {
+        await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step });
+        let reconciled: T | null;
+        try {
+          reconciled = await reconcile();
+        } catch (reconcileErr) {
+          if (reconcileErr instanceof CfApiError && reconcileErr.isAuthExpired) {
+            // Stay in reconciling; the pending step must not be lost.
+            return {
+              ok: false,
+              result: this.result("reconciling", { code: "AUTH_EXPIRED", message: reconcileErr.message }),
+            };
+          }
+          return {
+            ok: false,
+            result: this.result("reconciling", {
+              code: "UNKNOWN_OUTCOME",
+              message: `outcome of ${step} unknown and reconciliation read failed; not retrying blind`,
+            }),
+          };
+        }
+        if (reconciled !== null) {
+          await this.apply({ type: "RECONCILED", applied: true });
+          await this.endStep();
+          this.log(
+            `deploy ${this.record.deploymentId} ${step} reconciled: already applied, no duplicate write`,
+          );
+          return { ok: true, value: reconciled };
+        }
+        await this.apply({ type: "RECONCILED", applied: false });
+        // Proven not applied: exactly one redo, same idempotency key (the
+        // call closure derives it deterministically from the record).
+        await this.beginStep(step);
+        try {
+          const value = await call();
+          await this.endStep();
+          return { ok: true, value };
+        } catch (redoErr) {
+          if (!(redoErr instanceof CfApiError)) throw redoErr;
+          if (redoErr.isAuthExpired) {
+            await this.apply({ type: "AUTH_EXPIRED" });
+            return {
+              ok: false,
+              result: this.result("auth_expired", { code: "AUTH_EXPIRED", message: redoErr.message }),
+            };
+          }
+          return { ok: false, result: await this.failStep(step, redoErr) };
+        }
+      }
+      return { ok: false, result: await this.failStep(step, err) };
+    }
+  }
+
+  private async failStep(step: DeployStep, err: CfApiError): Promise<DeployRunResult> {
+    const retryable = err.status === 429 || err.status >= 500;
+    await this.apply({
+      type: "STEP_FAILED",
+      code: err.cfCode,
+      message: scrubSecrets(err.message, this.opts.secretValues ?? []),
+      retryable,
+    });
+    this.log(`deploy ${this.record.deploymentId} ${step} failed: ${err.cfCode} ${err.message}`);
+    return this.result("failed", { code: err.cfCode, message: err.message });
+  }
+
+  private async failGuard(code: DeployErrorCode, message: string): Promise<DeployRunResult> {
+    await this.apply({ type: "STEP_FAILED", code, message, retryable: false });
+    this.log(`deploy ${this.record.deploymentId} refused: ${code} ${message}`);
+    return this.result("failed", { code, message });
+  }
+
+  async run(): Promise<DeployRunResult> {
+    const { manifest } = this;
+    if (!verifyDeployManifest(manifest) || manifest.digest !== this.record.manifestDigest) {
+      throw new DeployError("MANIFEST_MISMATCH", "manifest does not match the pinned deployment digest");
+    }
+    if (manifest.appSlug !== this.record.appSlug) {
+      throw new DeployError("RESOURCE_FENCE", "manifest app slug differs from deployment record");
+    }
+    await this.persist(
+      acquireLease(
+        this.record,
+        this.opts.holder,
+        this.opts.now(),
+        this.opts.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
+      ),
+    );
+    let outcome: DeployRunResult;
+    try {
+      outcome = await this.runLeased();
+    } catch (err) {
+      await this.releaseQuietly();
+      throw err;
+    }
+    await this.releaseQuietly();
+    return { ...outcome, record: this.record };
+  }
+
+  private async releaseQuietly(): Promise<void> {
+    const released = releaseLease(this.record, this.opts.holder, this.opts.now());
+    if (released !== this.record) {
+      try {
+        await this.persist(released);
+      } catch {
+        // Lease expiry is the backstop; never mask the run outcome.
+      }
+    }
+  }
+
+  private async runLeased(): Promise<DeployRunResult> {
+    const { client, manifest } = this;
+
+    if (this.record.state === "auth_expired") {
+      // Caller re-authenticated out of band; confirm the account fence with
+      // a read before resuming any write.
+      const account = await client.getAccount();
+      fenceAccount(this.record, account.accountId);
+      await this.apply({ type: "AUTH_RESTORED", accountId: account.accountId });
+    }
+    if (this.record.state === "reconciling") {
+      // Resume after crash/unknown outcome. Steps below are adopt-first /
+      // idempotent, so returning to the resume state re-derives progress
+      // from actual resource ids without duplicating writes.
+      await this.apply({ type: "RECONCILED", applied: this.record.pendingStep !== null });
+      await this.endStep();
+    }
+    if (this.record.state === "failed") {
+      if (this.record.failure?.retryable !== true) {
+        return this.result("failed", {
+          code: this.record.failure?.code ?? "FAILED",
+          message: this.record.failure?.message ?? "deployment failed non-retryably",
+        });
+      }
+      await this.apply({ type: "RETRY" });
+    }
+    if (this.record.state === "oauth_connected") {
+      const accountId = this.record.accountId;
+      if (accountId === null) {
+        throw new DeployError("WRONG_ACCOUNT", "oauth_connected without a bound account");
+      }
+      await this.apply({ type: "START_PROVISIONING", accountId });
+    }
+    if (this.record.state !== "provisioning" && this.record.state !== "deploying") {
+      throw new DeployError(
+        "ILLEGAL_TRANSITION",
+        `runDeploy requires oauth_connected/provisioning/deploying (or resumable auth_expired/reconciling/failed-retryable), got ${this.record.state}`,
+      );
+    }
+
+    /* Preflight reads: account fence, paid-plan refusal, D1 inventory. */
+    const account = await client.getAccount();
+    const databases = await client.listD1Databases();
+    const existing = databases.find((db) => db.name === manifest.databaseName);
+    const preflight = evaluatePreflight({
+      plan: account.plan,
+      d1DatabaseCount: databases.length,
+      needsNewD1: existing === undefined && this.record.resources.d1DatabaseId === undefined,
+      accountId: account.accountId,
+      expectedAccountId: this.record.accountId,
+    });
+    if (!preflight.ok) {
+      const refusal = preflight.refusals[0] as { code: DeployErrorCode; message: string };
+      return this.failGuard(refusal.code, refusal.message);
+    }
+    const accountId = account.accountId;
+
+    /* Provisioning: adopt-or-create D1 by actual id, never duplicate. */
+    if (this.record.state === "provisioning") {
+      if (this.record.resources.d1DatabaseId === undefined) {
+        if (existing !== undefined) {
+          await this.apply({
+            type: "D1_READY",
+            accountId,
+            d1DatabaseId: existing.id,
+            databaseName: existing.name,
+          });
+          this.log(`deploy ${this.record.deploymentId} adopted existing D1 ${existing.id}`);
+        } else {
+          const created = await this.step(
+            "ensure_d1",
+            () =>
+              client.createD1Database(
+                manifest.databaseName,
+                stepIdempotencyKey(this.record, "ensure_d1"),
+              ),
+            async () => {
+              const after = await client.listD1Databases();
+              return after.find((db) => db.name === manifest.databaseName) ?? null;
+            },
+          );
+          if (!created.ok) return created.result;
+          await this.apply({
+            type: "D1_READY",
+            accountId,
+            d1DatabaseId: created.value.id,
+            databaseName: created.value.name,
+          });
+        }
+      } else if (existing !== undefined && existing.id !== this.record.resources.d1DatabaseId) {
+        return this.failGuard(
+          "RESOURCE_FENCE",
+          `database ${manifest.databaseName} now resolves to ${existing.id}, deployment is bound to ${this.record.resources.d1DatabaseId}; refusing`,
+        );
+      }
+      await this.apply({ type: "START_DEPLOYING", accountId });
+    }
+
+    /* Deploying: expand migrations, worker upload, health check. */
+    const databaseId = this.record.resources.d1DatabaseId as string;
+    if (manifest.migrations.length > 0) {
+      const migrated = await this.step(
+        "apply_migrations",
+        () =>
+          client.applyMigrations(
+            databaseId,
+            manifest.migrations,
+            stepIdempotencyKey(this.record, "apply_migrations"),
+          ),
+        async () => {
+          const applied = new Set(await client.listAppliedMigrations(databaseId));
+          return manifest.migrations.every((m) => applied.has(m.id))
+            ? { appliedIds: manifest.migrations.map((m) => m.id) }
+            : null;
+        },
+      );
+      if (!migrated.ok) return migrated.result;
+    }
+
+    const uploaded = await this.step(
+      "upload_worker",
+      () =>
+        client.uploadWorker({
+          name: manifest.workerName,
+          bundleSha256: manifest.bundleSha256,
+          compatibilityDate: manifest.compatibilityDate,
+          bindings: manifest.bindings,
+          idempotencyKey: stepIdempotencyKey(this.record, "upload_worker"),
+        }),
+      async () => {
+        const worker = await client.getWorker(manifest.workerName);
+        return worker !== null && worker.bundleSha256 === manifest.bundleSha256
+          ? { versionId: worker.versionId }
+          : null;
+      },
+    );
+    if (!uploaded.ok) return uploaded.result;
+
+    const health = await this.step(
+      "health_check",
+      () => client.healthCheck(manifest.workerName),
+      async () => client.healthCheck(manifest.workerName),
+    );
+    if (!health.ok) return health.result;
+    if (!health.value.ok) {
+      await this.apply({
+        type: "STEP_FAILED",
+        code: "HEALTH_CHECK_FAILED",
+        message: `worker health check returned status ${health.value.status}`,
+        retryable: true,
+      });
+      return this.result("failed", {
+        code: "HEALTH_CHECK_FAILED",
+        message: `status ${health.value.status}`,
+      });
+    }
+
+    await this.apply({
+      type: "DEPLOYED_LIVE",
+      accountId,
+      workerVersionId: uploaded.value.versionId,
+    });
+    this.log(
+      `deploy ${this.record.deploymentId} live worker=${manifest.workerName} version=${uploaded.value.versionId}`,
+    );
+    return this.result("live");
+  }
+
+  async rollback(): Promise<DeployRunResult> {
+    await this.persist(
+      acquireLease(
+        this.record,
+        this.opts.holder,
+        this.opts.now(),
+        this.opts.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS,
+      ),
+    );
+    let outcome: DeployRunResult;
+    try {
+      outcome = await this.rollbackLeased();
+    } catch (err) {
+      await this.releaseQuietly();
+      throw err;
+    }
+    await this.releaseQuietly();
+    return { ...outcome, record: this.record };
+  }
+
+  private async rollbackLeased(): Promise<DeployRunResult> {
+    {
+      if (this.record.state === "auth_expired") {
+        const account = await this.client.getAccount();
+        fenceAccount(this.record, account.accountId);
+        await this.apply({ type: "AUTH_RESTORED", accountId: account.accountId });
+      }
+      const target = this.record.resources.previousWorkerVersionId;
+      if (target === undefined) {
+        throw new DeployError("NO_ROLLBACK_TARGET", "no previous worker version recorded");
+      }
+      if (this.record.state !== "rolling_back") {
+        await this.apply({ type: "START_ROLLBACK" });
+      }
+      // Worker-version rollback only. Expand migrations stay in place; the
+      // previous worker version reads the expanded schema by design. No
+      // database restore/push exists on the client surface.
+      let rolled: { versionId: string };
+      try {
+        rolled = await this.client.rollbackWorker(
+          workerNameFor(this.record.appSlug),
+          target,
+          sha256Hex(`${this.record.idempotencyKey}:rollback:${target}`),
+        );
+      } catch (err) {
+        if (err instanceof CfApiError && err.isAuthExpired) {
+          await this.apply({ type: "AUTH_EXPIRED" });
+          return this.result("auth_expired", { code: "AUTH_EXPIRED", message: err.message });
+        }
+        if (err instanceof CfApiError) return this.failStep("upload_worker", err);
+        throw err;
+      }
+      await this.apply({ type: "ROLLBACK_DONE", workerVersionId: rolled.versionId });
+      this.log(
+        `deploy ${this.record.deploymentId} rolled back to worker version ${rolled.versionId}; database untouched`,
+      );
+      return this.result("rolled_back");
+    }
+  }
+}
+
+/**
+ * Drive a deployment from oauth_connected (or a resumable state) to live.
+ * All Cloudflare interaction goes through the injected client; tests inject
+ * mocks, production adapters arrive in #16/#17 behind Rizky's gates.
+ */
+export async function runDeploy(
+  record: DeploymentRecord,
+  manifest: DeployManifest,
+  client: CloudflareDeployClient,
+  opts: DeployRunOptions,
+): Promise<DeployRunResult> {
+  return new Runner(record, manifest, client, opts).run();
+}
+
+/** Worker-version-only rollback; never touches the database. */
+export async function runRollback(
+  record: DeploymentRecord,
+  manifest: DeployManifest,
+  client: CloudflareDeployClient,
+  opts: DeployRunOptions,
+): Promise<DeployRunResult> {
+  return new Runner(record, manifest, client, opts).rollback();
+}
