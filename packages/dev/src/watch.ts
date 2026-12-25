@@ -19,7 +19,12 @@
  *   rollback of a failed hot-swap); the error is recorded, not hidden.
  * - Changes arriving during a build make that build's result stale:
  *   it is discarded and a fresh build runs for the newer change set,
- *   so an out-of-order completion can never install older code.
+ *   so an out-of-order completion can never install older code. The
+ *   discarded batch is merged back into the pending set first, so an
+ *   incremental build still receives every path changed since the
+ *   last successful swap (edit A, then B during A's build, rebuilds
+ *   A+B — never B alone). The same merge applies when a build/swap
+ *   fails while newer paths are pending.
  * - Builds are serialized and debounced; a burst of saves is one
  *   rebuild.
  */
@@ -189,6 +194,16 @@ export class WatchSession {
     this.#emit();
   }
 
+  /**
+   * Merge a batch that produced no successful swap back into the
+   * pending set (discarded batch first, then newer arrivals,
+   * de-duplicated), so no changed path is dropped uncovered.
+   */
+  #requeue(changedPaths: readonly string[]): void {
+    this.#changed = new Set([...changedPaths, ...this.#changed]);
+    this.#syncPending();
+  }
+
   #syncPending(): void {
     this.#state.pendingPaths = [...this.#changed];
     this.#emit();
@@ -217,15 +232,19 @@ export class WatchSession {
           } catch (error) {
             this.#state.lastBuildMs = performance.now() - t0;
             this.#recordFailure("BUILD_FAILED", error);
+            if (this.#changed.size) this.#requeue(changedPaths);
             continue;
           }
           this.#state.lastBuildMs = performance.now() - t0;
           if (this.#state.closed) break;
           if (this.#changed.size) {
             // A newer save landed while building: this result may
-            // already be stale. Discard it and rebuild for the newer
-            // change set instead of installing older code.
+            // already be stale. Discard it and rebuild instead of
+            // installing older code — with the discarded batch merged
+            // back in, so the incremental rebuild covers A+B, not
+            // only the paths that arrived during the build.
             this.#state.staleDiscards++;
+            this.#requeue(changedPaths);
             continue;
           }
           const diagnostics = [...(output.diagnostics ?? [])];
@@ -235,6 +254,7 @@ export class WatchSession {
             this.#state.lastError =
               "build has error diagnostics; keeping last-good worker";
             this.#emit();
+            if (this.#changed.size) this.#requeue(changedPaths);
             continue;
           }
           try {
@@ -244,6 +264,7 @@ export class WatchSession {
             this.#state.lastError = null;
           } catch (error) {
             this.#recordFailure("SWAP_FAILED", error);
+            if (this.#changed.size) this.#requeue(changedPaths);
           }
         }
       } finally {
@@ -257,13 +278,22 @@ export class WatchSession {
 
   #recordFailure(code: string, error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
+    // A swap whose last-good restore also failed must not claim the
+    // last-good worker is serving (structural flag from the dev
+    // swap transaction, no import cycle).
+    const previewMayBeDown =
+      typeof error === "object" &&
+      error !== null &&
+      (error as { previewMayBeDown?: unknown }).previewMayBeDown === true;
     this.#state.lastError = message;
     this.#state.lastDiagnostics = [
       {
         code,
         severity: "error",
         message,
-        fix: "Fix the error and save again; the last-good worker is still serving.",
+        fix: previewMayBeDown
+          ? "Preview may be down: dispose and recreate the dev handle."
+          : "Fix the error and save again; the last-good worker is still serving.",
       },
     ];
     this.#emit();

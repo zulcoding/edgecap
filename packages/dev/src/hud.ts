@@ -12,7 +12,7 @@
  * part of the rendered output, not just the docs.
  */
 import type { QuotaDiagnostics } from "./quota.js";
-import type { TimingSummary } from "./timing.js";
+import { RELOAD_ONLY_LABEL, type TimingSummary } from "./timing.js";
 import type { BuildDiagnostic, WatchState } from "./watch.js";
 
 export interface HudState {
@@ -20,7 +20,11 @@ export interface HudState {
   /** Latest build/checker diagnostics for the overlay (may be []). */
   diagnostics?: readonly BuildDiagnostic[];
   watch?: WatchState | null;
-  /** Reload timing summaries measured this session, if any. */
+  /**
+   * Reload timing summaries measured this session, if any. These are
+   * reload-only samples (see TimingScope): labeled as such and never
+   * a PRD change-to-correct-response gate verdict.
+   */
   timings?: readonly TimingSummary[];
 }
 
@@ -102,7 +106,7 @@ export function renderHudHtml(state: HudState): string {
   const timingRows = timings
     .map(
       (t) =>
-        `<tr><td>${escapeHtml(t.kind)}</td><td>${t.count}</td>` +
+        `<tr><td>${escapeHtml(t.kind)} (${escapeHtml(t.scope)})</td><td>${t.count}</td>` +
         `<td>${num(t.p50Ms)}</td><td>${num(t.p95Ms)}</td>` +
         `<td>${escapeHtml(t.verdict)}</td></tr>`,
     )
@@ -151,7 +155,7 @@ ${
 }
 ${
   timings.length
-    ? `<h2>Reload timing (shared machine — indicative only)</h2>
+    ? `<h2>Reload timing — ${escapeHtml(RELOAD_ONLY_LABEL)}; shared machine, indicative only</h2>
 <table><tr><th>Kind</th><th>n</th><th>p50 ms</th><th>p95 ms</th><th>Verdict</th></tr>
 ${timingRows}</table>`
     : ""

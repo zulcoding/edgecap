@@ -7,6 +7,12 @@
  * p95 > 800ms on reload (or worse than the Hono+Wrangler baseline).
  *
  * Honesty rules enforced here, not by convention:
+ * - Scope is explicit: only "verified-scenario" samples (the scenario
+ *   callback proved the correct new response, FS-change to response)
+ *   may carry a PRD gate verdict. "reload-only" samples (e.g. the HUD's
+ *   reload() start -> setOptions/bindings, excluding FS watch,
+ *   debounce, build, and the verified fetch) always verdict
+ *   "not-a-gate", however fast or numerous.
  * - Fewer than MIN_TIMING_RUNS samples can never produce a pass:
  *   the verdict is "insufficient-data" however fast the samples are.
  * - Every report carries a machine label; the default says shared
@@ -43,10 +49,25 @@ export type TimingVerdict =
   | "pass"
   | "fail"
   | "kill"
-  | "insufficient-data";
+  | "insufficient-data"
+  /** Reload-only samples: informative, never a PRD gate verdict. */
+  | "not-a-gate";
+
+/**
+ * What a sample actually spans. "verified-scenario": change ->
+ * correct verified response (PRD gate-eligible). "reload-only":
+ * reload start -> swapped/bindings refreshed only; excludes FS
+ * watch, debounce, build, and the verified fetch.
+ */
+export type TimingScope = "verified-scenario" | "reload-only";
+
+export const RELOAD_ONLY_LABEL =
+  "reload-only (excludes FS watch/debounce/build/verified fetch) — " +
+  "not a PRD change-to-correct-response gate";
 
 export interface TimingSummary {
   kind: TimingKind;
+  scope: TimingScope;
   count: number;
   samplesMs: number[];
   minMs: number;
@@ -69,7 +90,9 @@ export function percentile(sortedAsc: readonly number[], p: number): number {
 export function summarizeTiming(
   kind: TimingKind,
   samplesMs: readonly number[],
+  options?: { scope?: TimingScope },
 ): TimingSummary {
+  const scope = options?.scope ?? "verified-scenario";
   if (!samplesMs.length) throw new Error("summarizeTiming needs samples");
   for (const s of samplesMs) {
     if (!Number.isFinite(s) || s < 0) {
@@ -80,7 +103,8 @@ export function summarizeTiming(
   const threshold = TIMING_THRESHOLDS[kind];
   const p95Ms = percentile(sorted, 95);
   let verdict: TimingVerdict;
-  if (sorted.length < MIN_TIMING_RUNS) verdict = "insufficient-data";
+  if (scope === "reload-only") verdict = "not-a-gate";
+  else if (sorted.length < MIN_TIMING_RUNS) verdict = "insufficient-data";
   else if (threshold.killP95Ms !== undefined && p95Ms > threshold.killP95Ms) {
     verdict = "kill";
   } else if (
@@ -92,6 +116,7 @@ export function summarizeTiming(
   else verdict = "fail";
   return {
     kind,
+    scope,
     count: sorted.length,
     samplesMs: [...samplesMs],
     minMs: sorted[0]!,
@@ -187,11 +212,13 @@ export function formatTimingReport(
         ? ` kill>${s.threshold.killP95Ms}ms`
         : "";
     lines.push(
-      `- ${s.kind}: n=${s.count} p50=${s.p50Ms.toFixed(1)}ms ` +
+      `- ${s.kind} [${s.scope}]: n=${s.count} p50=${s.p50Ms.toFixed(1)}ms ` +
         `p95=${s.p95Ms.toFixed(1)}ms max=${s.maxMs.toFixed(1)}ms ` +
-        `(gate p95<${s.threshold.p95Ms}ms${stretch}${kill}) ` +
+        (s.scope === "reload-only"
+          ? `(${RELOAD_ONLY_LABEL}) `
+          : `(gate p95<${s.threshold.p95Ms}ms${stretch}${kill}) `) +
         `verdict=${s.verdict}` +
-        (s.count < MIN_TIMING_RUNS
+        (s.scope !== "reload-only" && s.count < MIN_TIMING_RUNS
           ? ` (need >=${MIN_TIMING_RUNS} runs for a verdict)`
           : ""),
     );

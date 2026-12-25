@@ -131,9 +131,21 @@ neither trusted nor stripped.
 `dev.reload(script, { migrations })` hot-swaps the Worker in place
 (Miniflare `setOptions`, same stateDir): local D1/KV rows survive, new
 migrations apply before the swap, a changed applied migration errors,
-and a failed swap restores the last-good script — a broken save never
-takes the preview down. Concurrent `fetch()` waits out the swap.
-`reset()` re-applies the *current* (possibly hot-swapped) migrations.
+and a failed swap (including the bindings refresh after `setOptions`)
+restores the last-good script — a broken save never takes the preview
+down; if that restore also fails, the error/HUD say the preview may
+be down instead of claiming last-good. Concurrent `fetch()` waits out
+the swap. `reset()` re-applies the *current* (possibly hot-swapped)
+migrations.
+
+Migrations applied to existing local data (hot-swap, or reopen with a
+new migration) must pass expand-only admission before any migration
+write: `CREATE TABLE/INDEX/VIEW`, `ALTER TABLE ... ADD COLUMN`
+(nullable or `NOT NULL` with `DEFAULT`), and plain additive `INSERT`
+are allowed; `DROP`/`DELETE`/`UPDATE`/destructive `ALTER`/triggers/
+unknown statements are rejected with diagnostics, because restoring
+the old script cannot restore deleted rows. Destructive schema
+changes require an explicit `reset()` of the local DB.
 
 `dev.watch({ paths, build })` debounces filesystem changes (ignoring
 `node_modules`/`.git`/state dirs), runs the injected `build` callback
@@ -142,7 +154,9 @@ dependency on them — and swaps only on a clean build. Error
 diagnostics (structural checker shape: code/file/line/column/fix) or
 a throwing build keep the last-good Worker and surface in the HUD
 overlay. A save landing mid-build discards the stale result and
-rebuilds; builds are serialized.
+rebuilds with the discarded batch merged into the pending paths
+(edit A, then B during A's build, rebuilds A+B); builds are
+serialized.
 
 `GET /__edgecap/hud` serves an escaped HTML HUD (session totals vs
 Free limits, last-20 requests with rows/subrequests/KV writes/flags,
@@ -154,10 +168,14 @@ not recorded as Worker requests.
 Timing: `runTimingScenario` / `runAlternatingTiming` (candidate vs
 baseline interleaved A,B,A,B) measure change-to-correct-response —
 the callback must verify the new response — and `summarizeTiming`
-applies the PRD gates (cold p95<2.5s stretch<2s, handler p95<300ms,
-schema p95<500ms, kill p95>800ms). Under 10 runs the verdict is
-always `insufficient-data`; reports carry a shared-machine label by
-default.
+applies the PRD gates to those verified-scenario samples only (cold
+p95<2.5s stretch<2s, handler p95<300ms, schema p95<500ms, kill
+p95>800ms). Under 10 runs the verdict is always `insufficient-data`;
+reports carry a shared-machine label by default. HUD/`reload()`
+timings are reload-only samples (reload start to
+`setOptions`/bindings, excluding FS watch, debounce, build, and the
+verified fetch): labeled `reload-only`, verdict always `not-a-gate`,
+never a PRD gate result.
 
 ## Non-goals (this slice)
 

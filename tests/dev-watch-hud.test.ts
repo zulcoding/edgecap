@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  SwapRestoreError,
   WatchSession,
+  assertExpandOnlyMigration,
   createDev,
   escapeHtml,
   formatTimingReport,
@@ -12,6 +14,7 @@ import {
   runAlternatingTiming,
   runTimingScenario,
   summarizeTiming,
+  swapWorkerWithRestore,
   type BuildOutput,
   type DevHandle,
   type WatchSource,
@@ -200,6 +203,60 @@ describe("watcher debounce + build orchestration", () => {
     expect(state.builds).toBe(2);
     session.close();
   });
+
+  it("stale discard merges batch: edit A then B during A build rebuilds A+B", async () => {
+    const fake = fakeSource();
+    const builds: string[][] = [];
+    const swapped: string[] = [];
+    let releaseFirst!: () => void;
+    const session = new WatchSession({
+      source: fake.source,
+      debounceMs: 0,
+      build: async (changed) => {
+        builds.push([...changed]);
+        if (builds.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          return { script: "stale-a-only" };
+        }
+        return { script: "fresh-a-plus-b" };
+      },
+      swap: async (output: BuildOutput) => {
+        swapped.push(output.script);
+        return { ms: 1 };
+      },
+    }).start();
+    fake.emit("src/a.ts");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    fake.emit("src/b.ts");
+    releaseFirst();
+    const state = await session.flush();
+    // Incremental fixture must receive A+B, never B alone.
+    expect(builds).toEqual([["src/a.ts"], ["src/a.ts", "src/b.ts"]]);
+    expect(swapped).toEqual(["fresh-a-plus-b"]);
+    expect(state.staleDiscards).toBe(1);
+    session.close();
+  });
+
+  it("swap restore failure is reported as preview-may-be-down, not last-good", async () => {
+    const fake = fakeSource();
+    const session = new WatchSession({
+      source: fake.source,
+      debounceMs: 0,
+      build: async () => ({ script: "v2" }),
+      swap: async () => {
+        throw new SwapRestoreError(
+          "reload failed and restoring the last-good worker also failed; preview may be down",
+        );
+      },
+    }).start();
+    fake.emit("src/a.ts");
+    const state = await session.flush();
+    expect(state.lastDiagnostics[0]?.fix).toContain("Preview may be down");
+    expect(state.lastDiagnostics[0]?.fix).not.toContain("still serving");
+    session.close();
+  });
 });
 
 describe("hot-swap reload", () => {
@@ -361,6 +418,135 @@ export default {
   });
 });
 
+describe("expand-only migration admission + swap boundary", () => {
+  const mig = (sql: string) => ({ name: "0002_change.sql", sql });
+
+  it("admits expand-only statements (strings/comments are not verbs)", () => {
+    for (const sql of [
+      "CREATE TABLE tags (id INTEGER PRIMARY KEY);",
+      "CREATE UNIQUE INDEX tags_id ON tags(id); CREATE VIEW tag_ids AS SELECT id FROM tags;",
+      "ALTER TABLE items ADD COLUMN note TEXT;",
+      "ALTER TABLE items ADD COLUMN flag INTEGER NOT NULL DEFAULT 0;",
+      "INSERT INTO tags DEFAULT VALUES;",
+      "INSERT OR IGNORE INTO tags (id) VALUES (1) ON CONFLICT(id) DO NOTHING;",
+      "CREATE TABLE notes (body TEXT DEFAULT 'DROP TABLE items; DELETE'); -- DROP TABLE items",
+    ]) {
+      expect(() => assertExpandOnlyMigration(mig(sql)), sql).not.toThrow();
+    }
+  });
+
+  it("rejects destructive/contract statements with diagnostics", () => {
+    for (const sql of [
+      "DROP TABLE items;",
+      "DELETE FROM items;",
+      "UPDATE items SET name = 'x';",
+      "REPLACE INTO items (id, name) VALUES (1, 'x');",
+      "INSERT OR REPLACE INTO items (id, name) VALUES (1, 'x');",
+      "INSERT INTO items (id, name) VALUES (1, 'x') ON CONFLICT(id) DO UPDATE SET name = 'y';",
+      "ALTER TABLE items DROP COLUMN name;",
+      "ALTER TABLE items RENAME TO things;",
+      "ALTER TABLE items ADD COLUMN req TEXT NOT NULL;",
+      "ALTER TABLE items ADD COLUMN code TEXT UNIQUE;",
+      "CREATE TRIGGER trg AFTER INSERT ON items BEGIN DELETE FROM items; END;",
+      "WITH gone AS (SELECT id FROM items) DELETE FROM items;",
+      "PRAGMA foreign_keys=OFF;",
+      "INSERT INTO _edgecap_migrations (name, sha256) VALUES ('x', 'y');",
+      "CREATE VIRTUAL TABLE docs USING fts5(body);",
+      "VACUUM;",
+    ]) {
+      expect(() => assertExpandOnlyMigration(mig(sql)), sql).toThrow(
+        /0002_change\.sql statement 1 rejected before any migration write:.*expand-only.*reset\(\)/s,
+      );
+    }
+  });
+
+  it("refresh failure after setOptions restores last-good; restore failure is honest", async () => {
+    const calls: string[] = [];
+    let refreshes = 0;
+    await expect(
+      swapWorkerWithRestore({
+        apply: async () => void calls.push("apply-new"),
+        refresh: async () => {
+          calls.push("refresh");
+          if (++refreshes === 1) throw new Error("bindings refresh failed");
+        },
+        restore: async () => void calls.push("restore-last-good"),
+      }),
+    ).rejects.toThrow("bindings refresh failed");
+    expect(calls).toEqual([
+      "apply-new",
+      "refresh",
+      "restore-last-good",
+      "refresh",
+    ]);
+
+    const down = swapWorkerWithRestore({
+      apply: async () => {},
+      refresh: async () => {
+        throw new Error("refresh down");
+      },
+      restore: async () => {
+        throw new Error("restore down");
+      },
+    });
+    await expect(down).rejects.toBeInstanceOf(SwapRestoreError);
+    await expect(down).rejects.toThrow(/preview may be down/);
+  });
+
+  it("destructive migration rejected before writes; failed swap keeps rows + last-good", { timeout: 30_000 }, async () => {
+    const handle = await makeDev();
+    await handle.fetch("/api/insert?name=kept");
+    // Destructive later migration must not let the earlier expand
+    // migration commit, and must not touch local rows or the worker.
+    await expect(
+      handle.reload(worker("v2"), {
+        migrations: [
+          ...MIGRATIONS,
+          { name: "0002_extra.sql", sql: "CREATE TABLE extra (id INTEGER);" },
+          { name: "0003_drop.sql", sql: "DROP TABLE items;" },
+        ],
+      }),
+    ).rejects.toThrow(/0003_drop\.sql.*expand-only/s);
+    expect(await (await handle.fetch("/api/count")).json()).toEqual({
+      label: "v1",
+      n: 2,
+    });
+    const extra = await handle.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='extra'",
+      )
+      .first();
+    expect(extra).toBeNull();
+    expect(handle.hud().diagnostics?.[0]?.fix).toContain("still serving");
+
+    // Expand migration + invalid script: migration may commit (safe
+    // for last-good), rows survive, last-good keeps serving, and a
+    // fixed retry ledger-skips the applied migration.
+    const expand = [
+      ...MIGRATIONS,
+      {
+        name: "0002_note.sql",
+        sql: "ALTER TABLE items ADD COLUMN note TEXT;",
+      },
+    ];
+    await expect(
+      handle.reload("export default { async fetch( { broken", {
+        migrations: expand,
+      }),
+    ).rejects.toThrow();
+    expect(await (await handle.fetch("/api/count")).json()).toEqual({
+      label: "v1",
+      n: 2,
+    });
+    const ok = await handle.reload(worker("v2"), { migrations: expand });
+    expect(ok.kind).toBe("schema");
+    expect(await (await handle.fetch("/api/count")).json()).toEqual({
+      label: "v2",
+      n: 2,
+    });
+  });
+});
+
 describe("quota HUD", () => {
   it("serves escaped HTML with estimate label and request rows", { timeout: 30_000 }, async () => {
     const handle = await makeDev();
@@ -382,7 +568,8 @@ describe("quota HUD", () => {
     );
     expect(paths).not.toContain("/__edgecap/hud");
     expect(json.timings[0].kind).toBe("cold");
-    expect(json.timings[0].verdict).toBe("insufficient-data");
+    expect(json.timings[0].scope).toBe("reload-only");
+    expect(json.timings[0].verdict).toBe("not-a-gate");
   });
 
   it("renderHudHtml escapes diagnostics and paths", () => {
@@ -457,10 +644,19 @@ describe("quota HUD", () => {
           column: 1,
         },
       ],
+      timings: [
+        summarizeTiming("handler", Array.from({ length: 10 }, () => 1), {
+          scope: "reload-only",
+        }),
+      ],
     });
     expect(html).not.toContain("<img src=x");
     expect(html).not.toContain("<b>boom</b>");
     expect(html).toContain("src/&lt;app&gt;.ts:3:1");
+    expect(html).toContain("reload-only");
+    expect(html).toContain("not a PRD change-to-correct-response gate");
+    expect(html).toContain("not-a-gate");
+    expect(html).not.toContain(">pass<");
     expect(escapeHtml(`a&<>"'`)).toBe("a&amp;&lt;&gt;&quot;&#39;");
   });
 });
@@ -479,6 +675,23 @@ describe("timing math + honest verdicts", () => {
     expect(s.verdict).toBe("insufficient-data");
     expect(formatTimingReport([s])).toContain("shared machine");
     expect(formatTimingReport([s])).toContain("need >=10 runs");
+  });
+
+  it("reload-only samples never produce a PRD gate verdict", () => {
+    const fast = Array.from({ length: 10 }, () => 1);
+    const reloadOnly = summarizeTiming("handler", fast, {
+      scope: "reload-only",
+    });
+    expect(reloadOnly.scope).toBe("reload-only");
+    expect(reloadOnly.verdict).toBe("not-a-gate");
+    const report = formatTimingReport([reloadOnly]);
+    expect(report).toContain("reload-only");
+    expect(report).toContain("excludes FS watch/debounce/build/verified fetch");
+    expect(report).toContain("not a PRD change-to-correct-response gate");
+    expect(report).not.toContain("verdict=pass");
+    // Same numbers as a verified scenario do gate.
+    expect(summarizeTiming("handler", fast).verdict).toBe("pass");
+    expect(summarizeTiming("handler", fast).scope).toBe("verified-scenario");
   });
 
   it("verdicts: stretch/pass/fail/kill against thresholds", () => {
@@ -542,6 +755,9 @@ describe("timing math + honest verdicts", () => {
     const hudTimings = handle.hud().timings ?? [];
     const handler = hudTimings.find((t) => t.kind === "handler");
     expect(handler?.count).toBe(10);
+    // HUD samples are reload-only even at n=10: no PRD gate verdict.
+    expect(handler?.scope).toBe("reload-only");
+    expect(handler?.verdict).toBe("not-a-gate");
     // 10 real workerd reloads on a shared VM outlast the 5s default.
   }, 60_000);
 });
