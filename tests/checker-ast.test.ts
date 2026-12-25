@@ -882,13 +882,12 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
   input: {}, output: s.obj({ ok: s.bool() }), handler: listProducts });`;
       expect(codes(named)).toContain("EC110");
       expect(run(named).ok).toBe(false);
-      // Plain module config data and a shadowed local process pass.
-      const plain = routeHead + `const config = { env: "prod" };
-const process = { env: { MODE: "local" } };
+      // Plain module config data under a different name passes.
+      const plain = routeHead + `const config = { env: { MODE: "local" } };
 export const r = route({ method: "GET", path: "/x", auth: "public",
   cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
   input: {}, output: s.obj({ ok: s.bool() }),
-  handler: async (ctx) => ({ ok: config.env === "prod" && process.env.MODE === "local" }) });`;
+  handler: async (ctx) => ({ ok: config.env.MODE === "local" }) });`;
       expect(run(plain).diagnostics).toEqual([]);
     });
 
@@ -949,7 +948,7 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
 
     // Dot PR40 R2 P1: execution timing is not inferred — actual global
     // env is rejected at any depth in supplied generated modules.
-    it("global env in module-init helper / IIFE / unused helper EC110; shadowed process passes", () => {
+    it("global env spelling/alias banned any depth; differently named config passes", () => {
       const routeUsing = (decl: string, expr: string): string => routeHead + decl + `
 export const r = route({ method: "GET", path: "/x", auth: "public",
   cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
@@ -971,27 +970,59 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
         expect(codes(src), decl).toContain("EC110");
         expect(run(src).ok, decl).toBe(false);
       }
-      // Shadowed local process object, incl. through an alias, passes.
-      const shadowed = routeUsing(
-        `const process = { env: { MODE: "prod" } };
-         const p = process;
-         function readMode() { return p.env.MODE; }
-         const MODE = readMode();`, "MODE");
-      expect(run(shadowed).diagnostics).toEqual([]);
-      // Truly locally shadowed in the same function/block scope passes.
+      // Safe subset (Dot R4): even a truly shadowed local named
+      // process/globalThis and aliasing it are banned spelling; plain
+      // config under a different name passes.
       for (const [decl, expr] of [
+        [`const process = { env: { MODE: "prod" } };
+          const MODE = process.env.MODE;`, "MODE"],
         [`function readMode() {
             const process = { env: { MODE: "prod" } };
             return process.env.MODE;
           }
           const MODE = readMode();`, "MODE"],
-        [`const MODE = (() => {
-            const process = { env: { MODE: "prod" } };
+        [`const config = { env: { MODE: "prod" } };
+          const process = config;
+          const MODE = process.env.MODE;`, "MODE"],
+        [`const p = process;
+          const MODE = p.env.MODE;`, "MODE"],
+        [`const p = globalThis.process;
+          const MODE = p.env.MODE;`, "MODE"],
+        [`let p; p = process;
+          const MODE = p.env.MODE;`, "MODE"],
+        // Dot R4 exact leak: unrelated helper local process aliased
+        // from plain config must not remap the genuine global, direct
+        // or destructuring.
+        [`const config = { env: { MODE: "local" } };
+          function unrelated() {
+            const process = config;
             return process.env.MODE;
-          })();`, "MODE"],
+          }
+          const MODE = process.env.MODE;`, "MODE"],
+        [`const config = { env: { MODE: "local" } };
+          function unrelated() {
+            const process = config;
+            return process.env.MODE;
+          }
+          const { env } = process;
+          const MODE = env.MODE;`, "MODE"],
+        [`const config = { process: { env: { MODE: "local" } } };
+          function unrelated() {
+            const globalThis = config;
+            return globalThis.process.env.MODE;
+          }
+          const MODE = globalThis.process.env.MODE;`, "MODE"],
       ] as const) {
-        expect(run(routeUsing(decl, expr)).diagnostics, decl).toEqual([]);
+        const src = routeUsing(decl, expr);
+        expect(codes(src), decl).toContain("EC110");
+        expect(run(src).ok, decl).toBe(false);
       }
+      const plainConfig = routeUsing(
+        `const config = { env: { MODE: "prod" } };
+         const c = config;
+         function readMode() { return c.env.MODE; }
+         const MODE = readMode();`, "MODE");
+      expect(run(plainConfig).diagnostics).toEqual([]);
       // Dot R3 P1: an unrelated helper/block local `process` must not
       // shadow the genuine global read in another scope.
       for (const [decl, expr] of [

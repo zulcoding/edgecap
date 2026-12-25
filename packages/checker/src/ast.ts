@@ -584,13 +584,42 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         childLoop = true;
       }
 
+      // Aliasing a global is banned in the safe subset (Dot PR40 R4):
+      // const p = process / const p = globalThis.process / p = process
+      // would let a differently-named root reach env through file-global
+      // name-only alias tables. Plain config uses a different name and
+      // a plain initializer, never the global spelling.
+      if (safeMode) {
+        const aliasInit = ts.isVariableDeclaration(node) ? node.initializer
+          : ts.isBinaryExpression(node) &&
+              node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? node.right
+          : undefined;
+        if (aliasInit !== undefined) {
+          const init = unwrapExpression(aliasInit);
+          const aliasesGlobal =
+            (ts.isIdentifier(init) &&
+              ["process", "globalThis", "window", "self"].includes(init.text)) ||
+            ((ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) &&
+              ts.isIdentifier(unwrapExpression(init.expression)) &&
+              ["globalThis", "window", "self"].includes(
+                (unwrapExpression(init.expression) as ts.Identifier).text) &&
+              accessedName(init) === "process");
+          if (aliasesGlobal) {
+            diagnostics.push(diag(sf, node, "EC110", "error",
+              "Aliasing a global (process/globalThis) in a supplied generated module reaches raw env/bindings outside any route's auth/cache/budget proof.",
+              "Use a differently named plain config object or declare config/secrets as contract capabilities; never alias the global."));
+          }
+        }
+      }
+
       // Actual global raw env at ANY depth (Dot PR40 P1 R1+R2): a
       // top-level `const MODE = process.env.MODE`, a helper called once
       // during module initialization, and an IIFE are the same secret
       // reach as reading it inside the handler, and execution timing
       // cannot be inferred syntactically. Supplied generated modules
-      // get no global process.env/import.meta.env anywhere; a shadowed
-      // local `process` object or plain config data is fine. Inside an
+      // get no process.env/globalThis.process.env/import.meta.env
+      // spelling anywhere (safe subset, Dot R4); plain config data
+      // under a different name is fine. Inside an
       // edgecap route the route-context rule below reports it instead.
       if (safeMode && route?.framework !== "edgecap") {
         const moduleEnvDiag = (at: ts.Node): void => {
@@ -995,6 +1024,17 @@ function isRawEnvAccess(
   // Parameter proven plain data at the call site (mode(ctx.input.body)
   // with function mode(body) { return body.env }): not the binding.
   if (plainRoots.has(cursor.text)) return false;
+  // Safe subset (Dot PR40 R4): spelling a global env path is banned
+  // outright, decided BEFORE name-only alias resolution — delegates
+  // alias/object collections span every lexical scope, so an unrelated
+  // helper's local `process = config` alias must never remap the
+  // genuine module global, and a shadowed local named process/globalThis
+  // is not distinguished either. Plain config uses a different name
+  // (config.env passes below). Aliasing a global is banned at the
+  // declaration/assignment site (see visit).
+  if (cursor.text === "process" && segments.length === 0) return true;
+  if (["globalThis", "window", "self"].includes(cursor.text) &&
+      segments.length === 1 && segments[0] === "process") return true;
   // Approved plain-data roots: ctx.input.body.env / ctx.user.env is a
   // validated schema/profile field, not the raw binding (Dot PR40 P2).
   if (segments[0] === "input" || segments[0] === "user") return false;
@@ -1003,10 +1043,9 @@ function isRawEnvAccess(
   const shadowedLocal = delegates.objectNames.has(root) ||
     delegates.functions.has(root) || delegates.instanceClass.has(root) ||
     imports.allowed.has(root);
-  // Actual globals: NO file-global name-only shortcut (delegates
-  // collections span every lexical scope, so an unrelated helper's local
-  // `process` object must not shadow the module-level global). Only
-  // lexical scope-aware resolution decides.
+  // Alias root resolving to a global (const p = process; p.env): the
+  // alias declaration itself is banned, and this stays fail-closed
+  // unless the aliased name is a lexically proven plain shadow.
   if (root === "process" && segments.length === 0 &&
       !isShadowedGlobalName(cursor, delegates, imports)) return true;
   if (["globalThis", "window", "self"].includes(root) &&
@@ -1096,7 +1135,11 @@ function sourceChain(source: ts.Expression, delegates: LocalDelegates): SourceCh
   if (!ts.isIdentifier(cursor)) return undefined;
   return {
     rootText: cursor.text,
-    root: resolveAlias(cursor.text, delegates),
+    // Global spelling is never remapped through the file-global alias
+    // table (Dot PR40 R4 destructuring leak).
+    root: ["process", "globalThis", "window", "self"].includes(cursor.text)
+      ? cursor.text
+      : resolveAlias(cursor.text, delegates),
     rootNode: cursor,
     segments,
     meta: false,
@@ -1122,8 +1165,11 @@ function destructuringRawEnv(
   if (chain === undefined) return false;
   if (chain.meta) return pathsExtractRawEnv(paths, []);
   if (plainRoots.has(chain.rootText)) return false;
+  // Global spelling destructuring is banned outright (safe subset);
+  // only an alias root may claim a lexically proven plain shadow.
   if ((chain.root === "process" ||
         ["globalThis", "window", "self"].includes(chain.root)) &&
+      chain.rootText !== chain.root &&
       chain.rootNode !== undefined &&
       isShadowedGlobalName(chain.rootNode, delegates, imports)) return false;
   const shadowedLocal = delegates.objectNames.has(chain.root) ||
