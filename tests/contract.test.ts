@@ -172,7 +172,7 @@ describe("route / defineApp descriptors", () => {
       defineApp({ routes: [{ kind: "route", method: "GET", path: "/x" }] }),
     ).toThrow(TypeError);
     // Spread clone of a genuine route is not the registered descriptor.
-    expect(() => defineApp({ routes: [{ ...list }] })).toThrow(TypeError);
+    expect(() => defineApp({ routes: [{ ...list } as typeof list] })).toThrow(TypeError);
     // Genuine route reuse across apps is accepted.
     expect(defineApp({ routes: [list] }).routes[0]).toBe(list);
   });
