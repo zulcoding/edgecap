@@ -1003,7 +1003,11 @@ function isRawEnvAccess(
   const shadowedLocal = delegates.objectNames.has(root) ||
     delegates.functions.has(root) || delegates.instanceClass.has(root) ||
     imports.allowed.has(root);
-  if (root === "process" && segments.length === 0 && !shadowedLocal &&
+  // Actual globals: NO file-global name-only shortcut (delegates
+  // collections span every lexical scope, so an unrelated helper's local
+  // `process` object must not shadow the module-level global). Only
+  // lexical scope-aware resolution decides.
+  if (root === "process" && segments.length === 0 &&
       !isShadowedGlobalName(cursor, delegates, imports)) return true;
   if (["globalThis", "window", "self"].includes(root) &&
       segments.length === 1 && segments[0] === "process" &&
@@ -1128,7 +1132,7 @@ function destructuringRawEnv(
   if (handlerParams?.has(chain.rootText) || handlerParams?.has(chain.root)) {
     return pathsExtractRawEnv(paths, chain.segments);
   }
-  if ((chain.root === "process" && !shadowedLocal) ||
+  if (chain.root === "process" ||
       ["globalThis", "window", "self"].includes(chain.root)) {
     return pathsExtractRawEnv(paths, chain.segments);
   }
@@ -1263,13 +1267,16 @@ function isPlainBoundName(
 
 /**
  * Is this `process`/`globalThis`/`window`/`self` identifier shadowed by a
- * proven plain local binding (`const process = { env: { MODE: "x" } }`,
- * `const process = config`, an approved-package import, a local
- * function/class of that name) rather than the actual global? A parameter
- * of that name, an unproven import (node:process), or an unknown
- * initializer (const process = getProcess()) is NOT a proven shadow:
- * provenance is unknown, so global-env policy still applies. Alias
- * chains recurse (const p = process where process is the plain object).
+ * proven plain LEXICAL binding (`const process = { env: { MODE: "x" } }`
+ * in an enclosing block/function/module scope, an approved-package
+ * import, a local function/class of that name) rather than the actual
+ * global? Resolution walks enclosing scopes only: a same-named binding
+ * in an unrelated helper or sibling block does not shadow, a parameter
+ * of that name / unproven import (node:process) / unknown initializer
+ * (const process = getProcess()) is bound but NOT a proven shadow, and
+ * unknown alias provenance fails closed. Alias chains recurse through
+ * the initializer identifier's own lexical scope (const p = process
+ * where that process is the plain object).
  */
 function isShadowedGlobalName(
   node: ts.Identifier,
@@ -1301,16 +1308,16 @@ function isShadowedGlobalName(
       if (chain.segments.includes("env") || chain.segments.includes(undefined)) return false;
       return delegates.objectNames.has(chain.root) || imports.allowed.has(chain.root);
     }
-    return false; // call/new/conditional: unknown provenance
+    return false; // call/new/conditional: unknown provenance, fail closed
   };
-  const scopeBinding = (scope: ts.Node): boolean | undefined => {
-    let result: boolean | undefined;
-    const consider = (plain: boolean): void => {
-      if (result === undefined) result = plain;
-    };
-    if (ts.isSourceFile(scope)) {
-      for (const stmt of scope.statements) {
-        if (!ts.isImportDeclaration(stmt) || !stmt.importClause) continue;
+  // Binding declared directly in a statement list (one lexical block):
+  // true = proven plain shadow, false = bound but unproven, undefined =
+  // not bound here. Nested blocks/functions are separate scopes.
+  const statementListBinding = (
+    statements: readonly ts.Statement[],
+  ): boolean | undefined => {
+    for (const stmt of statements) {
+      if (ts.isImportDeclaration(stmt) && stmt.importClause) {
         const clause = stmt.importClause;
         const bound: string[] = [];
         if (clause.name) bound.push(clause.name.text);
@@ -1318,32 +1325,41 @@ function isShadowedGlobalName(
           if (ts.isNamespaceImport(clause.namedBindings)) bound.push(clause.namedBindings.name.text);
           else for (const el of clause.namedBindings.elements) bound.push(el.name.text);
         }
-        if (bound.includes(name)) consider(imports.allowed.has(name));
+        if (bound.includes(name)) return imports.allowed.has(name);
+      }
+      if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+          stmt.name?.text === name) return true;
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name) && decl.name.text === name) {
+            return decl.initializer !== undefined &&
+              initializerIsPlainShadow(decl.initializer);
+          }
+          if (ts.isObjectBindingPattern(decl.name) &&
+              bindingPathForName(decl.name, name) !== undefined) {
+            return false; // destructured provenance unknown for a global name
+          }
+        }
       }
     }
-    if (isFunctionLikeNode(scope)) {
-      const fn = scope as ts.FunctionLikeDeclaration;
-      for (const param of fn.parameters) {
-        if (ts.isIdentifier(param.name) && param.name.text === name) consider(false);
-        if (ts.isObjectBindingPattern(param.name) &&
-            bindingPathForName(param.name, name) !== undefined) consider(false);
-      }
-    }
+    return undefined;
+  };
+  // `var` hoists to the enclosing function/module: scan that body for var
+  // declarations of this name outside nested functions.
+  const varBinding = (scope: ts.Node): boolean | undefined => {
+    let result: boolean | undefined;
     const walk = (n: ts.Node): void => {
       if (result !== undefined) return;
-      if (n !== scope && isFunctionLikeNode(n)) {
-        // A local function declaration of this name is a plain binding;
-        // its body is a nested scope that decides for itself.
-        if (ts.isFunctionDeclaration(n) && n.name?.text === name) consider(true);
-        return;
-      }
-      if (ts.isClassDeclaration(n) && n.name?.text === name) consider(true);
-      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === name) {
-        consider(n.initializer !== undefined && initializerIsPlainShadow(n.initializer));
-      }
-      if (ts.isVariableDeclaration(n) && ts.isObjectBindingPattern(n.name) &&
-          bindingPathForName(n.name, name) !== undefined) {
-        consider(false); // destructured provenance unknown for a global name
+      if (n !== scope && isFunctionLikeNode(n)) return;
+      if (ts.isVariableDeclarationList(n) &&
+          (n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
+        for (const decl of n.declarations) {
+          if (ts.isIdentifier(decl.name) && decl.name.text === name) {
+            result = decl.initializer !== undefined &&
+              initializerIsPlainShadow(decl.initializer);
+            return;
+          }
+        }
       }
       ts.forEachChild(n, walk);
     };
@@ -1352,9 +1368,39 @@ function isShadowedGlobalName(
   };
   let cursor: ts.Node | undefined = node.parent;
   while (cursor !== undefined) {
-    if (isFunctionLikeNode(cursor) || ts.isSourceFile(cursor)) {
-      const bound = scopeBinding(cursor);
+    if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor) ||
+        ts.isCaseBlock(cursor)) {
+      const bound = ts.isCaseBlock(cursor)
+        ? cursor.clauses.reduce<boolean | undefined>(
+            (acc, clause) => acc ?? statementListBinding(clause.statements), undefined)
+        : statementListBinding(cursor.statements);
       if (bound !== undefined) return bound;
+      if (ts.isSourceFile(cursor)) {
+        const varBound = varBinding(cursor);
+        if (varBound !== undefined) return varBound;
+      }
+    } else if (isFunctionLikeNode(cursor)) {
+      const fn = cursor as ts.FunctionLikeDeclaration;
+      if ((ts.isFunctionExpression(cursor)) && cursor.name?.text === name) return true;
+      for (const param of fn.parameters) {
+        if (bindingNames(param.name).includes(name)) return false;
+      }
+      const varBound = varBinding(cursor);
+      if (varBound !== undefined) return varBound;
+    } else if (ts.isClassExpression(cursor) && cursor.name?.text === name) {
+      return true;
+    } else if (ts.isCatchClause(cursor) && cursor.variableDeclaration &&
+        bindingNames(cursor.variableDeclaration.name).includes(name)) {
+      return false;
+    } else if ((ts.isForStatement(cursor) || ts.isForOfStatement(cursor) ||
+        ts.isForInStatement(cursor)) && cursor.initializer &&
+        ts.isVariableDeclarationList(cursor.initializer)) {
+      for (const decl of cursor.initializer.declarations) {
+        if (bindingNames(decl.name).includes(name)) {
+          return decl.initializer !== undefined &&
+            initializerIsPlainShadow(decl.initializer);
+        }
+      }
     }
     cursor = cursor.parent;
   }

@@ -978,6 +978,58 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
          function readMode() { return p.env.MODE; }
          const MODE = readMode();`, "MODE");
       expect(run(shadowed).diagnostics).toEqual([]);
+      // Truly locally shadowed in the same function/block scope passes.
+      for (const [decl, expr] of [
+        [`function readMode() {
+            const process = { env: { MODE: "prod" } };
+            return process.env.MODE;
+          }
+          const MODE = readMode();`, "MODE"],
+        [`const MODE = (() => {
+            const process = { env: { MODE: "prod" } };
+            return process.env.MODE;
+          })();`, "MODE"],
+      ] as const) {
+        expect(run(routeUsing(decl, expr)).diagnostics, decl).toEqual([]);
+      }
+      // Dot R3 P1: an unrelated helper/block local `process` must not
+      // shadow the genuine global read in another scope.
+      for (const [decl, expr] of [
+        [`function unrelated() {
+            const process = { env: { MODE: "local" } };
+            return process.env.MODE;
+          }
+          const MODE = process.env.MODE;`, "MODE"],
+        [`function unrelated() {
+            const process = { env: { MODE: "local" } };
+            return process.env.MODE;
+          }
+          const { env } = process;
+          const MODE = env.MODE;`, "MODE"],
+        [`function unrelated() {
+            const globalThis = { process: { env: { MODE: "local" } } };
+            return globalThis.process.env.MODE;
+          }
+          const MODE = globalThis.process.env.MODE;`, "MODE"],
+        // Sibling block scope does not enclose the global read.
+        [`function readMode() {
+            { const process = { env: { MODE: "local" } }; }
+            return process.env.MODE;
+          }
+          const MODE = readMode();`, "MODE"],
+        // Unknown alias provenance fails closed even with a local
+        // same-named object elsewhere in the file.
+        [`function unrelated() {
+            const process = { env: { MODE: "local" } };
+            return process.env.MODE;
+          }
+          const p = process;
+          const MODE = p.env.MODE;`, "MODE"],
+      ] as const) {
+        const src = routeUsing(decl, expr);
+        expect(codes(src), decl).toContain("EC110");
+        expect(run(src).ok, decl).toBe(false);
+      }
     });
 
     // Dot PR40 R2 P2: projected plain-data helper argument provenance.
