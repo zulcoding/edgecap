@@ -222,7 +222,7 @@ export function defineApp<const Routes extends readonly RouteDescriptor[]>(
     if (
       typeof entry !== "object" ||
       entry === null ||
-      (entry as Record<symbol, unknown>)[routeBrand] !== true ||
+      (entry as unknown as Record<symbol, unknown>)[routeBrand] !== true ||
       entry.kind !== "route"
     ) {
       throw new TypeError("defineApp routes must be built with route(...) (unbranded/forged descriptor rejected)");
