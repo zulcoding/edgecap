@@ -512,7 +512,8 @@ class Extractor {
       for (const [key, valueNode] of props) {
         const value = this.evalStatic(valueNode, at, stack, depth + 1);
         if (value === FAIL) return FAIL;
-        out[key] = value;
+        // defineProperty so "__proto__" is an own key, not a prototype set.
+        Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
       }
       return out;
     }
@@ -760,7 +761,8 @@ class Extractor {
           const field = this.evalSchema(props.get(key)!, shapeDeref.file, stack,
             depth + 1, `${label}.${key}`);
           if (field === FAIL) return FAIL;
-          shape[key] = field;
+          Object.defineProperty(shape, key,
+            { value: field, enumerable: true, writable: true, configurable: true });
         }
         return { kind: "obj", shape };
       }

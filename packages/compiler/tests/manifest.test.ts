@@ -266,6 +266,28 @@ describe("compiler manifest extractor (issue #8)", () => {
     }
   });
 
+  it("keeps __proto__ as an own schema shape key (no prototype pollution)", () => {
+    const result = extractManifest(app(
+      `export default defineApp({ routes: [route({ method: "POST", path: "/x",
+         auth: "session", cache: "none",
+         budget: { internal: 1, external: 0, maxBytes: 512 },
+         input: { body: s.obj({ ["__proto__"]: s.str({ max: 8 }) }) },
+         output: s.obj({ ok: s.bool() }), handler })] });`,
+    ));
+    // Computed key is EC002 fail-closed; the literal-key form must round-trip.
+    expect(result.ok).toBe(false);
+    const literal = extractManifest(app(
+      `export default defineApp({ routes: [route({ method: "POST", path: "/x",
+         auth: "session", cache: "none",
+         budget: { internal: 1, external: 0, maxBytes: 512 },
+         input: { body: s.obj({ "__proto__": s.str({ max: 8 }) }) },
+         output: s.obj({ ok: s.bool() }), handler })] });`,
+    ));
+    expect(literal.ok).toBe(true);
+    expect(literal.manifestJson).toContain('"__proto__"');
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  });
+
   it("diagnostics carry exact file:line of the offending spread", () => {
     const result = extractManifest(app(
       `const base = { auth: "public" };\n` +
