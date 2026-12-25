@@ -67,7 +67,14 @@ function parsePng(bytes: Uint8Array): MediaValidation {
   let seenIdat = false;
   for (;;) {
     if (offset + 12 > bytes.length) return reject("media_truncated");
-    const length = view.getUint32(offset);
+    // Manual big-endian u32: no member call inside the chunk loop
+    // (checker safe mode cannot prove DataView methods per-item).
+    const length =
+      (((bytes[offset] as number) << 24) |
+        ((bytes[offset + 1] as number) << 16) |
+        ((bytes[offset + 2] as number) << 8) |
+        (bytes[offset + 3] as number)) >>>
+      0;
     const type = String.fromCharCode(...bytes.slice(offset + 4, offset + 8));
     const next = offset + 12 + length;
     if (next > bytes.length) return reject("media_truncated");
