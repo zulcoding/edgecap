@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +8,7 @@ import {
   createDev,
   loadMigrations,
   sortMigrations,
+  splitSql,
   type DevHandle,
 } from "../packages/dev/src/index.js";
 import { parseArgs, runCli } from "../packages/dev/src/cli.js";
@@ -281,6 +282,22 @@ describe("db CLI", () => {
           io,
         ),
       ).toBe(0);
+      // Repeat reset with plain-INSERT seed: reopen must not reseed
+      // (duplicate key), reset itself reseeds cleanly.
+      expect(
+        await runCli(
+          [
+            "reset",
+            "--state-dir",
+            stateDir,
+            "--migrations",
+            migrationsDir,
+            "--seed",
+            seedFile,
+          ],
+          io,
+        ),
+      ).toBe(0);
       const dump = join(root, "dump.sql");
       expect(
         await runCli(["export", "--state-dir", stateDir, "--out", dump], io),
@@ -295,6 +312,244 @@ describe("db CLI", () => {
           env: { NODE_ENV: "production" },
         }),
       ).toBe(1);
+    },
+    60_000,
+  );
+});
+
+describe("Dot R1 regressions", () => {
+  it("splitSql handles quotes, comments, trigger and CASE bodies", () => {
+    expect(
+      splitSql(
+        "INSERT INTO t VALUES ('a;--b'); -- comment ;\n" +
+          "CREATE TRIGGER trg AFTER INSERT ON t BEGIN " +
+          "UPDATE t SET x = CASE WHEN x > 1 THEN 2 ELSE 3 END; " +
+          "INSERT INTO log VALUES ('done;'); END; SELECT 1;",
+      ),
+    ).toHaveLength(3);
+  });
+
+  it(
+    "injected env cannot loosen the real-environment guard",
+    async () => {
+      const stateDir = join(await tempDir(), "state");
+      const prior = process.env.NODE_ENV;
+      process.env.NODE_ENV = "production";
+      try {
+        await expect(
+          createDev({ script: WORKER, stateDir, env: {} }),
+        ).rejects.toThrow(LocalOnlyError);
+      } finally {
+        if (prior === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prior;
+      }
+      // Guard fires before mkdir/start.
+      await expect(access(stateDir)).rejects.toThrow();
+    },
+    60_000,
+  );
+
+  it(
+    "invalid import preserves prior rows and schema",
+    async () => {
+      const dev = await createDev({
+        script: WORKER,
+        stateDir: await tempDir(),
+        migrations: MIGRATIONS,
+        seedSql: SEED,
+        env: {},
+      });
+      handles.push(dev);
+      await expect(
+        dev.importSql("CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1); INSERT INTO items VALUES (1);"),
+      ).rejects.toThrow(/existing local data unchanged/);
+      await expect(dev.importSql("CREATE TABLE broken (")).rejects.toThrow(
+        /unchanged/,
+      );
+      const rows = await dev.db
+        .prepare("SELECT id, name FROM items ORDER BY id")
+        .all<{ id: number; name: string }>();
+      expect(rows.results).toEqual([
+        { id: 1, name: "kopi" },
+        { id: 2, name: "teh 'melati'" },
+      ]);
+    },
+    60_000,
+  );
+
+  it(
+    "export/import round-trips index, FK, view, trigger, WITHOUT ROWID",
+    async () => {
+      const schema = [
+        {
+          name: "0001_schema.sql",
+          sql: [
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, sku TEXT);",
+            "CREATE UNIQUE INDEX parent_sku ON parent(sku);",
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), label TEXT);",
+            "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;",
+            "CREATE TABLE audit (n INTEGER);",
+            "CREATE VIEW parent_view AS SELECT id, sku FROM parent;",
+            "CREATE TRIGGER child_ai AFTER INSERT ON child BEGIN INSERT INTO audit VALUES (NEW.id); END;",
+          ].join("\n"),
+        },
+      ];
+      const seed =
+        "INSERT INTO parent VALUES (1, 'SKU-1');" +
+        "INSERT INTO child VALUES (10, 1, 'anak');" +
+        "INSERT INTO kv VALUES ('b', '2'), ('a', '1');";
+      const dev = await createDev({
+        script: WORKER,
+        stateDir: await tempDir(),
+        migrations: schema,
+        seedSql: seed,
+        env: {},
+      });
+      handles.push(dev);
+      const dump = await dev.exportSql();
+      expect(dump).toContain("CREATE UNIQUE INDEX parent_sku");
+      expect(dump).toContain("CREATE VIEW parent_view");
+      expect(dump).toContain("CREATE TRIGGER child_ai");
+      expect(dump).toContain("WITHOUT ROWID");
+      // Wipe via reset with no seed would lose schema; instead import
+      // into a fresh dev and verify objects + rows + trigger behavior.
+      const dev2 = await createDev({
+        script: WORKER,
+        stateDir: await tempDir(),
+        env: {},
+      });
+      handles.push(dev2);
+      await dev2.importSql(dump);
+      const kv = await dev2.db
+        .prepare("SELECT k, v FROM kv ORDER BY k")
+        .all<{ k: string; v: string }>();
+      expect(kv.results).toEqual([
+        { k: "a", v: "1" },
+        { k: "b", v: "2" },
+      ]);
+      const view = await dev2.db
+        .prepare("SELECT sku FROM parent_view")
+        .all<{ sku: string }>();
+      expect(view.results).toEqual([{ sku: "SKU-1" }]);
+      await dev2.db.exec("INSERT INTO child VALUES (11, 1, 'lagi')");
+      const audit = await dev2.db
+        .prepare("SELECT n FROM audit ORDER BY n")
+        .all<{ n: number }>();
+      // Seed child insert fired trigger pre-export (10), import must not
+      // refire it, new insert fires once (11).
+      expect(audit.results.map((r) => r.n)).toEqual([10, 11]);
+      await expect(
+        dev2.db.exec("INSERT INTO parent VALUES (2, 'SKU-1')"),
+      ).rejects.toThrow();
+    },
+    60_000,
+  );
+
+  it(
+    "reset clears views/triggers so migrations recreate them",
+    async () => {
+      const dev = await createDev({
+        script: WORKER,
+        stateDir: await tempDir(),
+        migrations: [
+          {
+            name: "0001_view.sql",
+            sql:
+              "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);" +
+              "CREATE VIEW item_names AS SELECT name FROM items;",
+          },
+        ],
+        seedSql: "INSERT INTO items VALUES (1, 'kopi');",
+        env: {},
+      });
+      handles.push(dev);
+      await dev.reset();
+      await dev.reset();
+      const rows = await dev.db
+        .prepare("SELECT name FROM item_names")
+        .all<{ name: string }>();
+      expect(rows.results).toEqual([{ name: "kopi" }]);
+    },
+    60_000,
+  );
+
+  it(
+    "seed runs on fresh init and reset only, not on reopen",
+    async () => {
+      const stateDir = await tempDir();
+      const plainSeed = "INSERT INTO items (id, name) VALUES (1, 'kopi');";
+      const mig = [
+        {
+          name: "0001_init.sql",
+          sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);",
+        },
+      ];
+      const dev = await createDev({
+        script: WORKER,
+        stateDir,
+        migrations: mig,
+        seedSql: plainSeed,
+        env: {},
+      });
+      await dev.db.exec("UPDATE items SET name = 'edited' WHERE id = 1");
+      await dev.dispose();
+      // Reopen: plain-INSERT seed must not rerun (no duplicate key,
+      // edited row preserved).
+      const reopened = await createDev({
+        script: WORKER,
+        stateDir,
+        migrations: mig,
+        seedSql: plainSeed,
+        env: {},
+      });
+      handles.push(reopened);
+      const rows = await reopened.db
+        .prepare("SELECT name FROM items WHERE id = 1")
+        .all<{ name: string }>();
+      expect(rows.results).toEqual([{ name: "edited" }]);
+      await reopened.reset();
+      const afterReset = await reopened.db
+        .prepare("SELECT name FROM items WHERE id = 1")
+        .all<{ name: string }>();
+      expect(afterReset.results).toEqual([{ name: "kopi" }]);
+    },
+    60_000,
+  );
+
+  it(
+    "failed migration rolls back atomically and failed start disposes",
+    async () => {
+      const stateDir = await tempDir();
+      await expect(
+        createDev({
+          script: WORKER,
+          stateDir,
+          migrations: [
+            {
+              name: "0001_bad.sql",
+              sql: "CREATE TABLE t (id INTEGER); INSERT INTO missing VALUES (1);",
+            },
+          ],
+          env: {},
+        }),
+      ).rejects.toThrow();
+      // Same name, fixed SQL: ledger must have no partial entry and
+      // table t must not exist from the rolled-back attempt.
+      const dev = await createDev({
+        script: WORKER,
+        stateDir,
+        migrations: [
+          { name: "0001_bad.sql", sql: "CREATE TABLE t (id INTEGER);" },
+        ],
+        env: {},
+      });
+      handles.push(dev);
+      const tables = await dev.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name='t'",
+        )
+        .all<{ name: string }>();
+      expect(tables.results).toEqual([{ name: "t" }]);
     },
     60_000,
   );

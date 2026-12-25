@@ -47,12 +47,23 @@ export interface DevOptions {
    */
   workerRoutes?: string[];
   migrations?: Migration[];
-  /** Deterministic seed SQL, applied after migrations on create/reset. */
+  /**
+   * Deterministic seed SQL. Applied only on first initialization of a
+   * fresh stateDir and on reset() — never on reopen, so local edits to
+   * seeded rows survive restarts.
+   */
   seedSql?: string;
-  /** Local-only seed login, stored SHA-256 hashed in the local DB only. */
+  /**
+   * Local-only seed login, stored SHA-256 hashed in the local DB only.
+   * Applied on first initialization and reset(), like seedSql.
+   */
   seedCredentials?: SeedCredentials;
   compatibilityDate?: string;
-  /** Environment inspected by the local-only guard. Default: process.env. */
+  /**
+   * Additional environment restrictions for the local-only guard. The
+   * real process environment is always checked too: injected env can
+   * tighten the guard, never loosen it.
+   */
   env?: Record<string, string | undefined>;
 }
 
@@ -69,6 +80,7 @@ export interface D1Like {
     run(): Promise<unknown>;
   };
   exec(sql: string): Promise<unknown>;
+  batch(statements: unknown[]): Promise<unknown>;
 }
 
 export interface DevHandle {
@@ -146,6 +158,79 @@ function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
+/**
+ * Split SQL into statements on top-level semicolons. Handles quoted
+ * strings/identifiers, line/block comments, and CREATE TRIGGER bodies
+ * (BEGIN/CASE ... END depth tracking) so migrations, seed, and imports
+ * can run as one atomic D1 batch() instead of exec().
+ */
+export function splitSql(sql: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let depth = 0;
+  let i = 0;
+  const push = () => {
+    const stmt = current.trim();
+    if (stmt) statements.push(stmt);
+    current = "";
+    depth = 0;
+  };
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    const next = sql[i + 1] ?? "";
+    if (ch === "'" || ch === '"' || ch === "`") {
+      // Quoted string/identifier; doubled quote is an escape.
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] === ch) {
+          if (sql[j + 1] === ch) j += 2;
+          else break;
+        } else j++;
+      }
+      current += sql.slice(i, Math.min(j + 1, sql.length));
+      i = j + 1;
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      const end = sql.indexOf("\n", i);
+      const stop = end === -1 ? sql.length : end;
+      current += sql.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      const stop = end === -1 ? sql.length : end + 2;
+      current += sql.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i;
+      while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j]!)) j++;
+      const word = sql.slice(i, j).toUpperCase();
+      if (word === "BEGIN" || word === "CASE") depth++;
+      else if (word === "END" && depth > 0) depth--;
+      current += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === ";" && depth === 0) {
+      push();
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  push();
+  return statements;
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
 const MIGRATION_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.sql$/;
 
 export function sortMigrations(migrations: Migration[]): Migration[] {
@@ -174,7 +259,17 @@ export async function loadMigrations(dir: string): Promise<Migration[]> {
 async function applyMigrationsAndSeed(
   db: D1Like,
   options: DevOptions,
+  mode: "initial" | "reset",
 ): Promise<void> {
+  // Fresh = no migration ledger yet. Seed runs only on fresh initial
+  // creation and on reset, never on reopen of persistent state.
+  const ledger = await db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' " +
+        "AND name='_edgecap_migrations'",
+    )
+    .first<{ name: string }>();
+  const fresh = ledger === null;
   await db.exec(
     "CREATE TABLE IF NOT EXISTS _edgecap_migrations " +
       "(name TEXT PRIMARY KEY, sha256 TEXT NOT NULL)",
@@ -196,29 +291,85 @@ async function applyMigrationsAndSeed(
       }
       continue;
     }
-    await db.exec(migration.sql);
-    await db
-      .prepare("INSERT INTO _edgecap_migrations (name, sha256) VALUES (?, ?)")
-      .bind(migration.name, digest)
-      .run();
+    // Atomic: migration statements + ledger row commit or roll back
+    // together (D1 batch), so a failed migration cannot half-apply.
+    await db.batch([
+      ...splitSql(migration.sql).map((stmt) => db.prepare(stmt)),
+      db
+        .prepare("INSERT INTO _edgecap_migrations (name, sha256) VALUES (?, ?)")
+        .bind(migration.name, digest),
+    ]);
   }
-  if (options.seedSql) await db.exec(options.seedSql);
+  if (mode !== "reset" && !fresh) return;
+  if (options.seedSql) {
+    const seed = splitSql(options.seedSql);
+    if (seed.length) await db.batch(seed.map((stmt) => db.prepare(stmt)));
+  }
   if (options.seedCredentials) {
     const { username, password } = options.seedCredentials;
     if (!username || !password) {
       throw new Error("seedCredentials requires non-empty username and password");
     }
-    await db.exec(
-      "CREATE TABLE IF NOT EXISTS _edgecap_local_credentials " +
-        "(username TEXT PRIMARY KEY, password_sha256 TEXT NOT NULL)",
-    );
-    await db
-      .prepare(
-        "INSERT OR REPLACE INTO _edgecap_local_credentials " +
-          "(username, password_sha256) VALUES (?, ?)",
-      )
-      .bind(username, sha256(password))
-      .run();
+    await db.batch([
+      db.prepare(
+        "CREATE TABLE IF NOT EXISTS _edgecap_local_credentials " +
+          "(username TEXT PRIMARY KEY, password_sha256 TEXT NOT NULL)",
+      ),
+      db
+        .prepare(
+          "INSERT OR REPLACE INTO _edgecap_local_credentials " +
+            "(username, password_sha256) VALUES (?, ?)",
+        )
+        .bind(username, sha256(password)),
+    ]);
+  }
+}
+
+interface SchemaObject {
+  type: string;
+  name: string;
+  tbl_name: string;
+  sql: string | null;
+}
+
+async function schemaObjects(db: D1Like): Promise<SchemaObject[]> {
+  const rows = await db
+    .prepare(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master " +
+        "WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .all<SchemaObject>();
+  return rows.results;
+}
+
+/**
+ * Drop views, triggers, then tables (indexes go with their tables).
+ * With includeCredentials=false the local credential table is kept.
+ * Runs as one atomic batch with foreign keys off for drop ordering.
+ */
+async function dropAllObjects(
+  db: D1Like,
+  includeCredentials: boolean,
+): Promise<void> {
+  const objects = await schemaObjects(db);
+  const keep = (o: SchemaObject) =>
+    !includeCredentials &&
+    (o.name === "_edgecap_local_credentials" ||
+      o.tbl_name === "_edgecap_local_credentials");
+  const order = ["view", "trigger", "table"];
+  const drops: string[] = [];
+  for (const type of order) {
+    for (const o of objects) {
+      if (o.type !== type || keep(o)) continue;
+      drops.push(`DROP ${type.toUpperCase()} IF EXISTS ${quoteIdent(o.name)}`);
+    }
+  }
+  if (!drops.length) return;
+  await db.exec("PRAGMA foreign_keys=OFF");
+  try {
+    await db.batch(drops.map((stmt) => db.prepare(stmt)));
+  } finally {
+    await db.exec("PRAGMA foreign_keys=ON");
   }
 }
 
@@ -239,55 +390,194 @@ function sqlLiteral(value: unknown): string {
 }
 
 async function exportSql(db: D1Like): Promise<string> {
-  const tables = await db
-    .prepare(
-      "SELECT name, sql FROM sqlite_master WHERE type='table' " +
-        "AND name NOT LIKE 'sqlite_%' AND name <> '_edgecap_local_credentials' " +
-        "ORDER BY name",
-    )
-    .all<{ name: string; sql: string }>();
+  const objects = (await schemaObjects(db)).filter(
+    (o) =>
+      o.name !== "_edgecap_local_credentials" &&
+      o.tbl_name !== "_edgecap_local_credentials",
+  );
+  const virtual = objects.filter((o) =>
+    /^CREATE\s+VIRTUAL\s+TABLE/i.test(o.sql ?? ""),
+  );
+  if (virtual.length) {
+    throw new Error(
+      "export refuses virtual tables (unsupported round-trip): " +
+        virtual.map((o) => o.name).join(", "),
+    );
+  }
+  const allTables = objects.filter((o) => o.type === "table" && o.sql);
+  // Foreign-key dependency order (parents first) so CREATE/INSERT
+  // replay does not depend on PRAGMA foreign_keys persisting across
+  // D1 exec calls. Alphabetical tie-break keeps export deterministic;
+  // FK cycles fall back to alphabetical for the remaining tables.
+  const tableNames = new Set(allTables.map((t) => t.name));
+  const deps = new Map<string, Set<string>>();
+  for (const table of allTables) {
+    const fks = await db
+      .prepare(`PRAGMA foreign_key_list(${quoteIdent(table.name)})`)
+      .all<{ table: string }>();
+    deps.set(
+      table.name,
+      new Set(
+        fks.results
+          .map((r) => r.table)
+          .filter((n) => tableNames.has(n) && n !== table.name),
+      ),
+    );
+  }
+  const tables: SchemaObject[] = [];
+  const placed = new Set<string>();
+  const remaining = [...allTables].sort((a, b) =>
+    a.name < b.name ? -1 : 1,
+  );
+  while (remaining.length) {
+    const idx = remaining.findIndex((t) =>
+      [...(deps.get(t.name) ?? [])].every((d) => placed.has(d)),
+    );
+    const [next] = remaining.splice(idx === -1 ? 0 : idx, 1);
+    tables.push(next!);
+    placed.add(next!.name);
+  }
   const lines: string[] = [
     "-- edgecap local D1 export (deterministic; local credentials excluded)",
   ];
-  for (const table of tables.results) {
+  for (const table of tables) {
     lines.push(`${table.sql};`);
+    // table_xinfo: hidden 2/3 = generated columns, excluded from INSERT.
+    const cols = await db
+      .prepare(`PRAGMA table_xinfo(${quoteIdent(table.name)})`)
+      .all<{ name: string; hidden: number }>();
+    const insertCols = cols.results.filter((c) => c.hidden === 0);
+    const withoutRowid = /WITHOUT\s+ROWID/i.test(table.sql ?? "");
+    const orderBy = withoutRowid
+      ? insertCols.map((c) => quoteIdent(c.name)).join(", ")
+      : "rowid";
     const rows = await db
-      .prepare(`SELECT * FROM "${table.name.replaceAll('"', '""')}" ORDER BY rowid`)
+      .prepare(
+        `SELECT ${insertCols.map((c) => quoteIdent(c.name)).join(", ")} ` +
+          `FROM ${quoteIdent(table.name)} ORDER BY ${orderBy}`,
+      )
       .all<Record<string, unknown>>();
     for (const row of rows.results) {
-      const columns = Object.keys(row);
-      const values = columns.map((c) => sqlLiteral(row[c]));
+      const values = insertCols.map((c) => sqlLiteral(row[c.name]));
       lines.push(
-        `INSERT INTO "${table.name.replaceAll('"', '""')}" ` +
-          `(${columns.map((c) => `"${c.replaceAll('"', '""')}"`).join(", ")}) ` +
+        `INSERT INTO ${quoteIdent(table.name)} ` +
+          `(${insertCols.map((c) => quoteIdent(c.name)).join(", ")}) ` +
           `VALUES (${values.join(", ")});`,
       );
     }
   }
+  // Indexes, views, triggers after data so triggers do not fire on
+  // import and unique indexes validate the final rows.
+  for (const type of ["index", "view", "trigger"]) {
+    for (const o of objects) {
+      if (o.type === type && o.sql) lines.push(`${o.sql};`);
+    }
+  }
   return `${lines.join("\n")}\n`;
+}
+
+async function validateImportCandidate(sql: string): Promise<void> {
+  // Prove the candidate applies cleanly on a disposable empty D1
+  // before any live table is touched.
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: "export default { fetch: () => new Response('check') };",
+      compatibilityDate: "2025-01-01",
+      d1Databases: { DB: "edgecap-import-check" },
+    }),
+  );
+  try {
+    const checkDb = (await mf.getD1Database("DB")) as unknown as D1Like;
+    await checkDb.exec("PRAGMA foreign_keys=OFF");
+    await checkDb.batch(splitSql(sql).map((stmt) => checkDb.prepare(stmt)));
+  } finally {
+    await mf.dispose();
+  }
 }
 
 async function importSql(db: D1Like, sql: string): Promise<void> {
   if (/\b(ATTACH|DETACH)\b/i.test(sql) || /\bVACUUM\s+INTO\b/i.test(sql)) {
     throw new Error("import refuses ATTACH/DETACH/VACUUM INTO statements");
   }
-  const tables = await db
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type='table' " +
-        "AND name NOT LIKE 'sqlite_%' AND name <> '_edgecap_local_credentials'",
-    )
-    .all<{ name: string }>();
-  for (const table of tables.results) {
-    await db.exec(`DROP TABLE IF EXISTS "${table.name.replaceAll('"', '""')}"`);
+  if (/_edgecap_local_credentials/i.test(sql)) {
+    throw new Error(
+      "import refuses _edgecap_local_credentials: local credentials are never imported",
+    );
   }
-  await db.exec(sql);
+  if (/CREATE\s+VIRTUAL\s+TABLE/i.test(sql)) {
+    throw new Error("import refuses virtual tables (unsupported round-trip)");
+  }
+  if (!splitSql(sql).length) throw new Error("import refuses empty SQL");
+  try {
+    await validateImportCandidate(sql);
+  } catch (error) {
+    throw new Error(
+      "import rejected, existing local data unchanged: " +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  }
+  const backup = await exportSql(db);
+  try {
+    await db.exec("PRAGMA foreign_keys=OFF");
+    try {
+      // Atomic replacement: drops + candidate in one D1 batch.
+      const objects = await schemaObjects(db);
+      const drops: string[] = [];
+      for (const type of ["view", "trigger", "table"]) {
+        for (const o of objects) {
+          if (o.type !== type) continue;
+          if (
+            o.name === "_edgecap_local_credentials" ||
+            o.tbl_name === "_edgecap_local_credentials"
+          ) {
+            continue;
+          }
+          drops.push(
+            `DROP ${type.toUpperCase()} IF EXISTS ${quoteIdent(o.name)}`,
+          );
+        }
+      }
+      await db.batch([
+        ...drops.map((stmt) => db.prepare(stmt)),
+        ...splitSql(sql).map((stmt) => db.prepare(stmt)),
+      ]);
+    } finally {
+      await db.exec("PRAGMA foreign_keys=ON");
+    }
+  } catch (error) {
+    // Belt and braces: restore the pre-import export, then rethrow.
+    try {
+      await dropAllObjects(db, false);
+      await db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        await db.batch(
+          splitSql(backup).map((stmt) => db.prepare(stmt)),
+        );
+      } finally {
+        await db.exec("PRAGMA foreign_keys=ON");
+      }
+    } catch {
+      throw new Error(
+        "import failed and backup restore also failed; local DB may be " +
+          "incomplete. Original error: " +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
+    throw new Error(
+      "import failed, prior local data restored from backup: " +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  }
 }
 
 export async function createDev(options: DevOptions): Promise<DevHandle> {
-  assertLocalOnly(options.env ?? process.env, options);
+  // Real environment always checked; injected env can only tighten.
+  assertLocalOnly(process.env, options);
+  if (options.env) assertLocalOnly(options.env, options);
   await mkdir(options.stateDir, { recursive: true });
 
-  let mf: Miniflare;
+  let mf: Miniflare | undefined;
   let db: D1Like;
 
   const start = async (): Promise<void> => {
@@ -322,11 +612,22 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
       }),
     );
     db = (await mf.getD1Database("DB")) as unknown as D1Like;
-    await applyMigrationsAndSeed(db, options);
+    await applyMigrationsAndSeed(db, options, "initial");
   };
 
   const t0 = performance.now();
-  await start();
+  try {
+    await start();
+  } catch (error) {
+    // Never leak a running Miniflare instance on a failed start
+    // (e.g. changed migration, invalid seed).
+    try {
+      await mf?.dispose();
+    } catch {
+      // Instance may not have finished starting; original error wins.
+    }
+    throw error;
+  }
   const coldMs = performance.now() - t0;
 
   let disposed = false;
@@ -336,29 +637,19 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
       return db;
     },
     fetch: (path, init) =>
-      mf.dispatchFetch(
+      mf!.dispatchFetch(
         new URL(path, "http://localhost"),
         // Miniflare's RequestInit (workers-types) vs Node/DOM lib types.
         init as never,
       ) as Promise<Response>,
     async reset() {
-      // In-place DB reset: drop every local table (incl. migration and
-      // credential bookkeeping), then re-apply migrations + seed. The
-      // Miniflare instance stays up, so reset is a SQLite operation,
-      // not a runtime restart.
+      // In-place DB reset: drop every local schema object (views,
+      // triggers, tables incl. migration/credential bookkeeping),
+      // then re-apply migrations + seed. The Miniflare instance stays
+      // up, so reset is a SQLite operation, not a runtime restart.
       const startMs = performance.now();
-      const tables = await db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' " +
-            "AND name NOT LIKE 'sqlite_%'",
-        )
-        .all<{ name: string }>();
-      for (const table of tables.results) {
-        await db.exec(
-          `DROP TABLE IF EXISTS "${table.name.replaceAll('"', '""')}"`,
-        );
-      }
-      await applyMigrationsAndSeed(db, options);
+      await dropAllObjects(db, true);
+      await applyMigrationsAndSeed(db, options, "reset");
       return { ms: performance.now() - startMs };
     },
     exportSql: () => exportSql(db),
@@ -366,7 +657,7 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
     async dispose() {
       if (disposed) return;
       disposed = true;
-      await mf.dispose();
+      await mf?.dispose();
     },
   };
 }

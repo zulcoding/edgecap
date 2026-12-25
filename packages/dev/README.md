@@ -8,25 +8,35 @@ D1/SQLite with deterministic migrations/seed/reset and a DB CLI.
 - **Zero account/token/internet.** `createDev` hard-rejects production env
   markers (`NODE_ENV`/`EDGECAP_ENV=production`), any
   `CLOUDFLARE_API_TOKEN`/`CF_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID`/
-  `CF_ACCOUNT_ID` in env, and any `accountId`/`apiToken` option. Worker
-  outbound `fetch` is refused locally (403), so the preview cannot reach
-  the internet.
+  `CF_ACCOUNT_ID` in env, and any `accountId`/`apiToken` option. The real
+  process environment is always checked; an injected `env` option can
+  only add restrictions, never loosen the guard. Worker outbound `fetch`
+  is refused locally (403), so the preview cannot reach the internet.
 - **Local D1.** State persists as SQLite under `<stateDir>/d1`, bound as
   `DB` in the Worker. Migrations apply in name order, are checksum-pinned
   in `_edgecap_migrations`, and a changed applied migration is an error
   (add a new migration or reset).
-- **Deterministic seed/reset.** Seed SQL runs after migrations on
-  create/reset; `reset()` wipes local D1 state and re-applies both,
-  returning measured milliseconds.
+- **Deterministic seed/reset.** Migrations apply atomically with their
+  ledger row (D1 batch). Seed SQL/credentials run only on first
+  initialization of a fresh `stateDir` and on `reset()` — never on
+  reopen, so local edits to seeded rows survive restarts and plain
+  `INSERT` seeds are safe. `reset()` drops all local schema objects
+  (views/triggers/tables) and re-applies migrations + seed, returning
+  measured milliseconds.
 - **Seed credentials are local-only.** Stored SHA-256 hashed in
   `_edgecap_local_credentials` inside the local DB, never exported, and
   the production guard above applies before anything starts.
 - **Static assets bypass the Worker.** With `assetsDir`, only
   `workerRoutes` (default `/api/*`) invoke the Worker; other paths are
   served as assets.
-- **Export/import.** `exportSql()` is a deterministic SQL dump (tables and
-  rows sorted, credentials excluded). `importSql()` replaces user tables
-  and refuses `ATTACH`/`DETACH`/`VACUUM INTO`.
+- **Export/import.** `exportSql()` is a deterministic SQL dump (tables,
+  rows, indexes, views, triggers; `WITHOUT ROWID` and generated columns
+  handled; credentials excluded; virtual tables explicitly refused).
+  `importSql()` first proves the candidate on a disposable empty D1 —
+  an invalid/truncated dump is rejected with existing data untouched —
+  then replaces schema atomically in one batch, restoring a pre-import
+  backup if replacement still fails. `ATTACH`/`DETACH`/`VACUUM INTO`,
+  credential-table, virtual-table, and empty imports are refused.
 
 ## Usage
 
