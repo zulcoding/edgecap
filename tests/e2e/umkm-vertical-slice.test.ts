@@ -22,15 +22,13 @@
  *   exported handlers and rejects inline ones. No source form
  *   satisfies both today. This fixture uses the emitter form, so
  *   checker-safe-mode reports EC110 per route and nothing else.
- * GAP-2 validators stub (issue #10): routes carrying input schemas
- *   answer 422 validation_failed. Param schemas are extractor-
- *   required (EC005) and a body schema is required for the worker
- *   to read a body, so search/detail/inquiry currently 422 over
- *   HTTP; only schema-less catalog/status serve.
+ * GAP-2 CLOSED by issue #10: compiled validators serve
+ *   search/detail/inquiry over HTTP; assertions below expect real
+ *   200 bodies, unknown slug 404, honeypot fake-ok storing nothing.
  * GAP-3 dev single-script: createDev takes one script string; the
  *   generated worker imports handler/validator sibling modules.
  *   This harness assembles a single-file bundle (transpiled handlers
- *   + contract sql/fail + validators stub + generated worker with
+ *   + contract sql/fail + compiled validators + generated worker with
  *   import lines removed) — the bundling a CLI (#19) must own.
  * GAP-4 auth binding: dev has no way to provide env.EDGECAP_AUTH.
  *   Unauthenticated owner requests still 401 before the binding is
@@ -222,11 +220,15 @@ async function buildBundle(): Promise<{
     `return { ${handlerImports.map((h) => h.name).join(", ")} };`,
     "})();",
   ].join("\n");
-  const script = [
-    handlerModule,
-    inlineModule(emitted.validatorsStub),
-    workerBody,
+  // Validators and worker both declare ROUTES-style names; scope the
+  // validators in an IIFE exposing only validateInput.
+  const validatorsModule = [
+    "const validateInput = (() => {",
+    inlineModule(emitted.validators),
+    "return validateInput;",
+    "})();",
   ].join("\n");
+  const script = [handlerModule, validatorsModule, workerBody].join("\n");
   // Assembly must not leave dangling module specifiers behind.
   expect(script).not.toMatch(/^import\s/m);
   expect(script).toContain("export default");
@@ -274,33 +276,31 @@ describe("local e2e vertical slice: UMKM fixture (no live Cloudflare)", () => {
       ]);
       expect(listBody.items[1]?.priceMinor).toBe(8500000);
 
-      // --- prefix search + product detail: GAP-2 (issue #10) ---
-      // Param routes must declare input.params (extractor EC005), and
-      // the emitter validators stub fail-closes any schema route with
-      // 422 until compiled validators (#10) replace it. These two
-      // assertions are the failing-assertion marker for that gap:
-      // when #10 lands they must flip to 200 search/detail bodies
-      // (kopi-arabika only; draft never leaks; unknown slug 404
-      // problem+json no-store).
+      // --- prefix search + product detail (compiled validators) ---
       const search = await dev.fetch("/api/search/kopi");
-      expect(search.status).toBe(422);
-      expect(((await search.json()) as { code: string }).code).toBe(
-        "validation_failed",
-      );
+      expect(search.status).toBe(200);
+      const searchBody = (await search.json()) as {
+        items: { slug: string }[];
+      };
+      expect(searchBody.items.map((i) => i.slug)).toEqual(["kopi-arabika"]);
       const detail = await dev.fetch("/api/products/kopi-arabika");
-      expect(detail.status).toBe(422);
-      expect(detail.headers.get("content-type")).toContain(
+      expect(detail.status).toBe(200);
+      const detailBody = (await detail.json()) as {
+        slug: string;
+        priceMinor: number;
+      };
+      expect(detailBody.slug).toBe("kopi-arabika");
+      expect(detailBody.priceMinor).toBe(8500000);
+      const unknown = await dev.fetch("/api/products/tidak-ada");
+      expect(unknown.status).toBe(404);
+      expect(unknown.headers.get("content-type")).toContain(
         "application/problem+json",
       );
-      expect(detail.headers.get("cache-control")).toContain("no-store");
+      expect(unknown.headers.get("cache-control")).toContain("no-store");
 
-      // --- inquiry + honeypot: GAP-2 (issue #10) ---
-      // A body schema is required for the generated worker to read a
-      // body at all, and the validators stub then 422s it. Both the
-      // real inquiry and the honeypot submission are blocked before
-      // the handler; nothing is stored. When #10 lands these flip
-      // to 200 {ok:true}, exactly one stored row (Budi), honeypot
-      // fake-ok storing nothing.
+      // --- inquiry + honeypot (compiled validators) ---
+      // Real inquiry stores exactly one row; honeypot fake-ok
+      // stores nothing.
       const inquiry = await dev.fetch("/api/inquiries", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -311,7 +311,8 @@ describe("local e2e vertical slice: UMKM fixture (no live Cloudflare)", () => {
           website: "",
         }),
       });
-      expect(inquiry.status).toBe(422);
+      expect(inquiry.status).toBe(200);
+      expect(((await inquiry.json()) as { ok: boolean }).ok).toBe(true);
       const honeypot = await dev.fetch("/api/inquiries", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -322,11 +323,14 @@ describe("local e2e vertical slice: UMKM fixture (no live Cloudflare)", () => {
           website: "https://spam.example",
         }),
       });
-      expect(honeypot.status).toBe(422);
+      expect(honeypot.status).toBe(200);
+      expect(((await honeypot.json()) as { ok: boolean }).ok).toBe(true);
       const stored = await dev.db
         .prepare("SELECT name, contact FROM inquiries ORDER BY id")
         .all<{ name: string; contact: string }>();
-      expect(stored.results).toEqual([]);
+      expect(stored.results).toEqual([
+        { name: "Budi", contact: "budi@example.test" },
+      ]);
 
       // --- admin auth-off notice (password login OFF on free tier) ---
       const status = await dev.fetch("/api/admin/status");
@@ -355,9 +359,9 @@ describe("local e2e vertical slice: UMKM fixture (no live Cloudflare)", () => {
       // --- quota diagnostics: counts recorded, estimate-labeled ---
       const quota = dev.quota();
       expect(quota.estimate).toBe(true);
-      expect(quota.totals.workerRequests).toBe(7);
-      // Only catalog reached D1; GAP-2 routes 422 before handlers.
-      expect(quota.totals.d1Queries).toBe(1);
+      expect(quota.totals.workerRequests).toBe(8);
+      // Catalog+search+detail+unknown-slug+inquiry insert reached D1.
+      expect(quota.totals.d1Queries).toBe(5);
       expect(quota.totals.externalSubrequests).toBe(0);
       expect(
         quota.lastRequests.some(
@@ -375,8 +379,8 @@ describe("local e2e vertical slice: UMKM fixture (no live Cloudflare)", () => {
         quota: { totals: { workerRequests: number; d1Queries: number } };
       };
       expect(hudBody.estimate).toBe(true);
-      expect(hudBody.quota.totals.workerRequests).toBe(7);
-      expect(hudBody.quota.totals.d1Queries).toBe(1);
+      expect(hudBody.quota.totals.workerRequests).toBe(8);
+      expect(hudBody.quota.totals.d1Queries).toBe(5);
 
       // --- export ZIP: catalog in, sessions/hashes out ---
       const tables: Record<string, SqlRow[]> = {};
@@ -454,8 +458,8 @@ describe("local e2e vertical slice: UMKM fixture (no live Cloudflare)", () => {
       const freshInquiries = await fresh.db
         .prepare("SELECT name FROM inquiries")
         .all<{ name: string }>();
-      // GAP-2: inquiry never reached the handler, so none to export.
-      expect(freshInquiries.results).toEqual([]);
+      // The stored inquiry round-trips through export/import.
+      expect(freshInquiries.results).toEqual([{ name: "Budi" }]);
 
       console.info(
         `[e2e] total ms=${Math.round(performance.now() - t0)} ` +

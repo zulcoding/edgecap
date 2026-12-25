@@ -106,6 +106,29 @@ afterAll(() => {
 });
 
 // ------------------------------------------------------- failure artifact
+/** Typed encoding so repro artifacts preserve undefined/NaN/-0/bigint
+ *  instead of JSON round-trip collapsing them to null/absent. */
+function encodeForArtifact(value: unknown): unknown {
+  if (value === undefined) return { $type: "undefined" };
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    return { $type: "number", value: String(value) };
+  }
+  if (typeof value === "number" && Object.is(value, -0)) {
+    return { $type: "number", value: "-0" };
+  }
+  if (typeof value === "bigint") return { $type: "bigint", value: String(value) };
+  if (Array.isArray(value)) return value.map(encodeForArtifact);
+  if (typeof value === "object" && value !== null) {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+        k,
+        encodeForArtifact(v),
+      ]),
+    );
+  }
+  return value;
+}
+
 function failCase(
   family: string,
   index: number,
@@ -116,7 +139,14 @@ function failCase(
   const artifactPath =
     process.env["EDGECAP_FUZZ_ARTIFACT"] ??
     join(tmpdir(), "edgecap-fuzz-failure.json");
-  const repro = { seed: SEED, family, index, input, expected, actual };
+  const repro = {
+    seed: SEED,
+    family,
+    index,
+    input: encodeForArtifact(input),
+    expected: encodeForArtifact(expected),
+    actual: encodeForArtifact(actual),
+  };
   try {
     writeFileSync(artifactPath, JSON.stringify(repro, null, 2) + "\n");
   } catch {
@@ -124,8 +154,9 @@ function failCase(
   }
   throw new Error(
     `fuzz mismatch family=${family} index=${index} seed=${SEED} ` +
-      `artifact=${artifactPath} input=${JSON.stringify(input)} ` +
-      `expected=${JSON.stringify(expected)} actual=${JSON.stringify(actual)}`,
+      `artifact=${artifactPath} input=${JSON.stringify(encodeForArtifact(input))} ` +
+      `expected=${JSON.stringify(encodeForArtifact(expected))} ` +
+      `actual=${JSON.stringify(encodeForArtifact(actual))}`,
   );
 }
 
@@ -178,24 +209,49 @@ type WorkerFetch = (
   env: Record<string, unknown>,
 ) => Promise<Response>;
 
-/** Assemble emitted worker + validators + stub handlers in one scope. */
-function materializeWorker(manifest: Manifest): WorkerFetch {
+/** Assemble emitted worker + validators + stub handlers in one scope.
+ *  Stubs are bound by MANIFEST handler identity: the import alias in
+ *  emitted code is parsed separately and each stub reports the
+ *  manifest handler name it was imported as. The oracle expects the
+ *  handler name from the manifest route definition, never from the
+ *  emitted route table, so a swapped alias in the table dispatches
+ *  the wrong identity and fails (mutation-tested below). */
+function materializeWorker(
+  manifest: Manifest,
+  mutateCode?: (code: string) => string,
+): WorkerFetch {
   const emitted = emitWorker(manifest);
-  // Map generated handler alias -> route key from the route table.
-  const aliasRoute = new Map<string, string>();
-  for (const m of emitted.code.matchAll(
-    /"key":\s*"([^"]+)"[\s\S]*?handler: (h\d+)/g,
+  const code = mutateCode ? mutateCode(emitted.code) : emitted.code;
+  const aliasName = new Map<string, string>();
+  for (const m of code.matchAll(
+    /import \{ (\w+) as (h\d+) \} from "[^"]+";/g,
   )) {
-    aliasRoute.set(m[2] as string, m[1] as string);
+    aliasName.set(m[2] as string, m[1] as string);
   }
-  const handlers = [...aliasRoute.entries()]
+  for (const m of code.matchAll(/import (h\d+) from "[^"]+";/g)) {
+    aliasName.set(m[1] as string, "default");
+  }
+  const manifestNames = new Set(
+    manifest.routes.map((r) => r.handler.name ?? "default"),
+  );
+  const importedNames = new Set(aliasName.values());
+  if (
+    manifestNames.size !== importedNames.size ||
+    [...manifestNames].some((n) => !importedNames.has(n))
+  ) {
+    throw new Error(
+      `emitted handler imports ${JSON.stringify([...importedNames])} ` +
+        `!= manifest handler names ${JSON.stringify([...manifestNames])}`,
+    );
+  }
+  const handlers = [...aliasName.entries()]
     .map(
-      ([alias, key]) =>
-        `const ${alias} = async (ctx) => ({ route: ${JSON.stringify(key)}, ` +
+      ([alias, name]) =>
+        `const ${alias} = async (ctx) => ({ handler: ${JSON.stringify(name)}, ` +
         `params: ctx.input.params, query: ctx.input.query, body: ctx.input.body ?? null });`,
     )
     .join("\n");
-  const workerBody = stripModule(emitted.code).replace(
+  const workerBody = stripModule(code).replace(
     /export\s+default\s*\{/,
     "const __worker = {",
   );
@@ -311,7 +367,7 @@ const fuzzManifest: Manifest = {
 // ============================================================ router oracle
 interface OracleResult {
   status: number;
-  route?: string;
+  handler?: string;
   params?: Record<string, string>;
   query?: Record<string, unknown>;
   allow?: string[];
@@ -419,7 +475,7 @@ function routerOracle(method: string, rawUrl: string): OracleResult {
   }
   return {
     status: 200,
-    route: `${r.method} ${r.path}`,
+    handler: r.handler.name ?? "default",
     params: match.params,
     query,
   };
@@ -479,13 +535,13 @@ describe("fuzz differential (issue #11)", { timeout: 60_000 }, () => {
       let actual: OracleResult = { status: res.status };
       if (res.status === 200 && method !== "HEAD") {
         const parsed = JSON.parse(text) as {
-          route: string;
+          handler: string;
           params: Record<string, string>;
           query: Record<string, unknown>;
         };
         actual = {
           status: 200,
-          route: parsed.route,
+          handler: parsed.handler,
           params: parsed.params,
           query: parsed.query,
         };
@@ -501,7 +557,7 @@ describe("fuzz differential (issue #11)", { timeout: 60_000 }, () => {
       check(res.status === expected.status, "router", i, input, expected, actual);
       if (expected.status === 200 && method !== "HEAD") {
         check(
-          actual.route === expected.route &&
+          actual.handler === expected.handler &&
             canon(actual.params) === canon(expected.params) &&
             canon(actual.query) === canon(expected.query),
           "router",
@@ -774,7 +830,7 @@ describe("fuzz differential (issue #11)", { timeout: 60_000 }, () => {
           { body: value },
           { hasParams: false, hasQuery: false, hasBody: true },
         );
-        const input = { schema, value: JSON.parse(JSON.stringify(value ?? null)) as unknown };
+        const input = { schema, value };
         check(actual.ok === expected.ok, "validator", index, input, expected.ok, actual.ok);
         if (expected.ok && actual.ok) {
           check(
@@ -1384,6 +1440,44 @@ describe("fuzz differential (issue #11)", { timeout: 60_000 }, () => {
       }
     }
     counts["export"] = N;
+  });
+
+  it("mutation: swapped handler alias in route table is detected", async () => {
+    // Swap the handler aliases of two routes in the emitted table.
+    // Stubs report manifest handler identity, so dispatch must now
+    // disagree with the manifest oracle; if this ever passes, the
+    // router oracle has become self-referential again.
+    const emitted = emitWorker(fuzzManifest);
+    const aliasByName = new Map(
+      [...emitted.code.matchAll(/import \{ (\w+) as (h\d+) \} from "[^"]+";/g)].map(
+        (m) => [m[1] as string, m[2] as string],
+      ),
+    );
+    const first = aliasByName.get("listProducts") as string;
+    const second = aliasByName.get("featured") as string;
+    expect(first).toBeTruthy();
+    expect(second).toBeTruthy();
+    expect(first).not.toBe(second);
+    const mutated = materializeWorker(fuzzManifest, (code) =>
+      code
+        .replace(`handler: ${first}`, "handler: __SWAP__")
+        .replace(`handler: ${second}`, `handler: ${first}`)
+        .replace("handler: __SWAP__", `handler: ${second}`),
+    );
+    const res = await mutated(
+      new Request("https://fuzz.example/api/products"),
+      {},
+    );
+    const body = (await res.json()) as { handler: string };
+    expect(body.handler).not.toBe("listProducts");
+    const clean = materializeWorker(fuzzManifest);
+    const okRes = await clean(
+      new Request("https://fuzz.example/api/products"),
+      {},
+    );
+    expect(((await okRes.json()) as { handler: string }).handler).toBe(
+      "listProducts",
+    );
   });
 
   it("corpus accounting: >=15000 seeded cases", () => {
