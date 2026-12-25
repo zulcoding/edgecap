@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { hudJson, renderHudHtml, type HudState } from "./hud.js";
 import {
   QUOTA_HEADER,
   QuotaTracker,
@@ -24,6 +25,55 @@ import {
   type QuotaDiagnostics,
   type RouteBudget,
 } from "./quota.js";
+import {
+  summarizeTiming,
+  type TimingKind,
+  type TimingScope,
+  type TimingSummary,
+} from "./timing.js";
+import {
+  WatchSession,
+  nodeWatchSource,
+  type BuildDiagnostic,
+  type BuildFn,
+  type BuildOutput,
+  type WatchSource,
+  type WatchState,
+} from "./watch.js";
+
+export {
+  escapeHtml,
+  hudJson,
+  renderHudHtml,
+  type HudState,
+} from "./hud.js";
+export {
+  MIN_TIMING_RUNS,
+  RELOAD_ONLY_LABEL,
+  SHARED_MACHINE_LABEL,
+  TIMING_THRESHOLDS,
+  formatTimingReport,
+  percentile,
+  runAlternatingTiming,
+  runTimingScenario,
+  summarizeTiming,
+  type AlternatingTiming,
+  type TimingKind,
+  type TimingScope,
+  type TimingSummary,
+  type TimingThreshold,
+  type TimingVerdict,
+} from "./timing.js";
+export {
+  WatchSession,
+  nodeWatchSource,
+  type BuildDiagnostic,
+  type BuildFn,
+  type BuildOutput,
+  type WatchSessionOptions,
+  type WatchSource,
+  type WatchState,
+} from "./watch.js";
 
 export {
   FREE_LIMITS,
@@ -162,6 +212,45 @@ export interface DevHandle {
   exportSql(): Promise<string>;
   /** Replace local user tables with an export produced by exportSql(). */
   importSql(sql: string): Promise<void>;
+  /**
+   * Hot-swap the Worker script in place (Miniflare setOptions, same
+   * stateDir): local D1/KV rows survive, no runtime restart. New
+   * migrations (by name) apply before the swap, but only after
+   * expand-only admission (assertExpandOnlyMigration) validates every
+   * pending migration before any migration write: destructive or
+   * contract SQL (DROP/DELETE/UPDATE/destructive ALTER/...) is
+   * rejected with diagnostics, because restoring the old script
+   * cannot restore deleted local data. A changed applied migration
+   * is an error, as at startup. If the swap (setOptions or the
+   * bindings refresh after it) fails, the last-good script is
+   * restored and bindings refreshed again before the error is
+   * rethrown; if that restore also fails the error and HUD
+   * diagnostics say the preview may be down instead of claiming
+   * last-good. Returns measured reload-only ms (excludes FS watch,
+   * debounce, build, and any verified fetch — not a PRD gate sample)
+   * and whether this was a handler-only or schema reload. Concurrent
+   * fetch() calls wait out the swap instead of hitting a half-swapped
+   * runtime.
+   */
+  reload(
+    script: string,
+    options?: { migrations?: Migration[] },
+  ): Promise<{ ms: number; kind: "handler" | "schema" }>;
+  /**
+   * Watch files and rebuild+hot-swap on change. `build` is injected
+   * (wire checker/compiler in the caller); error diagnostics or a
+   * throwing build keep the last-good Worker and surface in the HUD
+   * overlay. Pass `paths` for the real fs watcher or a fake
+   * `source` in tests.
+   */
+  watch(options: {
+    build: BuildFn;
+    paths?: readonly string[];
+    source?: WatchSource;
+    debounceMs?: number;
+  }): WatchSession;
+  /** HUD payload: quota estimate + diagnostics + watch + timings. */
+  hud(): HudState;
   dispose(): Promise<void>;
   /** Measured create+migrate+seed time of this handle. */
   coldMs: number;
@@ -318,10 +407,208 @@ export async function loadMigrations(dir: string): Promise<Migration[]> {
   return sortMigrations(migrations);
 }
 
+/**
+ * Strip string literals and comments for statement classification,
+ * keeping quoted identifiers as bare words so reserved-name checks
+ * still see them. Classification only — never executed.
+ */
+function sqlForClassification(statement: string): string {
+  let out = "";
+  let i = 0;
+  while (i < statement.length) {
+    const ch = statement[i]!;
+    const next = statement[i + 1] ?? "";
+    if (ch === "-" && next === "-") {
+      const end = statement.indexOf("\n", i);
+      i = end === -1 ? statement.length : end;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = statement.indexOf("*/", i + 2);
+      i = end === -1 ? statement.length : end + 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < statement.length) {
+        if (statement[j] === "'") {
+          if (statement[j + 1] === "'") j += 2;
+          else break;
+        } else j++;
+      }
+      out += " '' ";
+      i = j + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      const end = statement.indexOf(close, i + 1);
+      const stop = end === -1 ? statement.length : end;
+      out += ` ${statement.slice(i + 1, stop).replace(/[^A-Za-z0-9_]/g, "_")} `;
+      i = stop + 1;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+const EXPAND_ONLY_ALLOWED =
+  "allowed: CREATE TABLE/INDEX/VIEW, ALTER TABLE ... ADD COLUMN " +
+  "(nullable, or NOT NULL with DEFAULT) — schema-only DDL, no DML";
+
+/**
+ * Expand-only admission for a migration that would run against a
+ * database holding local rows (hot-swap reload, or reopen with a new
+ * migration). Migrations commit before the new script is proven, and
+ * restoring the last-good script cannot restore deleted data, so
+ * anything destructive/contract — or not provably expand-only — is
+ * rejected before any migration write. Fail closed: unknown
+ * statement heads, triggers (bodies can mutate/delete on future
+ * writes), CTE-fronted writes, PRAGMA/ATTACH/VACUUM, and references
+ * to reserved `_edgecap_`/`sqlite_` objects are all refused. INSERT
+ * is refused too, even plain INSERT: an existing UNIQUE/PK
+ * ON CONFLICT REPLACE policy or an INSERT trigger on the target can
+ * replace/mutate/delete pre-existing rows, and a later script-swap
+ * failure cannot undo that. Hot migrations are schema-only additive
+ * DDL; data backfill belongs in an explicit separate step (seed on
+ * fresh/reset, or a snapshot-backed operation), never a save.
+ * Destructive schema changes remain possible only through an
+ * explicit reset() of the local DB, never as a side effect of a save.
+ */
+export function assertExpandOnlyMigration(migration: Migration): void {
+  const statements = splitSql(migration.sql);
+  statements.forEach((statement, index) => {
+    const normalized = sqlForClassification(statement).toUpperCase();
+    const words = normalized.match(/[A-Z_][A-Z0-9_]*/g) ?? [];
+    if (!words.length) return; // comment-only statement: no-op
+    const reject = (reason: string): never => {
+      throw new Error(
+        `migration ${migration.name} statement ${index + 1} rejected ` +
+          `before any migration write: ${reason}. Migrations applied ` +
+          `to existing local data must be expand-only (${EXPAND_ONLY_ALLOWED}); ` +
+          "split destructive/contract changes into an explicit local " +
+          "reset() instead of a hot-swap. Last-good worker and local " +
+          "rows are unchanged.",
+      );
+    };
+    if (words.some((w) => w.startsWith("_EDGECAP_") || w.startsWith("SQLITE_"))) {
+      reject("references a reserved _edgecap_/sqlite_ object");
+    }
+    const head = words[0]!;
+    const has = (...seq: string[]) =>
+      words.some((_, i) => seq.every((w, j) => words[i + j] === w));
+    switch (head) {
+      case "CREATE": {
+        const kind = words[1] === "UNIQUE" ? words[2] : words[1];
+        if (kind === "TABLE" && words[1] !== "UNIQUE") {
+          if (
+            /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[A-Z_][A-Z0-9_]*(?:\s*\.\s*[A-Z_][A-Z0-9_]*)?\s+AS\s+/.test(
+              normalized,
+            )
+          ) {
+            reject("CREATE TABLE ... AS SELECT copies data; hot migrations are schema-only DDL, backfill separately");
+          }
+          return;
+        }
+        if (kind === "INDEX" || kind === "VIEW") return;
+        reject(
+          kind === "TRIGGER"
+            ? "CREATE TRIGGER is not verifiably expand-only (its body can update/delete on future writes)"
+            : `CREATE ${kind ?? ""} is not expand-only`.trim(),
+        );
+        break;
+      }
+      case "ALTER": {
+        if (
+          !/^\s*ALTER\s+TABLE\s+(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?[A-Z_][A-Z0-9_]*\s+ADD\s+(?:COLUMN\s+)?/.test(
+            normalized,
+          )
+        ) {
+          reject("only ALTER TABLE ... ADD COLUMN is expand-only (DROP/RENAME COLUMN/TABLE are contract changes)");
+        }
+        if (has("PRIMARY", "KEY") || has("UNIQUE")) {
+          reject("ADD COLUMN with PRIMARY KEY/UNIQUE constrains existing rows");
+        }
+        if (has("NOT", "NULL") && !has("DEFAULT")) {
+          reject("ADD COLUMN NOT NULL without DEFAULT cannot be satisfied by existing rows");
+        }
+        return;
+      }
+      case "INSERT":
+        // Even plain INSERT is not provably additive against an
+        // existing DB: a UNIQUE/PK ON CONFLICT REPLACE policy or an
+        // INSERT trigger on the target can replace/mutate/delete
+        // pre-existing rows before the new script is proven.
+        reject(
+          "INSERT (data-mutating DML) is not schema-only expand DDL: " +
+            "an existing ON CONFLICT REPLACE policy or INSERT trigger " +
+            "can replace/delete pre-existing rows; backfill via an " +
+            "explicit separate/snapshot step, not a hot migration",
+        );
+        break;
+      case "DROP":
+      case "DELETE":
+      case "UPDATE":
+      case "REPLACE":
+        reject(`${head} destroys or overwrites existing local data`);
+        break;
+      case "WITH":
+        reject("CTE-fronted statements can hide UPDATE/DELETE/INSERT; hot migrations are schema-only DDL, backfill separately");
+        break;
+      default:
+        reject(`${head} is not a provably expand-only migration statement`);
+    }
+  });
+}
+
+/** Restore of the last-good worker also failed: preview may be down. */
+export class SwapRestoreError extends Error {
+  override readonly name = "SwapRestoreError";
+  readonly previewMayBeDown = true;
+}
+
+/**
+ * Swap transaction boundary: apply the new script AND refresh
+ * bindings inside the rollback try. A bindings-refresh failure after
+ * a successful setOptions is a failed swap, not a success — the
+ * last-good script is restored and bindings refreshed again. Only
+ * if that restore path also fails is SwapRestoreError thrown, so
+ * callers report "preview may be down" instead of claiming the
+ * last-good worker is serving. Exported as the test seam for the
+ * refresh-failure paths Miniflare cannot be made to produce.
+ */
+export async function swapWorkerWithRestore(steps: {
+  apply: () => Promise<void>;
+  refresh: () => Promise<void>;
+  restore: () => Promise<void>;
+}): Promise<void> {
+  try {
+    await steps.apply();
+    await steps.refresh();
+  } catch (swapError) {
+    try {
+      await steps.restore();
+      await steps.refresh();
+    } catch (restoreError) {
+      throw new SwapRestoreError(
+        "reload failed and restoring the last-good worker also " +
+          "failed; preview may be down, dispose and recreate. " +
+          `Reload: ${swapError instanceof Error ? swapError.message : String(swapError)}; ` +
+          `restore: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+      );
+    }
+    throw swapError;
+  }
+}
+
 async function applyMigrationsAndSeed(
   db: D1Like,
   options: DevOptions,
-  mode: "initial" | "reset",
+  mode: "initial" | "reset" | "reload",
 ): Promise<void> {
   await db.exec(
     "CREATE TABLE IF NOT EXISTS _edgecap_migrations " +
@@ -343,6 +630,19 @@ async function applyMigrationsAndSeed(
     .prepare("SELECT name, sha256 FROM _edgecap_migrations")
     .all<{ name: string; sha256: string }>();
   const appliedByName = new Map(applied.results.map((r) => [r.name, r.sha256]));
+  // Admission before writes: validate the whole pending set (changed
+  // applied migrations, then expand-only when existing local rows are
+  // at stake) before applying any of it, so a destructive later
+  // migration cannot leave an earlier one committed behind a failed
+  // swap. Fresh first-init (no marker, nothing applied, no rows to
+  // lose) and explicit reset() (the user asked to wipe) are the only
+  // unrestricted paths; reload and reopen-with-new-migration are not.
+  // Only the idempotent ledger/meta CREATE IF NOT EXISTS above
+  // precedes admission, so the pending set is knowable.
+  const protectExisting =
+    mode === "reload" ||
+    (mode !== "reset" && (initialized || appliedByName.size > 0));
+  const pending: { migration: Migration; digest: string }[] = [];
   for (const migration of sortMigrations(options.migrations ?? [])) {
     const digest = sha256(migration.sql);
     const prior = appliedByName.get(migration.name);
@@ -356,6 +656,10 @@ async function applyMigrationsAndSeed(
       }
       continue;
     }
+    if (protectExisting) assertExpandOnlyMigration(migration);
+    pending.push({ migration, digest });
+  }
+  for (const { migration, digest } of pending) {
     // Atomic: migration statements + ledger row commit or roll back
     // together (D1 batch), so a failed migration cannot half-apply.
     await db.batch([
@@ -688,12 +992,23 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
   const tracker = new QuotaTracker();
   const quotaEnabled = options.quota !== false;
 
-  const start = async (): Promise<void> => {
-    mf = new Miniflare(
-      convertV4MiniflareOptions({
+  // Last-good script/migrations: reload() swaps these only after the
+  // new script is live, and restores them if a swap fails.
+  let currentScript = options.script;
+  let currentMigrations: Migration[] = [...(options.migrations ?? [])];
+  let lastDiagnostics: BuildDiagnostic[] = [];
+  const timingSamples: Record<TimingKind, number[]> = {
+    cold: [],
+    handler: [],
+    schema: [],
+  };
+  const watchSessions = new Set<WatchSession>();
+
+  const mfOptions = (script: string) =>
+    convertV4MiniflareOptions({
         ...(quotaEnabled
-          ? { modules: quotaModules(options.script) }
-          : { modules: true, script: options.script }),
+          ? { modules: quotaModules(script) }
+          : { modules: true, script }),
         compatibilityDate: options.compatibilityDate ?? "2025-01-01",
         // Stable local id so reopening the same stateDir reuses the
         // same SQLite file instead of minting a fresh database.
@@ -719,12 +1034,18 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
               },
             }
           : {}),
-      }),
-    );
-    db = (await mf.getD1Database("DB")) as unknown as D1Like;
+    });
+
+  const refreshBindings = async (): Promise<void> => {
+    db = (await mf!.getD1Database("DB")) as unknown as D1Like;
     if (options.kv) {
-      kv = (await mf.getKVNamespace("KV")) as unknown as KVLike;
+      kv = (await mf!.getKVNamespace("KV")) as unknown as KVLike;
     }
+  };
+
+  const start = async (): Promise<void> => {
+    mf = new Miniflare(mfOptions(currentScript));
+    await refreshBindings();
     await applyMigrationsAndSeed(db, options, "initial");
   };
 
@@ -742,8 +1063,148 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
     throw error;
   }
   const coldMs = performance.now() - t0;
+  timingSamples.cold.push(coldMs);
 
   let disposed = false;
+  // Swap gate: fetch/reset/export/import register as active ops;
+  // reload() waits for them to drain and new ops wait out the swap,
+  // so nothing dispatches into a half-swapped runtime. Check +
+  // increment happen in one synchronous block (no await between), so
+  // a reload starting in the same tick cannot slip past a fetch.
+  let activeOps = 0;
+  let swapping: Promise<void> | null = null;
+  let drainWaiters: (() => void)[] = [];
+  const enterOp = async <T>(fn: () => Promise<T>): Promise<T> => {
+    while (swapping) await swapping;
+    if (disposed) throw new Error("@edgecap/dev handle is disposed");
+    activeOps++;
+    try {
+      return await fn();
+    } finally {
+      activeOps--;
+      if (activeOps === 0) {
+        const waiters = drainWaiters;
+        drainWaiters = [];
+        for (const wake of waiters) wake();
+      }
+    }
+  };
+  let reloadQueue: Promise<void> = Promise.resolve();
+  const reload = (
+    script: string,
+    reloadOptions?: { migrations?: Migration[] },
+  ): Promise<{ ms: number; kind: "handler" | "schema" }> => {
+    const run = reloadQueue.then(async () => {
+      if (disposed) throw new Error("@edgecap/dev handle is disposed");
+      const migrations = reloadOptions?.migrations ?? currentMigrations;
+      const fingerprint = (list: readonly Migration[]) =>
+        list.map((m) => `${m.name}:${sha256(m.sql)}`).join("\n");
+      const kind: "handler" | "schema" =
+        fingerprint(migrations) === fingerprint(currentMigrations)
+          ? "handler"
+          : "schema";
+      // Expand-only admission for every new/changed migration BEFORE
+      // the swap gate and before any DB write: a destructive save is
+      // rejected while the last-good worker keeps serving untouched.
+      // (applyMigrationsAndSeed re-checks the pending set against the
+      // ledger; already-applied migrations are not re-admitted, so a
+      // pre-existing initial schema never blocks later reloads.)
+      let releaseSwap: (() => void) | null = null;
+      try {
+        if (kind === "schema") {
+          const currentByName = new Map(
+            currentMigrations.map((m) => [m.name, sha256(m.sql)]),
+          );
+          for (const migration of sortMigrations(migrations)) {
+            if (currentByName.get(migration.name) !== sha256(migration.sql)) {
+              assertExpandOnlyMigration(migration);
+            }
+          }
+        }
+        const t0 = performance.now();
+        swapping = new Promise<void>((resolve) => {
+          releaseSwap = resolve;
+        });
+        while (activeOps > 0) {
+          await new Promise<void>((resolve) => drainWaiters.push(resolve));
+        }
+        if (kind === "schema") {
+          // Admitted expand-only migrations first: new code may need
+          // the new schema, and expand-only schema is safe for the
+          // last-good script if the swap then fails. If this throws,
+          // the old script is still serving; already-applied
+          // migrations are ledger-skipped on retry.
+          await applyMigrationsAndSeed(
+            db,
+            { ...options, migrations },
+            "reload",
+          );
+        }
+        // setOptions + bindings refresh are one swap transaction: a
+        // refresh failure after a successful setOptions restores the
+        // last-good script (and refreshes again) instead of reporting
+        // success with stale bindings.
+        await swapWorkerWithRestore({
+          apply: () => mf!.setOptions(mfOptions(script)),
+          refresh: refreshBindings,
+          restore: () => mf!.setOptions(mfOptions(currentScript)),
+        });
+        currentScript = script;
+        currentMigrations = [...migrations];
+        lastDiagnostics = [];
+        // Reload-only sample: reload start -> setOptions/bindings.
+        // Excludes FS watch, debounce, build, and the verified fetch,
+        // so hudState() labels it reload-only / not-a-gate.
+        const ms = performance.now() - t0;
+        const samples = timingSamples[kind];
+        samples.push(ms);
+        if (samples.length > 50) samples.splice(0, samples.length - 50);
+        return { ms, kind };
+      } catch (error) {
+        const previewMayBeDown = error instanceof SwapRestoreError;
+        lastDiagnostics = [
+          {
+            code: "RELOAD_FAILED",
+            severity: "error",
+            message:
+              error instanceof Error ? error.message : String(error),
+            fix: previewMayBeDown
+              ? "Preview may be down: dispose and recreate the dev handle. Script restore does not roll back local D1 rows."
+              : "Fix the error and save again; the last-good worker is still serving.",
+          },
+        ];
+        throw error;
+      } finally {
+        if (releaseSwap) {
+          swapping = null;
+          releaseSwap();
+        }
+      }
+    });
+    reloadQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+  const hudState = (): HudState => {
+    const session = [...watchSessions].at(-1);
+    const timings: TimingSummary[] = (
+      Object.keys(timingSamples) as TimingKind[]
+    )
+      .filter((kind) => timingSamples[kind].length > 0)
+      .map((kind) =>
+        summarizeTiming(kind, timingSamples[kind], { scope: "reload-only" }),
+      );
+    return {
+      quota: tracker.diagnostics(),
+      diagnostics: session
+        ? session.state().lastDiagnostics
+        : lastDiagnostics,
+      watch: session ? session.state() : null,
+      timings,
+    };
+  };
   // Quota instrumentation patches Worker globals per request. Serialize
   // public dispatch (and DB mutations) while quota is enabled so two
   // overlapping fetch() calls can never install/restore wrappers in
@@ -774,10 +1235,28 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
     },
     async fetch(path, init) {
       const url = new URL(path, "http://localhost");
-      if (url.pathname === "/__edgecap/quota" && (init?.method ?? "GET").toUpperCase() === "GET") {
+      const isGet = (init?.method ?? "GET").toUpperCase() === "GET";
+      if (url.pathname === "/__edgecap/quota" && isGet) {
         return Response.json(tracker.diagnostics());
       }
-      return runExclusive(async () => {
+      if (url.pathname === "/__edgecap/hud" && isGet) {
+        const accept = new Headers(init?.headers).get("accept") ?? "";
+        if (
+          url.searchParams.get("format") === "json" ||
+          accept.includes("application/json")
+        ) {
+          return Response.json(hudJson(hudState()), {
+            headers: { "cache-control": "no-store" },
+          });
+        }
+        return new Response(renderHudHtml(hudState()), {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
+      }
+      return enterOp(() => runExclusive(async () => {
       const method = (init?.method ?? "GET").toUpperCase();
       const workerRoutes = options.workerRoutes ?? ["/api/*"];
       const isWorkerRoute = workerRoutes.some((pattern) =>
@@ -833,28 +1312,67 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
         statusText: response.statusText,
         headers,
       });
-      });
+      }));
     },
+    reload,
+    watch(watchOptions) {
+      if (disposed) throw new Error("@edgecap/dev handle is disposed");
+      const source =
+        watchOptions.source ??
+        nodeWatchSource(watchOptions.paths ?? ["."]);
+      const session = new WatchSession({
+        source,
+        build: watchOptions.build,
+        ...(watchOptions.debounceMs !== undefined
+          ? { debounceMs: watchOptions.debounceMs }
+          : {}),
+        swap: async (output: BuildOutput) => {
+          const result = await reload(
+            output.script,
+            output.migrations
+              ? { migrations: [...output.migrations] }
+              : undefined,
+          );
+          return { ms: result.ms };
+        },
+      });
+      watchSessions.add(session);
+      return session.start();
+    },
+    hud: hudState,
     async reset() {
-      return runExclusive(async () => {
+      return enterOp(() => runExclusive(async () => {
       // In-place DB reset: drop every local schema object (views,
       // triggers, tables incl. migration/credential bookkeeping),
       // then re-apply migrations + seed. The Miniflare instance stays
       // up, so reset is a SQLite operation, not a runtime restart.
       const startMs = performance.now();
       await dropAllObjects(db, true);
-      await applyMigrationsAndSeed(db, options, "reset");
+      // Reset re-applies the *current* (possibly hot-swapped)
+      // migrations, not the ones the handle was created with.
+      await applyMigrationsAndSeed(
+        db,
+        { ...options, migrations: currentMigrations },
+        "reset",
+      );
       return { ms: performance.now() - startMs };
-      });
+      }));
     },
-    exportSql: () => runExclusive(() => exportSql(db)),
-    importSql: (sql) => runExclusive(() => importSql(db, sql)),
+    exportSql: () => enterOp(() => runExclusive(() => exportSql(db))),
+    importSql: (sql) =>
+      enterOp(() => runExclusive(() => importSql(db, sql))),
     async dispose() {
       if (disposed) return;
       disposed = true;
-      await runExclusive(async () => {
-        await mf?.dispose();
-      });
+      for (const session of watchSessions) session.close();
+      watchSessions.clear();
+      // Wait out an in-flight swap and active ops; enterOp would
+      // reject now that disposed is set, so drain manually.
+      if (swapping) await swapping.catch(() => undefined);
+      while (activeOps > 0) {
+        await new Promise<void>((resolve) => drainWaiters.push(resolve));
+      }
+      await mf?.dispose();
     },
   };
 }
