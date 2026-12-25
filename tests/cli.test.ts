@@ -3,7 +3,16 @@
  * fixture app in a temp dir. Local only — Miniflare on localhost, no
  * Cloudflare network, no credentials.
  */
-import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+  mkdir,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -69,16 +78,31 @@ afterEach(async () => {
   dirs = [];
 });
 
-async function fixtureApp(appSource = APP): Promise<string> {
+async function fixtureApp(
+  appSource = APP,
+  handlersSource = HANDLERS,
+  extraFiles: Record<string, string> = {},
+): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "edgecap-cli-"));
   dirs.push(dir);
   await mkdir(join(dir, "src"), { recursive: true });
   await mkdir(join(dir, "migrations"), { recursive: true });
   await writeFile(join(dir, "src/app.ts"), appSource);
-  await writeFile(join(dir, "src/handlers.ts"), HANDLERS);
+  await writeFile(join(dir, "src/handlers.ts"), handlersSource);
+  for (const [rel, source] of Object.entries(extraFiles))
+    await writeFile(join(dir, rel), source);
   await writeFile(join(dir, "migrations/0001_init.sql"), MIGRATION);
   return dir;
 }
+
+const exists = async (path: string): Promise<boolean> => {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 function io(cwd: string): CliIo & { out: string[]; err: string[] } {
   const out: string[] = [];
@@ -198,4 +222,176 @@ describe("edgecap CLI local (issue #19)", () => {
     expect(deploy.err.join(" ")).toMatch(/NOT IMPLEMENTED/);
     expect(await runCli(["nonsense"], io(dir))).toBe(2);
   });
+
+  it("named supplied clean handler passes; named raw-fetch handler refuses check/build/dev", async () => {
+    const cleanDir = await fixtureApp();
+    const clean = io(cleanDir);
+    expect(await runCli(["check", "--dir", cleanDir, "--json"], clean)).toBe(0);
+    const cleanParsed = JSON.parse(clean.out.join(""));
+    expect(cleanParsed.ok).toBe(true);
+    expect(
+      cleanParsed.diagnostics.some(
+        (d: { code: string; severity: string }) =>
+          d.code === "EC110" && d.severity === "error",
+      ),
+    ).toBe(false);
+
+    // Same named-exported form, but the supplied body uses a raw
+    // capability: extractor name resolution must not downgrade EC110.
+    const rawHandlers = `
+export async function listProducts(ctx) {
+  const res = await fetch("https://example.com/products");
+  return { items: [] };
+}
+export async function adminStatus(ctx) {
+  return { ok: true };
+}
+`;
+    const rawDir = await fixtureApp(APP, rawHandlers);
+    const check = io(rawDir);
+    expect(await runCli(["check", "--dir", rawDir, "--json"], check)).toBe(1);
+    const parsed = JSON.parse(check.out.join(""));
+    expect(parsed.ok).toBe(false);
+    expect(
+      parsed.diagnostics.some(
+        (d: { code: string; severity: string }) =>
+          d.code === "EC110" && d.severity === "error",
+      ),
+    ).toBe(true);
+    expect(await runCli(["build", "--dir", rawDir, "--json"], io(rawDir))).toBe(1);
+    expect(await exists(join(rawDir, ".edge/bundle.js"))).toBe(false);
+    await expect(
+      startDevServer({ dir: rawDir, port: 0, io: io(rawDir) }),
+    ).rejects.toThrow(/build refused/);
+  });
+
+  it("handler importing a constant binds its own module, shared dep deduped, HTTP value exact", async () => {
+    const app = `
+import { defineApp, route, s } from "@edgecap/contract";
+import { getLabel } from "./handlers.js";
+export default defineApp({
+  routes: [
+    route({
+      method: "GET", path: "/api/label", auth: "public",
+      cache: { browser: 60, swr: 300 },
+      budget: { internal: 60, external: 0, maxBytes: 1024 },
+      input: {},
+      output: s.obj({ label: s.str({ max: 64 }) }),
+      handler: getLabel,
+    }),
+  ],
+});
+`;
+    const handlers = `
+import { LABEL } from "./labels.js";
+import { SUFFIX } from "./shared.js";
+export async function getLabel(ctx) {
+  return { label: LABEL + "-" + SUFFIX };
+}
+`;
+    const dir = await fixtureApp(app, handlers, {
+      "src/labels.ts": `
+import { PREFIX } from "./shared.js";
+export const LABEL = PREFIX + "-kopi";
+`,
+      "src/shared.ts": `
+export const PREFIX = "shared-marker";
+export const SUFFIX = "susu";
+`,
+    });
+    expect(await runCli(["build", "--dir", dir, "--json"], io(dir))).toBe(0);
+    const bundle = await readFile(join(dir, ".edge/bundle.js"), "utf8");
+    // Shared dependency emitted exactly once despite two importers.
+    expect(bundle.split("shared-marker")).toHaveLength(2);
+
+    const server = await startDevServer({ dir, port: 0, io: io(dir) });
+    servers.push(server);
+    const res = await fetch(`${server.url}/api/label`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ label: "shared-marker-kopi-susu" });
+  }, 60_000);
+
+  it("import refuses symlinked parent/destination/dangling link, outside untouched", async () => {
+    const dir = await fixtureApp();
+    expect(
+      await runCli(["export", "--dir", dir, "--name", "fixture-app", "--out", "app.zip"], io(dir)),
+    ).toBe(0);
+    const outside = await mkdtemp(join(tmpdir(), "edgecap-outside-"));
+    dirs.push(outside);
+    await writeFile(join(outside, "sentinel.txt"), "keep-me");
+
+    // Linked parent component: link-parent -> outside.
+    await symlink(outside, join(dir, "link-parent"), "dir");
+    expect(
+      await runCli(["import", "--in", "app.zip", "--out", join(dir, "link-parent/restored")], io(dir)),
+    ).toBe(1);
+    // Destination itself is a symlink to an existing outside dir.
+    await symlink(outside, join(dir, "link-dest"), "dir");
+    expect(
+      await runCli(["import", "--in", "app.zip", "--out", join(dir, "link-dest")], io(dir)),
+    ).toBe(1);
+    // Dangling destination symlink (stat would miss it; lstat must not).
+    await symlink(join(outside, "nope"), join(dir, "dangling"), "dir");
+    expect(
+      await runCli(["import", "--in", "app.zip", "--out", join(dir, "dangling")], io(dir)),
+    ).toBe(1);
+
+    expect((await readdir(outside)).sort()).toEqual(["sentinel.txt"]);
+    expect(await readFile(join(outside, "sentinel.txt"), "utf8")).toBe("keep-me");
+    expect(await exists(join(outside, "nope"))).toBe(false);
+    // No staging leftovers in the fixture dir.
+    expect((await readdir(dir)).some((n) => n.includes(".import-"))).toBe(false);
+
+    // An existing EMPTY real directory is a valid destination.
+    const emptyOut = join(dir, "empty-out");
+    await mkdir(emptyOut);
+    expect(await runCli(["import", "--in", "app.zip", "--out", emptyOut], io(dir))).toBe(0);
+    expect(await readFile(join(emptyOut, "src/app.ts"), "utf8")).toContain("defineApp");
+  });
+
+  it("export --with-db omits confirmed-absent tables, fails on existing-table read error", async () => {
+    // No dev run yet: every exportable table is confirmed absent.
+    const freshDir = await fixtureApp();
+    expect(
+      await runCli(
+        ["export", "--dir", freshDir, "--name", "fixture-app", "--out", "absent.zip", "--with-db"],
+        io(freshDir),
+      ),
+    ).toBe(0);
+    expect(await exists(join(freshDir, "absent.zip"))).toBe(true);
+
+    const dir = await fixtureApp();
+    const server = await startDevServer({ dir, port: 0, io: io(dir) });
+    await server.close();
+    // products exists (migration) with a row; other exportable tables
+    // are absent and omitted. Archive must carry the present table.
+    expect(
+      await runCli(
+        ["export", "--dir", dir, "--name", "fixture-app", "--out", "ok.zip", "--with-db"],
+        io(dir),
+      ),
+    ).toBe(0);
+    const restored = join(dir, "restored-db");
+    expect(await runCli(["import", "--in", "ok.zip", "--out", restored], io(dir))).toBe(0);
+    expect(await readFile(join(restored, "db/data.sql"), "utf8")).toContain("Kopi Arabika");
+
+    // Existing schema object named products whose read fails: export
+    // must refuse before writing, not silently omit the table.
+    const server2 = await startDevServer({ dir, port: 0, io: io(dir) });
+    await server2.handle.db.prepare("DROP TABLE products").run();
+    await server2.handle.db
+      .prepare("CREATE VIEW products AS SELECT * FROM missing_table_xyz")
+      .run();
+    await server2.close();
+    const broken = io(dir);
+    expect(
+      await runCli(
+        ["export", "--dir", dir, "--name", "fixture-app", "--out", "broken.zip", "--with-db"],
+        broken,
+      ),
+    ).toBe(1);
+    expect(broken.err.join(" ")).toMatch(/existing table "products"/);
+    expect(broken.err.join(" ")).toMatch(/no archive written/);
+    expect(await exists(join(dir, "broken.zip"))).toBe(false);
+  }, 60_000);
 });

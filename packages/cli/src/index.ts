@@ -17,8 +17,19 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { checkSourceFiles } from "../../checker/src/index.js";
@@ -196,26 +207,11 @@ export function checkApp(app: AppSources): CheckOutcome {
       reason: d.message,
       suggestedFix: d.fix,
     });
-  // Known checker/emitter handler-form gap (e2e GAP-1, fix PR #37):
-  // checker safe mode on main requires inline handlers, the emitter
-  // requires named exported ones. When the manifest extracts cleanly
-  // with named handlers whose bodies were supplied, downgrade exactly
-  // that EC110 to a labelled warning instead of making build/dev
-  // impossible; every other diagnostic keeps its severity. Once the
-  // checker accepts named handlers this branch simply never fires.
-  if (extracted.ok && extracted.manifest?.routes.every((r) => r.handler.name !== null)) {
-    for (const d of diagnostics) {
-      if (
-        d.code === "EC110" &&
-        d.reason.startsWith("route() handler must be an inline function")
-      ) {
-        d.severity = "warning";
-        d.reason +=
-          " [known checker/emitter handler-form gap: named exported handler " +
-          "with supplied body, extractor-verified; checker body visit pending]";
-      }
-    }
-  }
+  // No severity downgrade: the checker (PR #37) accepts a named exported
+  // handler only when its supplied body is visited under the route's
+  // auth/cache/budget context, so a named handler using a raw capability
+  // (e.g. unbudgeted fetch) stays an EC110 error and check/build/dev
+  // refuse. Extractor name resolution alone never qualifies a handler.
   diagnostics.sort((a, b) =>
     a.path === b.path ? (a.code < b.code ? -1 : 1) : a.path < b.path ? -1 : 1,
   );
@@ -296,14 +292,24 @@ function loadContractHelpers(): Promise<string> {
   return contractHelpers;
 }
 
+interface InlinedModule {
+  /** Namespace const holding THIS module's exports (never a dependency's). */
+  ownNamespace: string;
+  /** Dependency definitions (deduped, first includer emits) + own namespace. */
+  code: string;
+}
+
 /** Inline one app module + relative deps as namespace IIFE. Fail closed
- *  on anything except relative src modules and contract {sql, fail}. */
+ *  on anything except relative src modules and contract {sql, fail}.
+ *  Callers must reference `ownNamespace`: `code` concatenates dependency
+ *  definitions BEFORE the owning namespace, so recovering the namespace
+ *  by first regex match binds the wrong module. */
 async function inlineModule(
   relPath: string,
   app: AppSources,
-  seen: Map<string, string>,
+  seen: Map<string, InlinedModule>,
   stack: string[],
-): Promise<string> {
+): Promise<InlinedModule> {
   const cached = seen.get(relPath);
   if (cached !== undefined) return cached;
   if (stack.includes(relPath))
@@ -336,9 +342,9 @@ async function inlineModule(
       resolve(dirname(join(app.dir, relPath)), imp.specifier).slice(app.dir.length + 1),
     ).replace(/\.js$/, ".ts");
     const isNew = !seen.has(depRel);
-    const depCode = await inlineModule(depRel, app, seen, [...stack, relPath]);
-    if (isNew) depCodes.push(depCode);
-    const depNs = depCode.match(/^const (__mod_\d+)/)?.[1];
+    const dep = await inlineModule(depRel, app, seen, [...stack, relPath]);
+    if (isNew) depCodes.push(dep.code);
+    const depNs = dep.ownNamespace;
     for (const b of bindings) prelude.push(`const ${b.local} = ${depNs}.${b.imported};`);
     const defaultBinding = imp.clause.match(/^([A-Za-z_$][\w$]*)\s*(?:,|$)/)?.[1];
     if (defaultBinding && !imp.clause.startsWith("{"))
@@ -374,8 +380,9 @@ async function inlineModule(
   ];
   const code =
     [...depCodes, `const ${nsName} = (() => {\n${prelude.join("\n")}\n${body}\nreturn { ${returns.join(", ")} };\n})();`].join("\n");
-  seen.set(relPath, code);
-  return code;
+  const inlined: InlinedModule = { ownNamespace: nsName, code };
+  seen.set(relPath, inlined);
+  return inlined;
 }
 
 const AUTH_STUB = `
@@ -410,7 +417,7 @@ export async function bundleWorker(
   app: AppSources,
   emitted: { code: string; validators: string },
 ): Promise<string> {
-  const seen = new Map<string, string>();
+  const seen = new Map<string, InlinedModule>();
   const modules: string[] = [];
   const bindings: string[] = [];
   for (const imp of parseImports(emitted.code)) {
@@ -419,12 +426,10 @@ export async function bundleWorker(
       resolve(join(app.dir, ".edge"), imp.specifier).slice(app.dir.length + 1),
     ).replace(/\.js$/, ".ts");
     const isNew = !seen.has(depRel);
-    const code = await inlineModule(depRel, app, seen, []);
-    if (isNew) modules.push(code);
-    const nsName = code.match(/const (__mod_\d+) = \(\(\) => \{[^]*$/)?.[1] ??
-      [...code.matchAll(/const (__mod_\d+)/g)].pop()?.[1];
+    const inlined = await inlineModule(depRel, app, seen, []);
+    if (isNew) modules.push(inlined.code);
     for (const b of namedBindings(imp.clause))
-      bindings.push(`const ${b.local} = ${nsName}.${b.imported};`);
+      bindings.push(`const ${b.local} = ${inlined.ownNamespace}.${b.imported};`);
   }
   const validatorsInner = transpile(emitted.validators)
     .replace(/^import[\s\S]*?;\s*$/gm, "")
@@ -584,6 +589,10 @@ export async function startDevServer(options: {
   const server: Server = createServer((req, res) => {
     void (async () => {
       try {
+        // Localhost bridge only: the whole request is buffered here before
+        // the worker's streaming cap sees it, so dev is NOT proof of
+        // streaming-budget behaviour. The auth stub above is likewise
+        // local-only and must never be deployed.
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(chunk as Buffer);
         const body = Buffer.concat(chunks);
@@ -655,13 +664,37 @@ async function exportCommand(app: AppSources, args: Args, io: CliIo): Promise<nu
       env: io.env,
     });
     try {
+      // Explicit presence check first: only a confirmed-absent optional
+      // table may be omitted. Any other read failure (existing table/view
+      // that errors, presence query itself failing) aborts BEFORE the
+      // archive is written — never a silently partial export.
+      let present: Set<string>;
+      try {
+        const placeholders = EXPORTABLE_TABLES.map(() => "?").join(", ");
+        const { results } = await handle.db
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name IN (${placeholders})`,
+          )
+          .bind(...EXPORTABLE_TABLES)
+          .all<{ name: string }>();
+        present = new Set(results.map((r) => r.name));
+      } catch (err) {
+        throw new CliError(
+          `export --with-db refused: cannot determine which tables exist (${err instanceof Error ? err.message : String(err)}); no archive written`,
+        );
+      }
       const tables: Record<string, SqlRow[]> = {};
       for (const table of EXPORTABLE_TABLES) {
+        if (!present.has(table)) continue; // confirmed absent optional table
         try {
-          const { results } = await handle.db.prepare(`SELECT * FROM ${table}`).all<Record<string, unknown>>();
+          const { results } = await handle.db
+            .prepare(`SELECT * FROM "${table}"`)
+            .all<Record<string, unknown>>();
           tables[table] = results as SqlRow[];
-        } catch {
-          // table absent: omitted, never invented
+        } catch (err) {
+          throw new CliError(
+            `export --with-db refused: reading existing table "${table}" failed (${err instanceof Error ? err.message : String(err)}); no archive written`,
+          );
         }
       }
       database = { schemaVersion: 1, tables };
@@ -684,25 +717,109 @@ async function exportCommand(app: AppSources, args: Args, io: CliIo): Promise<nu
   return 0;
 }
 
+/**
+ * Ensure every existing ancestor component of `dir` is a real directory
+ * (never a symlink) and create missing ones one level at a time, so a
+ * pre-existing symlink parent cannot redirect the import outside the
+ * selected output. Returns nothing; throws CliError on any symlink or
+ * non-directory component.
+ */
+async function ensureRealParentDir(dir: string): Promise<void> {
+  const parts = dir.split(sep).filter(Boolean);
+  let current: string = sep;
+  for (const part of parts) {
+    current = join(current, part);
+    let info;
+    try {
+      info = await lstat(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      try {
+        await mkdir(current);
+        continue;
+      } catch (mkdirErr) {
+        if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
+        info = await lstat(current); // raced creation: re-validate below
+      }
+    }
+    if (info.isSymbolicLink())
+      throw new CliError(`import refused: output path traverses a symlink: ${current}`);
+    if (!info.isDirectory())
+      throw new CliError(`import refused: output parent is not a directory: ${current}`);
+  }
+}
+
 async function importCommand(args: Args, io: CliIo): Promise<number> {
   const input = flagStr(args, "in");
   if (!input) throw new CliError("import requires --in <file.zip>", 2);
   const imported = importAppZip(await readFile(resolve(io.cwd, input)));
   const outDir = resolve(io.cwd, flagStr(args, "out") ?? imported.appName);
-  for (const [path, data] of [...imported.files.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    if (path === "edgecap-export.json" || path === "README-EXPORT.md") continue;
-    const dest = resolve(outDir, path);
-    if (!dest.startsWith(outDir + sep))
+  if (outDir === sep) throw new CliError("import refused: output dir is the filesystem root");
+
+  // Validate the whole archive shape before touching the filesystem:
+  // safe relative paths, no file/directory prefix conflicts.
+  const entries = [...imported.files.entries()]
+    .filter(([path]) => path !== "edgecap-export.json" && path !== "README-EXPORT.md")
+    .sort(([a], [b]) => (a < b ? -1 : 1));
+  const filePaths = new Set<string>();
+  const dirPaths = new Set<string>();
+  for (const [path] of entries) {
+    const segments = path.split("/");
+    if (
+      path.startsWith("/") ||
+      segments.some((s) => s === "" || s === "." || s === "..")
+    )
       throw new CliError(`import refused: path escapes output dir: ${path}`);
-    let exists = true;
-    try {
-      await stat(dest);
-    } catch {
-      exists = false;
+    if (dirPaths.has(path))
+      throw new CliError(`import refused: archive path conflicts with directory: ${path}`);
+    for (let i = 1; i < segments.length; i++) {
+      const prefix = segments.slice(0, i).join("/");
+      if (filePaths.has(prefix))
+        throw new CliError(`import refused: archive path conflicts with file: ${path}`);
+      dirPaths.add(prefix);
     }
-    if (exists) throw new CliError(`import refused: file exists, not overwriting: ${dest}`);
-    await mkdir(dirname(dest), { recursive: true });
-    await writeFile(dest, data);
+    filePaths.add(path);
+  }
+
+  // Destination must be absent (incl. no dangling symlink, which lstat
+  // sees) or an existing EMPTY real directory. Anything else — symlink,
+  // file, non-empty dir — is refused without writing anywhere.
+  const parent = dirname(outDir);
+  await ensureRealParentDir(parent);
+  try {
+    const info = await lstat(outDir);
+    if (info.isSymbolicLink())
+      throw new CliError(`import refused: output is a symlink, not following it: ${outDir}`);
+    if (!info.isDirectory())
+      throw new CliError(`import refused: output exists and is not a directory: ${outDir}`);
+    if ((await readdir(outDir)).length > 0)
+      throw new CliError(`import refused: output dir exists and is not empty, not overwriting: ${outDir}`);
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  // Stage the entire archive in a fresh same-parent directory with
+  // exclusive file creation, then atomically publish by rename. Rename
+  // onto a symlink or non-empty dir fails, so a destination swapped in
+  // after the check above is never clobbered or followed; at worst an
+  // empty directory created in the race window is replaced.
+  const staging = await mkdtemp(join(parent, `.${basename(outDir)}.import-`));
+  try {
+    for (const [path, data] of entries) {
+      const dest = join(staging, ...path.split("/"));
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, data, { flag: "wx" });
+    }
+    // mkdtemp is 0700; publish with normal umask directory permissions.
+    await chmod(staging, 0o777 & ~process.umask());
+    await rename(staging, outDir);
+  } catch (err) {
+    await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    if (err instanceof CliError) throw err;
+    throw new CliError(
+      `import refused: could not publish to ${outDir} without overwriting (${err instanceof Error ? err.message : String(err)})`,
+    );
   }
   io.stdout(
     `imported ${imported.appName} -> ${outDir}` +
