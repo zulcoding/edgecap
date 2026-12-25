@@ -30,9 +30,17 @@ EC203 KV write vs 1,000/day, EC204 declared budget over Free limits.
 Diagnostics carry file:line:column + concrete fix. Static AST cannot
 prove arbitrary TypeScript safe, so safe mode fails closed on unproven
 constructs; Hono/raw fixtures catch the same quota traps standalone.
-Route qualification is inline-only: `route(config)` with a named config
-object, an aliased `route`, or a named/imported handler (edgecap or
-Hono) is EC110, never silently unassessed, and an inline handler
+Route config qualification is inline-only: `route(config)` with a named
+config object or an aliased `route` is EC110, never silently
+unassessed. The edgecap handler may be inline or a named exported
+reference (identifier, imported named/default, namespace member, incl.
+barrel re-export chains) whose body resolves in the supplied sources —
+the form the compiler extractor/emitter require; the resolved body is
+visited with the route's auth/cache/budget context under the same
+capability/delegation rules as an inline handler. An unsupplied,
+unresolvable, mutated, ambiguous, aliased-through-a-variable, or
+computed handler reference is EC110 fail-closed, as is any named Hono
+handler. An inline handler
 delegating to an imported helper, a local helper touching raw
 env/caches/Response/fetch, or an unproven member call
 (`service.load()`, namespace/imported/aliased/element-access/call-result

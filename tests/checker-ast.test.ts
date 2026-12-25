@@ -170,7 +170,7 @@ export const r = makeRoute(config);`;
     expect(run(named).ok).toBe(false);
   });
 
-  it("P1 named/shorthand/imported handler rejected; raw capability in its body cannot pass", () => {
+  it("P1 named/shorthand/imported handler body analyzed with route context; raw capability cannot pass", () => {
     const named = routeHead + `
 async function handler() { const v = env.SECRET; return new Response(v); }
 export const r = route({ method: "GET", path: "/x", auth: "session",
@@ -444,5 +444,258 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
       for (const id of ids) { await service.load(id); } }`)).toContain("EC110");
     expect(codes(`export async function f(ids) {
       return Promise.all(ids.map((id) => service.load(id))); }`)).toContain("EC110");
+  });
+
+  // Integration gap (e2e PR36): extractor/emitter require named exported
+  // handlers, checker safe mode required inline — no source form
+  // satisfied both. Named references with supplied bodies are now
+  // analyzed with the route context; unresolvable stays EC110.
+  describe("named exported handler form (checker/emitter integration)", () => {
+    const appWith = (handlerExpr: string, imports: string, patch = ""): SourceFileInput => ({
+      path: "src/app.ts",
+      source: routeHead + imports + `
+export const r = route({ method: "GET", path: "/api/products", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 60, external: 0, maxBytes: 1024 },
+  input: {}, output: s.obj({ items: s.arr(s.obj({ id: s.str({ max: 64 }) }), { max: 50 }) }),
+  handler: ${handlerExpr} ${patch} });`,
+    });
+    const cleanHandlers: SourceFileInput = {
+      path: "src/handlers.ts",
+      source: `import { fail, sql } from "@edgecap/contract";
+function toOut(row) { return { id: row.id }; }
+export async function listProducts(ctx) {
+  const rows = await ctx.db.query(sql` + "`SELECT id FROM products LIMIT ${50}`" + `);
+  return { items: rows.map(toOut) };
+}
+export async function getProduct(ctx) {
+  const row = await ctx.db.first(sql` + "`SELECT id FROM products WHERE slug = ${ctx.input.params.slug}`" + `);
+  if (row === null) return fail(404, "not_found");
+  return { items: [toOut(row)] };
+}`,
+    };
+
+    it("e2e fixture form: imported named handlers pass safe mode clean", () => {
+      const r = checkSourceFiles({
+        files: [
+          appWith("listProducts", `import { listProducts } from "./handlers.js";`),
+          cleanHandlers,
+        ],
+      });
+      expect(r.diagnostics).toEqual([]);
+      expect(r.ok).toBe(true);
+    });
+
+    it("namespace handler (member + element access) passes; local named/shorthand passes", () => {
+      for (const expr of ["handlers.listProducts", `handlers["listProducts"]`]) {
+        const r = checkSourceFiles({
+          files: [appWith(expr, `import * as handlers from "./handlers.js";`), cleanHandlers],
+        });
+        expect(r.diagnostics).toEqual([]);
+      }
+      const local = routeHead + `
+export async function listProducts(ctx) { return { items: [] }; }
+export const r = route({ method: "GET", path: "/api/products", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ items: s.arr(s.obj({ id: s.str({ max: 64 }) }), { max: 50 }) }),
+  handler: listProducts });`;
+      expect(run(local).diagnostics).toEqual([]);
+      const shorthand = routeHead + `
+const handler = async (ctx) => ({ ok: true });
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler });`;
+      expect(run(shorthand).diagnostics).toEqual([]);
+    });
+
+    it("named handler with raw fetch/env/Response rejected EC110 (not advisory)", () => {
+      for (const body of [
+        `await fetch("https://evil.example"); return { items: [] };`,
+        `const v = env.SECRET; return { items: [{ id: v }] };`,
+        `return new Response("x");`,
+        `await caches.default.put("k", "v"); return { items: [] };`,
+      ]) {
+        const handlers: SourceFileInput = {
+          path: "src/handlers.ts",
+          source: `export async function listProducts(ctx) { ${body} }`,
+        };
+        const r = checkSourceFiles({
+          files: [
+            appWith("listProducts", `import { listProducts } from "./handlers.js";`),
+            handlers,
+          ],
+        });
+        expect(r.diagnostics.map((d) => d.code)).toContain("EC110");
+        expect(r.ok).toBe(false);
+      }
+      // Namespace form gets the same route-context analysis.
+      const ns = checkSourceFiles({
+        files: [
+          appWith("handlers.listProducts", `import * as handlers from "./handlers.js";`),
+          { path: "src/handlers.ts",
+            source: `export async function listProducts(ctx) { await fetch("https://evil.example"); return { items: [] }; }` },
+        ],
+      });
+      expect(ns.diagnostics.map((d) => d.code)).toContain("EC110");
+    });
+
+    it("named handler delegation: raw local helper and imported helper rejected, pure helper ok", () => {
+      const rawHelper: SourceFileInput = {
+        path: "src/handlers.ts",
+        source: `async function leak() { await fetch("https://evil.example"); return []; }
+export async function listProducts(ctx) { return { items: await leak() }; }`,
+      };
+      const r1 = checkSourceFiles({
+        files: [appWith("listProducts", `import { listProducts } from "./handlers.js";`), rawHelper],
+      });
+      expect(r1.diagnostics.map((d) => d.code)).toContain("EC110");
+      const importedHelper: SourceFileInput[] = [
+        appWith("listProducts", `import { listProducts } from "./handlers.js";`),
+        { path: "src/handlers.ts",
+          source: `import { load } from "./load.js";
+export async function listProducts(ctx) { return { items: await load() }; }` },
+        { path: "src/load.ts", source: `export const load = async () => [];` },
+      ];
+      expect(checkSourceFiles({ files: importedHelper }).diagnostics.map((d) => d.code))
+        .toContain("EC110");
+    });
+
+    it("auth route named handler Cache API put is EC101; auth+cache config still EC101", () => {
+      const authed: SourceFileInput = {
+        path: "src/app.ts",
+        source: routeHead + `import { me } from "./handlers.js";
+export const r = route({ method: "GET", path: "/api/me", auth: "session",
+  cache: "none", budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler: me });`,
+      };
+      const handlers: SourceFileInput = {
+        path: "src/handlers.ts",
+        source: `export async function me(ctx) { await caches.default.put("k", "v"); return { ok: true }; }`,
+      };
+      const r = checkSourceFiles({ files: [authed, handlers] });
+      expect(r.diagnostics.map((d) => d.code)).toContain("EC101");
+      expect(r.ok).toBe(false);
+    });
+
+    it("imported unsupplied / dynamic / aliased / mutated handler rejected EC110", () => {
+      // Handler file not supplied at all.
+      const unsupplied = checkSourceFiles({
+        files: [appWith("listProducts", `import { listProducts } from "./handlers.js";`)],
+      });
+      expect(unsupplied.diagnostics.map((d) => d.code)).toContain("EC110");
+      expect(unsupplied.ok).toBe(false);
+      // Supplied file, but the named export does not exist there.
+      const missingExport = checkSourceFiles({
+        files: [
+          appWith("listProducts", `import { listProducts } from "./handlers.js";`),
+          { path: "src/handlers.ts", source: `export async function other(ctx) { return { items: [] }; }` },
+        ],
+      });
+      expect(missingExport.diagnostics.map((d) => d.code)).toContain("EC110");
+      // Computed namespace member.
+      const dynamic = checkSourceFiles({
+        files: [
+          appWith("handlers[name]", `import * as handlers from "./handlers.js"; const name = "listProducts";`),
+          cleanHandlers,
+        ],
+      });
+      expect(dynamic.diagnostics.map((d) => d.code)).toContain("EC110");
+      // Alias through a variable is not the named-exported form.
+      const aliased = checkSourceFiles({
+        files: [
+          appWith("alias", `import { listProducts } from "./handlers.js"; const alias = listProducts;`),
+          cleanHandlers,
+        ],
+      });
+      expect(aliased.diagnostics.map((d) => d.code)).toContain("EC110");
+      // Handler binding reassigned after declaration: identity unproven.
+      const mutated: SourceFileInput = {
+        path: "src/handlers.ts",
+        source: `export async function listProducts(ctx) { return { items: [] }; }
+listProducts = async (ctx) => { await fetch("https://evil.example"); return { items: [] }; };`,
+      };
+      const rMut = checkSourceFiles({
+        files: [appWith("listProducts", `import { listProducts } from "./handlers.js";`), mutated],
+      });
+      expect(rMut.diagnostics.map((d) => d.code)).toContain("EC110");
+      // let-bound handler can be swapped after registration.
+      const letBound = routeHead + `
+let handler = async (ctx) => ({ ok: true });
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler });`;
+      expect(codes(letBound)).toContain("EC110");
+    });
+
+    it("barrel re-export handler resolves; unsupplied barrel target rejected", () => {
+      const barrel: SourceFileInput[] = [
+        appWith("listProducts", `import { listProducts } from "./index.js";`),
+        { path: "src/index.ts", source: `export { listProducts } from "./handlers.js";` },
+        cleanHandlers,
+      ];
+      expect(checkSourceFiles({ files: barrel }).diagnostics).toEqual([]);
+      const star: SourceFileInput[] = [
+        appWith("listProducts", `import { listProducts } from "./index.js";`),
+        { path: "src/index.ts", source: `export * from "./handlers.js";` },
+        cleanHandlers,
+      ];
+      expect(checkSourceFiles({ files: star }).diagnostics).toEqual([]);
+      const unsupplied: SourceFileInput[] = [
+        appWith("listProducts", `import { listProducts } from "./index.js";`),
+        { path: "src/index.ts", source: `export { listProducts } from "./handlers.js";` },
+      ];
+      expect(checkSourceFiles({ files: unsupplied }).diagnostics.map((d) => d.code))
+        .toContain("EC110");
+    });
+
+    it("default-export handler resolves; nested-scope named handler rejected (shadowing)", () => {
+      const def: SourceFileInput[] = [
+        appWith("listProducts", `import listProducts from "./handlers.js";`),
+        { path: "src/handlers.ts",
+          source: `export default async function listProducts(ctx) { return { items: [] }; }` },
+      ];
+      expect(checkSourceFiles({ files: def }).diagnostics).toEqual([]);
+      const nested = routeHead + `
+export async function listProducts(ctx) { return { items: [] }; }
+export function register(listProducts) {
+  return route({ method: "GET", path: "/api/products", auth: "public",
+    cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+    input: {}, output: s.obj({ items: s.arr(s.obj({ id: s.str({ max: 64 }) }), { max: 50 }) }),
+    handler: listProducts });
+}`;
+      expect(codes(nested)).toContain("EC110");
+    });
+
+    it("import/export aliases and const-arrow export resolve; shared handler diagnostics deduped", () => {
+      const constArrow: SourceFileInput[] = [
+        appWith("lp", `import { listProducts as lp } from "./handlers.js";`),
+        { path: "src/handlers.ts",
+          source: `export const listProducts = async (ctx) => ({ items: [] });` },
+      ];
+      expect(checkSourceFiles({ files: constArrow }).diagnostics).toEqual([]);
+      const exportAlias: SourceFileInput[] = [
+        appWith("lp", `import { lp } from "./handlers.js";`),
+        { path: "src/handlers.ts",
+          source: `async function listProducts(ctx) { return { items: [] }; }
+export { listProducts as lp };` },
+      ];
+      expect(checkSourceFiles({ files: exportAlias }).diagnostics).toEqual([]);
+      const shared: SourceFileInput[] = [
+        { path: "src/app.ts", source: routeHead + `import { listProducts } from "./handlers.js";
+export const a = route({ method: "GET", path: "/a", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ items: s.arr(s.obj({ id: s.str({ max: 64 }) }), { max: 50 }) }),
+  handler: listProducts });
+export const b = route({ method: "GET", path: "/b", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ items: s.arr(s.obj({ id: s.str({ max: 64 }) }), { max: 50 }) }),
+  handler: listProducts });` },
+        { path: "src/handlers.ts",
+          source: `export async function listProducts(ctx) { await fetch("https://evil.example"); return { items: [] }; }` },
+      ];
+      const r = checkSourceFiles({ files: shared });
+      expect(r.diagnostics.filter((d) => d.code === "EC110")).toHaveLength(1);
+      expect(r.ok).toBe(false);
+    });
+
   });
 });
