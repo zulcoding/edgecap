@@ -946,5 +946,81 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
       expect(codes(renamedMethod)).toContain("EC110");
       expect(run(renamedMethod).ok).toBe(false);
     });
+
+    // Dot PR40 R2 P1: execution timing is not inferred — actual global
+    // env is rejected at any depth in supplied generated modules.
+    it("global env in module-init helper / IIFE / unused helper EC110; shadowed process passes", () => {
+      const routeUsing = (decl: string, expr: string): string => routeHead + decl + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: ${expr} === "prod" }) });`;
+      for (const [decl, expr] of [
+        [`function readMode() { return process.env.MODE; }
+          const MODE = readMode();`, "MODE"],
+        [`const MODE = (() => process.env.MODE)();`, "MODE"],
+        [`const MODE = (() => import.meta.env.MODE)();`, "MODE"],
+        [`function readMode() { const { env } = process; return env.MODE; }
+          const MODE = readMode();`, "MODE"],
+        // Never called at all: policy is syntactic, not timing-based.
+        [`function readMode() { return process.env.MODE; }`, `"prod"`],
+        // Parameter named process is unknown provenance, not a shadow.
+        [`function readMode(process) { return process.env.MODE; }`, `readMode({ env: { MODE: "prod" } })`],
+      ] as const) {
+        const src = routeUsing(decl, expr);
+        expect(codes(src), decl).toContain("EC110");
+        expect(run(src).ok, decl).toBe(false);
+      }
+      // Shadowed local process object, incl. through an alias, passes.
+      const shadowed = routeUsing(
+        `const process = { env: { MODE: "prod" } };
+         const p = process;
+         function readMode() { return p.env.MODE; }
+         const MODE = readMode();`, "MODE");
+      expect(run(shadowed).diagnostics).toEqual([]);
+    });
+
+    // Dot PR40 R2 P2: projected plain-data helper argument provenance.
+    it("projected input helper mode({env:label}) passes; raw ctx argument EC110", () => {
+      const withHelper = (helper: string, call: string): string => routeHead + helper + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: ${call} === "prod" }) });`;
+      for (const [helper, call] of [
+        [`function mode({ env: label }) { return label; }`, `mode(ctx.input.body)`],
+        [`function mode({ env }) { return env; }`, `mode(ctx.input.body)`],
+        [`function mode(body) { return body.env; }`, `mode(ctx.input.body)`],
+        [`function mode({ env: label }) { return label; }`, `mode(ctx.user)`],
+        [`const service = { mode({ env: label }) { return label; } };`,
+          `service.mode(ctx.input.body)`],
+        // Transitive: outer helper projects its ctx-shaped parameter.
+        [`function mode({ env: label }) { return label; }
+          function load(c) { return mode(c.input.body); }`, `load(ctx)`],
+      ] as const) {
+        expect(run(withHelper(helper, call)).diagnostics, helper + call).toEqual([]);
+      }
+      // Local variable initialized from the projection.
+      const localVar = routeHead + `
+function mode({ env: label }) { return label; }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => { const body = ctx.input.body; return { ok: mode(body) === "prod" }; } });`;
+      expect(run(localVar).diagnostics).toEqual([]);
+      for (const [helper, call] of [
+        [`function mode({ env: label }) { return label; }`, `mode(ctx)`],
+        [`function mode(body) { return body.env; }`, `mode(ctx)`],
+        [`const service = { mode({ env: label }) { return label; } };`,
+          `service.mode(ctx)`],
+        // Unknown argument provenance proves nothing.
+        [`function mode({ env: label }) { return label; }
+          function load(data) { return mode(data); }`, `load(ctx)`],
+      ] as const) {
+        const src = withHelper(helper, call);
+        expect(codes(src), helper + call).toContain("EC110");
+        expect(run(src).ok, helper + call).toBe(false);
+      }
+    });
   });
 });
