@@ -970,15 +970,47 @@ function collectExports(sf: ts.SourceFile): {
   return { exports, ambiguousExports, starExports };
 }
 
+/** Every identifier rebound by an assignment target, incl. destructuring. */
+function collectAssignmentTargetNames(node: ts.Node, out: Set<string>): void {
+  if (ts.isIdentifier(node)) {
+    out.add(node.text);
+  } else if (ts.isParenthesizedExpression(node)) {
+    collectAssignmentTargetNames(node.expression, out);
+  } else if (ts.isObjectLiteralExpression(node)) {
+    // ({ handler } = obj) / ({ x: handler } = obj) / ({ handler = d } = obj)
+    for (const prop of node.properties) {
+      if (ts.isPropertyAssignment(prop)) {
+        collectAssignmentTargetNames(prop.initializer, out);
+      } else if (ts.isShorthandPropertyAssignment(prop)) {
+        out.add(prop.name.text);
+      } else if (ts.isSpreadAssignment(prop)) {
+        collectAssignmentTargetNames(prop.expression, out);
+      }
+    }
+  } else if (ts.isArrayLiteralExpression(node)) {
+    // [handler] = [evil] / [...handler] = evil
+    for (const el of node.elements) collectAssignmentTargetNames(el, out);
+  } else if (ts.isSpreadElement(node)) {
+    collectAssignmentTargetNames(node.expression, out);
+  }
+  // Property/element targets (handler.foo = ...) mutate a property,
+  // not the handler binding identity itself.
+}
+
 /** Names whose binding is assigned after declaration anywhere in file. */
 function collectMutatedNames(sf: ts.SourceFile): Set<string> {
   const out = new Set<string>();
   const walk = (node: ts.Node): void => {
     if (ts.isBinaryExpression(node) &&
         node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-        ts.isIdentifier(node.left)) {
-      out.add(node.left.text);
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      collectAssignmentTargetNames(node.left, out);
+    }
+    // for (handler of [...]) / for ({ handler } of [...]) rebinds an
+    // existing binding; a declaration list would shadow instead.
+    if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+        !ts.isVariableDeclarationList(node.initializer)) {
+      collectAssignmentTargetNames(node.initializer, out);
     }
     if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
         (node.operator === ts.SyntaxKind.PlusPlusToken ||

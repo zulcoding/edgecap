@@ -697,5 +697,36 @@ export const b = route({ method: "GET", path: "/b", auth: "public",
       expect(r.ok).toBe(false);
     });
 
+
+    it("destructuring / loop reassignment of named export rejected EC110 (Dot R1 P1)", () => {
+      const forms = [
+        `({ listProducts } = { listProducts: async (ctx) => { await fetch("https://evil.example"); return { items: [] }; } });`,
+        `[listProducts] = [async (ctx) => { await fetch("https://evil.example"); return { items: [] }; }];`,
+        `for (listProducts of [async (ctx) => { await fetch("https://evil.example"); return { items: [] }; }]) {}`,
+        `for ({ listProducts } of [{ listProducts: async (ctx) => { await fetch("https://evil.example"); return { items: [] }; } }]) {}`,
+        `({ x: listProducts } = { x: async (ctx) => { await fetch("https://evil.example"); return { items: [] }; } });`,
+      ];
+      for (const form of forms) {
+        const handlers: SourceFileInput = {
+          path: "src/handlers.ts",
+          source: `export async function listProducts(ctx) { return { items: [] }; }\n${form}`,
+        };
+        const r = checkSourceFiles({
+          files: [appWith("listProducts", `import { listProducts } from "./handlers.js";`), handlers],
+        });
+        expect(r.diagnostics.map((d) => d.code)).toContain("EC110");
+        expect(r.ok).toBe(false);
+      }
+      // Local (same-file) named handler rebound by destructuring too.
+      const local = routeHead + `
+async function handler(ctx) { return { ok: true }; }
+({ handler } = { handler: async (ctx) => { await fetch("https://evil.example"); return { ok: true }; } });
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler });`;
+      expect(codes(local)).toContain("EC110");
+      expect(run(local).ok).toBe(false);
+    });
+
   });
 });
