@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
-import { EmitError, emitWorker, type Manifest, type ManifestRoute } from "../src/index.js";
+import { EmitError, emitWorker, type Manifest, type ManifestRoute, type ManifestSchema } from "../src/index.js";
 
-const obj = (shape: Record<string, { kind: "str" }>) => ({ kind: "obj" as const, shape });
-const str = { kind: "str" as const };
+const obj = (shape: Record<string, ManifestSchema>) => ({ kind: "obj" as const, shape });
+const str = { kind: "str" as const, max: 128 };
+const optStr = { kind: "opt" as const, inner: str };
 
 function route(partial: Partial<ManifestRoute> & Pick<ManifestRoute, "method" | "path" | "handler">): ManifestRoute {
   return {
@@ -27,7 +28,7 @@ const MANIFEST: Manifest = {
   routes: [
     route({
       method: "GET", path: "/items", cache: { browser: 60, swr: 30, edgeApi: true },
-      input: { query: obj({ q: str, page: str }) },
+      input: { query: obj({ q: optStr, page: optStr }) },
       handler: { file: "src/handlers.ts", name: "listItems" },
     }),
     route({
@@ -118,10 +119,11 @@ async function materialize(validators: string = VALIDATORS_OK): Promise<Worker> 
   await mkdir(join(dir, "src"), { recursive: true });
   await writeFile(join(dir, "package.json"), JSON.stringify({ type: "module" }));
   await writeFile(join(dir, "src/handlers.js"), HANDLERS);
-  await writeFile(join(dir, ".edge/validators.js"), validators);
-  const js = ts.transpileModule(code, {
+  const transpile = (source: string) => ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
+  await writeFile(join(dir, ".edge/validators.js"), transpile(validators));
+  const js = transpile(code);
   await writeFile(join(dir, ".edge/worker.js"), js);
   const mod = (await import(pathToFileURL(join(dir, ".edge/worker.js")).href)) as { default: Worker };
   return mod.default;
@@ -417,7 +419,7 @@ describe("generated worker cache and validators", () => {
     }
   });
 
-  it("validator rejection is 422; stub fails closed only for schema routes", async () => {
+  it("validator rejection is 422; compiled validators accept valid and reject invalid input", async () => {
     const worker = await materialize();
     const { env } = fakeEnv();
     (globalThis as Record<string, unknown>)["__validateOk"] = false;
@@ -426,8 +428,14 @@ describe("generated worker cache and validators", () => {
     } finally {
       delete (globalThis as Record<string, unknown>)["__validateOk"];
     }
-    const stubWorker = await materialize(emitWorker(MANIFEST).validatorsStub);
-    expect((await stubWorker.fetch(req("/ping"), env)).status).toBe(200);
-    expect((await stubWorker.fetch(req("/items"), env)).status).toBe(422);
+    const realWorker = await materialize(emitWorker(MANIFEST).validators);
+    expect((await realWorker.fetch(req("/ping"), env)).status).toBe(200);
+    expect((await realWorker.fetch(req("/items?q=kopi"), env)).status).toBe(200);
+    const invalid = await realWorker.fetch(
+      req("/inquiry", jsonInit(JSON.stringify({ name: 42, extra: true }))), env);
+    expect(invalid.status).toBe(422);
+    const problemBody = await invalid.json() as { diagnostics: Array<{ code: string; path: string }> };
+    expect(problemBody.diagnostics.map((d) => d.code)).toContain("EC_VAL_TYPE");
+    expect(problemBody.diagnostics.map((d) => d.code)).toContain("EC_VAL_UNKNOWN_KEY");
   });
 });
