@@ -152,6 +152,36 @@ sql`SELECT ${{ id: 1 }}`;
 // @ts-expect-error arrays cannot be interpolated as SQL params.
 sql`SELECT ${[1, 2]}`;
 
+// --- forged structural descriptors are not schemas/routes/problems ---
+const rawSchema = { kind: "str" as const };
+// @ts-expect-error unbranded forged schema cannot be an array item.
+s.arr(rawSchema, { max: 4 });
+route({
+  method: "GET",
+  path: "/forged",
+  auth: "public",
+  cache: "none",
+  budget,
+  input: {},
+  // @ts-expect-error unbranded forged schema cannot be route output.
+  output: rawSchema,
+  handler: (() => "x") as never,
+});
+
+// --- union-typed auth cannot smuggle a cache policy ---
+declare const maybeAuth: "public" | "session";
+route({
+  method: "GET",
+  path: "/maybe",
+  auth: maybeAuth,
+  // @ts-expect-error union auth is not provably public, cache must be "none".
+  cache: { browser: 60 },
+  budget,
+  input: {},
+  output,
+  handler,
+});
+
 // --- defineApp requires a routes table of route descriptors ---
 const app = defineApp({
   routes: [

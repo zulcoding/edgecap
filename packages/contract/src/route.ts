@@ -5,9 +5,17 @@
  * required: omitting one is a compile error, not a silent default. The
  * compiler extracts these descriptors statically and emits dispatch,
  * auth-before-body, cache, and validator code; nothing here serves HTTP.
+ *
+ * Route/app descriptors are branded with module-private symbols and
+ * input/output schema trees are validated recursively at construction,
+ * so forged structural descriptors fail closed. Deliberate forgery via
+ * casts or symbol extraction is a checker safe-mode concern.
  */
 import type { FailResult } from "./fail.js";
-import type { AnySchema, Infer, Schema } from "./schema.js";
+import { assertValidSchema, type AnySchema, type Infer, type Schema } from "./schema.js";
+
+const routeBrand: unique symbol = Symbol("edgecap.route");
+const appBrand: unique symbol = Symbol("edgecap.app");
 
 export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -44,11 +52,12 @@ export type CachePolicy =
  * Authenticated responses and non-GET/HEAD responses are never cacheable
  * through the contract: their cache policy is the literal `"none"`.
  * Auth + public cache is therefore a compile error, not just a checker
- * diagnostic.
+ * diagnostic. The conditional is non-distributive so a union-typed
+ * auth/method variable cannot smuggle a cache policy object through.
  */
 export type CacheFor<Auth extends AuthPolicy, Method extends HttpMethod> =
-  Auth extends "public"
-    ? Method extends "GET" | "HEAD"
+  [Auth] extends ["public"]
+    ? [Method] extends ["GET" | "HEAD"]
       ? CachePolicy
       : "none"
     : "none";
@@ -109,10 +118,12 @@ export interface RouteDescriptor<
   Input extends RouteInput = RouteInput,
   Output extends AnySchema = AnySchema,
 > extends RouteConfig<Method, Path, Auth, Input, Output> {
+  readonly [routeBrand]: true;
   readonly kind: "route";
 }
 
 export interface AppDescriptor<Routes extends readonly RouteDescriptor[]> {
+  readonly [appBrand]: true;
   readonly kind: "app";
   readonly routes: Routes;
 }
@@ -146,12 +157,15 @@ function assertCache(cache: CachePolicy, auth: AuthPolicy, method: HttpMethod): 
 function assertInput(input: RouteInput): void {
   for (const key of ["params", "query"] as const) {
     const schema = input[key];
-    if (schema !== undefined && schema.kind !== "obj") {
-      throw new TypeError(`route input.${key} must be an s.obj(...) schema`);
+    if (schema !== undefined) {
+      assertValidSchema(schema, `route input.${key}`);
+      if (schema.kind !== "obj") {
+        throw new TypeError(`route input.${key} must be an s.obj(...) schema`);
+      }
     }
   }
-  if (input.body !== undefined && typeof input.body.kind !== "string") {
-    throw new TypeError("route input.body must be a schema descriptor built with s.*");
+  if (input.body !== undefined) {
+    assertValidSchema(input.body, "route input.body");
   }
 }
 
@@ -179,8 +193,10 @@ export function route<
   assertBudget(config.budget);
   assertCache(config.cache, config.auth, config.method);
   assertInput(config.input);
+  assertValidSchema(config.output, "route output");
   return Object.freeze({
     ...config,
+    [routeBrand]: true,
     kind: "route",
     budget: Object.freeze({ ...config.budget }),
     cache:
@@ -203,8 +219,13 @@ export function defineApp<const Routes extends readonly RouteDescriptor[]>(
   }
   const seen = new Set<string>();
   for (const entry of config.routes) {
-    if (entry.kind !== "route") {
-      throw new TypeError("defineApp routes must be built with route(...)");
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      (entry as Record<symbol, unknown>)[routeBrand] !== true ||
+      entry.kind !== "route"
+    ) {
+      throw new TypeError("defineApp routes must be built with route(...) (unbranded/forged descriptor rejected)");
     }
     const key = `${entry.method} ${entry.path}`;
     if (seen.has(key)) {
@@ -212,5 +233,9 @@ export function defineApp<const Routes extends readonly RouteDescriptor[]>(
     }
     seen.add(key);
   }
-  return Object.freeze({ kind: "app", routes: Object.freeze([...config.routes]) as Routes });
+  return Object.freeze({
+    [appBrand]: true,
+    kind: "app",
+    routes: Object.freeze([...config.routes]) as Routes,
+  }) as AppDescriptor<Routes>;
 }

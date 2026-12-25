@@ -4,7 +4,16 @@
  * These descriptors carry the static type of the value they describe and
  * the bounds the compiler/checker need. They deliberately contain no
  * validator or dispatch logic: generated code owns runtime validation.
+ *
+ * Descriptors are branded with a module-private symbol and validated
+ * recursively wherever they are consumed, so a structurally forged object
+ * such as `{ kind: "str" }` (no `max`) is rejected at compile time and at
+ * runtime instead of silently becoming an unbounded schema. Deliberate
+ * forgery via casts or symbol extraction is a checker safe-mode concern,
+ * like any other unsafe cast.
  */
+
+const schemaBrand: unique symbol = Symbol("edgecap.schema");
 
 export type SchemaKind =
   | "str"
@@ -22,6 +31,7 @@ export interface Schema<
   Optional extends boolean = false,
   Kind extends SchemaKind = SchemaKind,
 > {
+  readonly [schemaBrand]: true;
   readonly kind: Kind;
   readonly max?: number;
   readonly min?: number;
@@ -96,21 +106,95 @@ function assertMinMax(name: string, min: number | undefined, max: number | undef
   }
 }
 
-function assertSchema(name: string, value: unknown): asserts value is AnySchema {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    !("kind" in value) ||
-    typeof (value as { kind: unknown }).kind !== "string"
-  ) {
-    throw new TypeError(`s.${name} expects a schema descriptor built with s.*`);
+/**
+ * Deep structural validation of a schema descriptor tree: brand
+ * membership, known kind, required bounds per kind, and recursive
+ * item/shape/inner validity. Used by every `s.*` combinator and by
+ * `route(...)` for input/output, so forged or mutated descriptors fail
+ * closed at construction time.
+ */
+export function assertValidSchema(value: unknown, path = "schema"): asserts value is AnySchema {
+  if (typeof value !== "object" || value === null) {
+    throw new TypeError(`${path} must be a schema descriptor built with s.*`);
+  }
+  const schema = value as Partial<AnySchema> & Record<symbol, unknown>;
+  if (schema[schemaBrand] !== true) {
+    throw new TypeError(`${path} must be a schema descriptor built with s.* (unbranded/forged descriptor rejected)`);
+  }
+  switch (schema.kind) {
+    case "str":
+    case "arr": {
+      if (schema.max === undefined) {
+        throw new TypeError(`${path} s.${schema.kind} descriptor is missing required max`);
+      }
+      assertMinMax(schema.kind, schema.min, schema.max, true);
+      if (schema.kind === "arr") assertValidSchema(schema.item, `${path}.item`);
+      return;
+    }
+    case "int":
+      assertMinMax("int", schema.min, schema.max, true);
+      return;
+    case "num":
+      assertMinMax("num", schema.min, schema.max, false);
+      return;
+    case "bool":
+      return;
+    case "enum": {
+      const values = schema.values;
+      if (
+        !Array.isArray(values) ||
+        values.length === 0 ||
+        values.some((entry) => typeof entry !== "string" || entry.length === 0) ||
+        new Set(values).size !== values.length
+      ) {
+        throw new TypeError(`${path} s.enum descriptor requires unique non-empty values`);
+      }
+      return;
+    }
+    case "obj": {
+      if (typeof schema.shape !== "object" || schema.shape === null) {
+        throw new TypeError(`${path} s.obj descriptor is missing its shape`);
+      }
+      for (const [key, entry] of Object.entries(schema.shape)) {
+        assertValidSchema(entry, `${path}.${key}`);
+      }
+      return;
+    }
+    case "opt": {
+      assertValidSchema(schema.inner, `${path}.inner`);
+      if ((schema.inner as AnySchema).kind === "opt") {
+        throw new TypeError(`${path} s.opt cannot wrap another s.opt`);
+      }
+      return;
+    }
+    case "file": {
+      if (schema.max === undefined) {
+        throw new TypeError(`${path} s.file descriptor is missing required max`);
+      }
+      assertBound("file", schema.max, true);
+      if (schema.max === 0 || schema.max > MAX_FILE_BYTES) {
+        throw new RangeError(`${path} s.file max must be between 1 and ${MAX_FILE_BYTES} bytes (256 KiB v1 media cap), got ${schema.max}`);
+      }
+      const types = schema.types;
+      if (
+        !Array.isArray(types) ||
+        types.length === 0 ||
+        types.some((type) => !IMAGE_MIME_TYPES.has(type)) ||
+        new Set(types).size !== types.length
+      ) {
+        throw new TypeError(`${path} s.file descriptor requires unique image MIME types (no PDF/SVG in v1)`);
+      }
+      return;
+    }
+    default:
+      throw new TypeError(`${path} has unknown schema kind: ${String(schema.kind)}`);
   }
 }
 
 function descriptor<T, Optional extends boolean = false, Kind extends SchemaKind = SchemaKind>(
-  fields: Omit<Schema<T, Optional, Kind>, "_type" | "_optional">,
+  fields: Omit<Schema<T, Optional, Kind>, "_type" | "_optional" | typeof schemaBrand>,
 ): Schema<T, Optional, Kind> {
-  return Object.freeze(fields);
+  return Object.freeze({ ...fields, [schemaBrand]: true }) as Schema<T, Optional, Kind>;
 }
 
 /**
@@ -168,7 +252,7 @@ export const s = {
     item: Item,
     options: { readonly max: number; readonly min?: number },
   ): Schema<readonly Infer<Item>[], false, "arr"> {
-    assertSchema("arr", item);
+    assertValidSchema(item, "s.arr item");
     assertMinMax("arr", options.min, options.max, true);
     return descriptor<readonly Infer<Item>[], false, "arr">({
       kind: "arr",
@@ -180,7 +264,7 @@ export const s = {
 
   obj<Sh extends Shape>(shape: Sh): Schema<InferShape<Sh>, false, "obj"> {
     for (const [key, value] of Object.entries(shape)) {
-      assertSchema(`obj.${key}`, value);
+      assertValidSchema(value, `s.obj.${key}`);
     }
     return descriptor<InferShape<Sh>, false, "obj">({
       kind: "obj",
@@ -191,7 +275,7 @@ export const s = {
   opt<Inner extends Schema<unknown, false>>(
     inner: Inner,
   ): Schema<Infer<Inner> | undefined, true, "opt"> {
-    assertSchema("opt", inner);
+    assertValidSchema(inner, "s.opt inner");
     if (inner.kind === "opt") {
       throw new TypeError("s.opt cannot wrap another s.opt");
     }

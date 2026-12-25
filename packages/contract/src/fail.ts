@@ -2,7 +2,11 @@
  * RFC 9457 problem descriptor returned by route handlers via `fail(...)`.
  * The generated Worker serializes this as `application/problem+json` with
  * `Cache-Control: no-store`; the contract itself performs no I/O.
+ * Descriptors are branded so forged structural problem objects are not
+ * accepted where a `FailResult` is expected.
  */
+
+const failBrand: unique symbol = Symbol("edgecap.fail");
 
 export type ProblemStatus = 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 503;
 
@@ -15,6 +19,7 @@ export interface ProblemBody<Status extends ProblemStatus, Code extends string> 
 }
 
 export interface FailResult<Status extends ProblemStatus = ProblemStatus, Code extends string = string> {
+  readonly [failBrand]: true;
   readonly kind: "problem";
   readonly status: Status;
   readonly body: ProblemBody<Status, Code>;
@@ -55,5 +60,10 @@ export function fail<const Status extends ProblemStatus, const Code extends stri
     code,
     ...(detail === undefined ? {} : { detail }),
   };
-  return Object.freeze({ kind: "problem", status, body: Object.freeze(body) });
+  return Object.freeze({
+    [failBrand]: true,
+    kind: "problem",
+    status,
+    body: Object.freeze(body),
+  }) as FailResult<Status, Code>;
 }

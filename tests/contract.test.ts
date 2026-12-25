@@ -13,10 +13,10 @@ describe("contract public surface", () => {
 describe("s schema descriptors", () => {
   it("records bounded descriptors and freezes them", () => {
     const name = s.str({ max: 80, min: 1 });
-    expect(name).toEqual({ kind: "str", max: 80, min: 1 });
+    expect(name).toMatchObject({ kind: "str", max: 80, min: 1 });
     expect(Object.isFrozen(name)).toBe(true);
     expect(s.arr(s.int(), { max: 50 })).toMatchObject({ kind: "arr", max: 50 });
-    expect(s.enum(["a", "b"])).toEqual({ kind: "enum", values: ["a", "b"] });
+    expect(s.enum(["a", "b"])).toMatchObject({ kind: "enum", values: ["a", "b"] });
     expect(s.obj({ id: s.int() }).shape).toHaveProperty("id");
     expect(s.opt(s.str({ max: 10 })).kind).toBe("opt");
   });
@@ -38,6 +38,34 @@ describe("s schema descriptors", () => {
     expect(() => s.file({ max: 1024, types: ["application/pdf"] })).toThrow(RangeError);
     // @ts-expect-error SVG is not an allowed v1 media type.
     expect(() => s.file({ max: 1024, types: ["image/svg+xml"] })).toThrow(RangeError);
+  });
+
+  it("rejects forged structural descriptors and mutation", () => {
+    const raw = { kind: "str" as const };
+    // @ts-expect-error unbranded forged schema is not an AnySchema.
+    expect(() => s.arr(raw, { max: 4 })).toThrow(TypeError);
+    expect(() =>
+      route({
+        method: "GET",
+        path: "/forged",
+        auth: "public",
+        cache: "none",
+        budget,
+        input: {},
+        // @ts-expect-error unbranded forged output schema rejected.
+        output: raw,
+        handler: (() => "x") as never,
+      }),
+    ).toThrow(TypeError);
+    const name = s.str({ max: 80 });
+    expect(() => {
+      (name as { max: number }).max = 999_999;
+    }).toThrow(TypeError);
+    expect(name.max).toBe(80);
+    const shape = s.obj({ id: s.int() });
+    expect(() => {
+      (shape.shape as Record<string, unknown>).evil = raw;
+    }).toThrow(TypeError);
   });
 });
 
@@ -116,12 +144,16 @@ describe("route / defineApp descriptors", () => {
     expect(defineApp({ routes: [list] }).routes).toEqual([list]);
     expect(() => defineApp({ routes: [] })).toThrow(RangeError);
     expect(() => defineApp({ routes: [list, list] })).toThrow(TypeError);
+    expect(() =>
+      // @ts-expect-error forged structural route descriptor rejected.
+      defineApp({ routes: [{ kind: "route", method: "GET", path: "/x" }] }),
+    ).toThrow(TypeError);
   });
 });
 
 describe("fail problem descriptor", () => {
   it("builds an RFC 9457 body with stable code", () => {
-    expect(fail(404, "product_not_found", "No such product")).toEqual({
+    expect(fail(404, "product_not_found", "No such product")).toMatchObject({
       kind: "problem",
       status: 404,
       body: {
@@ -159,5 +191,11 @@ describe("sql tagged template", () => {
     expect(() => sql`SELECT ${Number.NaN}`).toThrow(TypeError);
     // @ts-expect-error sql is a tagged template only, never a string call.
     expect(() => sql("SELECT 1")).toThrow(TypeError);
+    // Hand-built template equivalent: structurally assignable, but the
+    // runtime guard rejects the non-frozen fake (defense-in-depth; the
+    // checker must require a syntactic tagged template in safe mode).
+    const dynamicSql = "SELECT * FROM products";
+    const parts = Object.assign([dynamicSql], { raw: [dynamicSql] });
+    expect(() => sql(parts)).toThrow(TypeError);
   });
 });
