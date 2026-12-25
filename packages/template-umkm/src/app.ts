@@ -129,7 +129,10 @@ export const umkmApp = defineApp({
       path: "/api/admin/media",
       auth: { role: "owner" },
       cache: "none",
-      budget: { internal: 60, external: 0, maxBytes: 262144 },
+      // Wire cap, not decoded limit: base64 ceiling of a 256KiB file
+      // (349528) + bounded JSON envelope (4096) = MEDIA_WIRE_MAX_BYTES.
+      // s.file max below stays the decoded 262144 limit.
+      budget: { internal: 60, external: 0, maxBytes: 353624 },
       input: {
         body: s.obj({
           file: s.file({ max: 262_144, types: ["image/jpeg", "image/png", "image/webp"] }),

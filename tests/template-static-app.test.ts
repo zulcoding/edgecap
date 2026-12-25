@@ -10,7 +10,7 @@
  * exported handlers with supplied bodies. The checker assertion below
  * is therefore conditional: every error must be EC110 of the
  * handler-form / capability-delegation family, plus exactly one
- * EC111 for the media route budget (262144 streaming cap for the
+ * EC111 for the media route budget (353624 wire streaming cap for the
  * bounded file schema; checker EC111 has no file-route exemption
  * yet, its own fix text allows uploads <=512KiB via file schema).
  * No EC101 cache, EC103 SQL, EC106 N+1, or EC109 KV errors. When #37
@@ -97,18 +97,24 @@ describe("template static app (GAP-5)", () => {
     const files = Object.entries(suppliedSources()).map(([path, source]) => ({ path, source }));
     const checked = checkSourceFiles({ files });
     const errors = checked.diagnostics.filter((d) => d.severity === "error");
-    // Conditional until PR #37 merges: named-handler EC110s are the
-    // known checker/emitter form gap, and the single EC111 is the
-    // media file-route budget seam. Anything else is a real defect.
-    const ec111 = errors.filter((d) => d.code === "EC111");
-    expect(ec111).toHaveLength(1);
-    expect(ec111[0]!.message).toContain("budget.maxBytes=262144");
-    for (const error of errors.filter((d) => d.code !== "EC111")) {
-      expect(error.code).toBe("EC110");
-      expect(error.message).toMatch(
-        /inline function|named|unproven member|imported or unresolved|delegates to/,
-      );
-    }
+    // Conditional until PR #37 merges, pinned exact baseline tuples
+    // (Dot R1 P3): 6 named-handler EC110s at the route handler lines
+    // in src/app.ts + 1 EC111 media wire budget. Any new, moved, or
+    // extra diagnostic fails here instead of hiding in a generic
+    // pattern; replace with zero once #37 + repository-capability
+    // checker + EC111 file-route exemption land.
+    expect(errors.map((d) => [d.code, d.path, d.line])).toEqual([
+      ["EC110", "src/app.ts:115:16", 115],
+      ["EC110", "src/app.ts:125:16", 125],
+      ["EC111", "src/app.ts:135:54", 135],
+      ["EC110", "src/app.ts:142:16", 142],
+      ["EC110", "src/app.ts:65:16", 65],
+      ["EC110", "src/app.ts:75:16", 75],
+      ["EC110", "src/app.ts:94:16", 94],
+    ]);
+    expect(errors.find((d) => d.code === "EC111")!.message).toContain(
+      "budget.maxBytes=353624",
+    );
     expect(checked.diagnostics.filter((d) => d.severity === "warning")).toEqual([]);
   });
 
@@ -182,6 +188,35 @@ describe("template static app (GAP-5)", () => {
     const range = prefixRange("Köpi")!;
     expect(normalizeName("Köpi")).toBe(range[0]);
     expect(queries[0]!.params).toEqual([range[0], range[1], null, null, 50]);
+  });
+
+  it("media wire budget covers base64 envelope; decoded limit stays 262144 (Dot R1 P2)", () => {
+    const media = umkmApp.routes.find(
+      (r) => r.method === "POST" && r.path === "/api/admin/media",
+    )!;
+    // Generated Worker streams JSON {file:{name,type,data:base64}} and
+    // enforces budget.maxBytes before the validator decodes: a valid
+    // max-size image must fit the wire, not just the decoded schema.
+    const decodedMax = 262144;
+    const base64Ceiling = 4 * Math.ceil(decodedMax / 3);
+    expect(media.budget.maxBytes).toBe(base64Ceiling + 4096);
+    const envelope = JSON.stringify({
+      file: {
+        name: "x".repeat(255),
+        type: "image/jpeg",
+        data: "A".repeat(base64Ceiling),
+      },
+    });
+    expect(envelope.length).toBeLessThanOrEqual(media.budget.maxBytes);
+    // 200KiB valid image example from Dot R1: 273068 base64 chars.
+    expect(4 * Math.ceil((200 * 1024) / 3)).toBe(273068);
+    expect(273068).toBeLessThan(media.budget.maxBytes);
+    const extracted = extractManifest({ entry: "src/app.ts", files: suppliedSources() });
+    const manifestMedia = extracted.manifest!.routes.find(
+      (r) => r.method === "POST" && r.path === "/api/admin/media",
+    )!;
+    expect(manifestMedia.budget.maxBytes).toBe(353624);
+    expect(manifestMedia.input.body?.shape?.file?.max).toBe(decodedMax);
   });
 
   it("handler fails closed 503 when neither repo nor db capability is present", async () => {
