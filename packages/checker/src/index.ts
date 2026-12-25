@@ -350,7 +350,7 @@ function checkD1AccountLimit(input: CheckerInput, out: Diagnostic[]): void {
       path: "account.planned_new_d1_databases",
       message:
         'Contradictory D1 plan: d1_mode "create" means this app needs a NEW dedicated database, but planned_new_d1_databases is 0, which would bypass the Free capacity check.',
-      fix: 'Either set planned_new_d1_databases >= 1 for "create", or use d1_mode "reuse" only for this same app's existing database.',
+      fix: "Either set planned_new_d1_databases >= 1 for create, or use d1_mode reuse only for the existing database of this same app.",
     });
     return;
   }
