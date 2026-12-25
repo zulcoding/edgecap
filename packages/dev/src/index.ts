@@ -15,6 +15,37 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import {
+  QUOTA_HEADER,
+  QuotaTracker,
+  emptyCounts,
+  parseQuotaHeader,
+  quotaModules,
+  type QuotaDiagnostics,
+  type RouteBudget,
+} from "./quota.js";
+
+export {
+  FREE_LIMITS,
+  N_PLUS_ONE_THRESHOLD,
+  QUOTA_HEADER,
+  RING_SIZE,
+  QuotaTracker,
+  emptyCounts,
+  evaluateBudget,
+  parseQuotaHeader,
+  quotaModules,
+  QUOTA_STREAM_DRAIN_DEADLINE_MS,
+  QUOTA_STREAM_DRAIN_MAX_BYTES,
+  QUOTA_WAIT_UNTIL_DEADLINE_MS,
+  QUOTA_WRAPPER_SOURCE,
+  type BudgetExceeded,
+  type QuotaCounts,
+  type QuotaDiagnostics,
+  type QuotaFlag,
+  type RequestQuotaRecord,
+  type RouteBudget,
+} from "./quota.js";
 
 export const PACKAGE_NAME = "@edgecap/dev" as const;
 
@@ -59,6 +90,25 @@ export interface DevOptions {
    */
   seedCredentials?: SeedCredentials;
   compatibilityDate?: string;
+  /** Bind a local KV namespace as env.KV (persisted under stateDir). */
+  kv?: boolean;
+  /**
+   * Quota proxy/telemetry (default true): wraps env.DB/env.KV/fetch/
+   * Cache API in the Worker and records per-request counts, exposed
+   * via handle.quota() and GET /__edgecap/quota. Quota-enabled dispatch
+   * is sequential and tracked ctx.waitUntil() work is awaited before
+   * fetch() returns, so global instrumentation cannot leak across
+   * overlapping requests and background work is not reported as zero.
+   * Disable only to run the user script completely unwrapped; records
+   * are then telemetryPartial and any user-supplied quota header is
+   * neither trusted nor stripped.
+   */
+  quota?: boolean;
+  /**
+   * Per-route budgets for exceeded flags, keyed "METHOD /path" or
+   * "/path" (exact path match; method key wins).
+   */
+  quotaBudgets?: Record<string, RouteBudget>;
   /**
    * Additional environment restrictions for the local-only guard. The
    * real process environment is always checked too: injected env can
@@ -83,7 +133,19 @@ export interface D1Like {
   batch(statements: unknown[]): Promise<unknown>;
 }
 
+/** Structural subset of KVNamespace used here. */
+export interface KVLike {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string): Promise<void>;
+  delete(key: string): Promise<void>;
+  list(): Promise<{ keys: { name: string }[] }>;
+}
+
 export interface DevHandle {
+  /** Quota diagnostics: totals, free limits, last 20 requests. */
+  quota(): QuotaDiagnostics;
+  /** Local KV handle when options.kv is set, else undefined. */
+  kv: KVLike | undefined;
   /** Dispatch a request to the local preview (assets + Worker routing). */
   fetch(path: string, init?: RequestInit): Promise<Response>;
   /** Local D1 database handle (binding name "DB" inside the Worker). */
@@ -622,16 +684,21 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
 
   let mf: Miniflare | undefined;
   let db: D1Like;
+  let kv: KVLike | undefined;
+  const tracker = new QuotaTracker();
+  const quotaEnabled = options.quota !== false;
 
   const start = async (): Promise<void> => {
     mf = new Miniflare(
       convertV4MiniflareOptions({
-        modules: true,
-        script: options.script,
+        ...(quotaEnabled
+          ? { modules: quotaModules(options.script) }
+          : { modules: true, script: options.script }),
         compatibilityDate: options.compatibilityDate ?? "2025-01-01",
         // Stable local id so reopening the same stateDir reuses the
         // same SQLite file instead of minting a fresh database.
         d1Databases: { DB: "edgecap-local" },
+        ...(options.kv ? { kvNamespaces: { KV: "edgecap-local-kv" } } : {}),
         // Miniflare persists D1 SQLite under <stateDir>/d1.
         resourcePersistencePath: options.stateDir,
         // Zero internet: any Worker outbound fetch is refused locally.
@@ -655,6 +722,9 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
       }),
     );
     db = (await mf.getD1Database("DB")) as unknown as D1Like;
+    if (options.kv) {
+      kv = (await mf.getKVNamespace("KV")) as unknown as KVLike;
+    }
     await applyMigrationsAndSeed(db, options, "initial");
   };
 
@@ -674,18 +744,99 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
   const coldMs = performance.now() - t0;
 
   let disposed = false;
+  // Quota instrumentation patches Worker globals per request. Serialize
+  // public dispatch (and DB mutations) while quota is enabled so two
+  // overlapping fetch() calls can never install/restore wrappers in
+  // reverse order and leak a stale request context into the next call.
+  let dispatchQueue: Promise<void> = Promise.resolve();
+  const runExclusive = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (!quotaEnabled) return fn();
+    let release!: () => void;
+    const previous = dispatchQueue;
+    dispatchQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
   return {
     coldMs,
     get db() {
       return db;
     },
-    fetch: (path, init) =>
-      mf!.dispatchFetch(
-        new URL(path, "http://localhost"),
+    quota: () => tracker.diagnostics(),
+    get kv() {
+      return kv;
+    },
+    async fetch(path, init) {
+      const url = new URL(path, "http://localhost");
+      if (url.pathname === "/__edgecap/quota" && (init?.method ?? "GET").toUpperCase() === "GET") {
+        return Response.json(tracker.diagnostics());
+      }
+      return runExclusive(async () => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const workerRoutes = options.workerRoutes ?? ["/api/*"];
+      const isWorkerRoute = workerRoutes.some((pattern) =>
+        pattern.endsWith("/*")
+          ? url.pathname.startsWith(pattern.slice(0, -1))
+          : url.pathname === pattern,
+      );
+      const routeKind =
+        options.assetsDir && !isWorkerRoute ? "static_free" : "worker";
+      const t0 = performance.now();
+      const response = (await mf!.dispatchFetch(
+        url,
         // Miniflare's RequestInit (workers-types) vs Node/DOM lib types.
         init as never,
-      ) as Promise<Response>,
+      )) as Response;
+      const durationMs = performance.now() - t0;
+      // Only the instrumentation wrapper may produce trusted counts.
+      // With quota disabled the script is unwrapped, so a user-forged
+      // reserved header is ignored for telemetry and left untouched.
+      const headerCounts = quotaEnabled
+        ? parseQuotaHeader(response.headers.get(QUOTA_HEADER))
+        : null;
+      // Header presence proves the Worker actually ran (e.g. asset
+      // miss falling through); only headerless asset responses are
+      // static_free zero-quota.
+      const kind = headerCounts ? "worker" : routeKind;
+      const counts = headerCounts ?? {
+        ...emptyCounts(),
+        // Worker ran (or may have run) without instrumentation, or the
+        // wrapper header was missing/malformed: explicit partial, never
+        // a false exact zero. Static assets stay exact zero.
+        telemetryPartial: kind === "worker",
+      };
+      const budget =
+        options.quotaBudgets?.[`${method} ${url.pathname}`] ??
+        options.quotaBudgets?.[url.pathname];
+      tracker.record({
+        method,
+        path: url.pathname,
+        kind,
+        status: response.status,
+        durationMs,
+        counts,
+        ...(budget ? { budget } : {}),
+      });
+      if (!quotaEnabled || !response.headers.has(QUOTA_HEADER)) {
+        return response;
+      }
+      const headers = new Headers(response.headers);
+      headers.delete(QUOTA_HEADER);
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+      });
+    },
     async reset() {
+      return runExclusive(async () => {
       // In-place DB reset: drop every local schema object (views,
       // triggers, tables incl. migration/credential bookkeeping),
       // then re-apply migrations + seed. The Miniflare instance stays
@@ -694,13 +845,16 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
       await dropAllObjects(db, true);
       await applyMigrationsAndSeed(db, options, "reset");
       return { ms: performance.now() - startMs };
+      });
     },
-    exportSql: () => exportSql(db),
-    importSql: (sql) => importSql(db, sql),
+    exportSql: () => runExclusive(() => exportSql(db)),
+    importSql: (sql) => runExclusive(() => importSql(db, sql)),
     async dispose() {
       if (disposed) return;
       disposed = true;
-      await mf?.dispose();
+      await runExclusive(async () => {
+        await mf?.dispose();
+      });
     },
   };
 }

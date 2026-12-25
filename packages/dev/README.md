@@ -90,7 +90,40 @@ to beat in the hot-reload slice, not a claim. Kill criteria in
 `docs/PRD.md` (edit-to-correct p95, cold p95) need a dedicated benchmark
 before any product claim.
 
+## Quota proxy/telemetry (issue #7 part 1)
+
+By default the user Worker runs behind an instrumentation wrapper inside
+Miniflare that proxies `env.DB`, `env.KV` (opt-in via `kv: true`), global
+`fetch`, and the Cache API, counting per request: D1 queries and rows
+read/written from result `meta` (rows scanned, as D1 free quota charges;
+`first()`/`raw()` expose no meta and set `rowsReadPartial` instead of
+guessing), internal subrequests (D1+KV, free 1,000/request) vs external
+(fetch + 2 per Cache API call, free 50/request), KV writes tracked
+cumulatively against 1,000/day, and repeated identical SQL fingerprints
+(N+1 suspicion at >= 3). Static assets bypass the Worker and record as
+`static_free` with zero Worker quota. Counts return host-side in a header
+that `fetch()` strips; `dev.quota()` and `GET /__edgecap/quota` expose
+JSON diagnostics (totals, free limits, last-20 ring buffer, flags,
+per-route `quotaBudgets` exceeded entries) for the future HUD. This is a
+local estimate, not Cloudflare billing.
+
+Exactness contract: quota-enabled `fetch()` dispatch is sequential, so
+overlapping public calls cannot install/restore global fetch/cache
+wrappers in reverse order or leak a stale request context into the next
+call. Tracked `ctx.waitUntil()` work (including nested registrations)
+is awaited before `fetch()` returns and counted in the originating
+request; this intentionally trades production response timing for exact
+local telemetry. Global instrumentation install/restore is transactional
+(exact original descriptors, rollback on partial install). If install or
+restore fails, or tracked background work rejects, the record sets
+`counts.telemetryPartial` and the `telemetry_partial` flag — never treat
+it as an exact budget conclusion. Floating promises that bypass
+`ctx.waitUntil()` cannot be tracked. `quota: false` runs the script
+completely unwrapped and concurrently; its Worker records are
+`telemetryPartial`, and a user-supplied `x-edgecap-quota` header is
+neither trusted nor stripped.
+
 ## Non-goals (this slice)
 
-Hot reload / last-good banner, quota HUD, remote bindings, and any deploy
-path are separate slices. Nothing here talks to Cloudflare.
+Hot reload / last-good banner, quota HUD UI, remote bindings, and any
+deploy path are separate slices. Nothing here talks to Cloudflare.
