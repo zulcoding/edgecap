@@ -3,10 +3,12 @@
 Zero-runtime TypeScript contract, compiler, quota simulator, and local-first
 dev stack for Cloudflare Free.
 
-> **Status: pre-alpha.** This repository currently contains only the
-> monorepo skeleton (package stubs), CI hygiene, and design docs. There are
-> no features, no deploy path, and no npm packages yet. Product direction is
-> conditional on benchmark + pilot gates described in `docs/PRD.md`.
+> **Status: pre-alpha.** The `@edgecap/contract` package implements the
+> five declarative exports (`defineApp` / `route` / `s` / `fail` / `sql`)
+> with compile-time policy checks; the remaining packages are still stubs.
+> There is no checker/compiler/dev runtime, no deploy path, and no npm
+> packages yet. Product direction is conditional on benchmark + pilot
+> gates described in `docs/PRD.md`.
 
 ## Why
 

@@ -1,0 +1,165 @@
+/**
+ * Compile-time contract tests. This file is typechecked by
+ * `pnpm typecheck` (root tsconfig includes tests/**) and never executed.
+ * Every @ts-expect-error below fails the build if the error disappears.
+ */
+import { defineApp, fail, route, s, sql } from "../packages/contract/src/index.js";
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Expect<T extends true> = T;
+
+const budget = { internal: 10, external: 0, maxBytes: 16_384 } as const;
+
+// --- ctx.user narrowing: public = null, session = user, role = literal ---
+route({
+  method: "GET",
+  path: "/catalog",
+  auth: "public",
+  cache: { browser: 60 },
+  budget,
+  input: { query: s.obj({ q: s.opt(s.str({ max: 80 })), limit: s.int({ min: 1, max: 50 }) }) },
+  output: s.obj({ items: s.arr(s.obj({ id: s.int(), name: s.str({ max: 80 }) }), { max: 50 }) }),
+  handler: (ctx) => {
+    type _User = Expect<Equal<typeof ctx.user, null>>;
+    type _Query = Expect<Equal<typeof ctx.input.query, { limit: number; q?: string }>>;
+    return { items: [{ id: 1, name: ctx.input.query.q ?? "all" }] };
+  },
+});
+
+route({
+  method: "PUT",
+  path: "/admin/products/:id",
+  auth: { role: "admin" },
+  cache: "none",
+  budget,
+  input: {
+    params: s.obj({ id: s.int() }),
+    body: s.obj({ name: s.str({ max: 80 }), price: s.int({ min: 0 }) }),
+  },
+  output: s.obj({ ok: s.bool() }),
+  handler: (ctx) => {
+    // Non-null, role-literal user: no assertion needed.
+    type _Role = Expect<Equal<typeof ctx.user.role, "admin">>;
+    const ownerId: string = ctx.user.id;
+    void ownerId;
+    void ctx.input.params.id;
+    void ctx.input.body.name;
+    return ctx.input.body.price < 0 ? fail(422, "invalid_price") : { ok: true };
+  },
+});
+
+route({
+  method: "GET",
+  path: "/me",
+  auth: "session",
+  cache: "none",
+  budget,
+  input: {},
+  output: s.obj({ id: s.str({ max: 64 }) }),
+  handler: (ctx) => ({ id: ctx.user.id }),
+});
+
+// --- schema inference ---
+const status = s.enum(["draft", "live"]);
+type _Status = Expect<Equal<typeof status._type, "draft" | "live" | undefined>>;
+const photo = s.file({ max: 262_144, types: ["image/png", "image/jpeg"] });
+type _PhotoMime = Expect<
+  Equal<NonNullable<typeof photo._type>["type"], "image/png" | "image/jpeg">
+>;
+
+// --- bounded kinds require max ---
+// @ts-expect-error s.str requires an explicit max.
+s.str({});
+// @ts-expect-error s.str requires options with max.
+s.str();
+// @ts-expect-error s.arr requires an explicit max.
+s.arr(s.int(), {});
+// @ts-expect-error s.file requires an explicit max.
+s.file({});
+// @ts-expect-error s.enum requires at least the values tuple.
+s.enum();
+// @ts-expect-error s.opt cannot wrap s.opt.
+s.opt(s.opt(s.str({ max: 10 })));
+
+// --- route policy omissions are compile errors ---
+const output = s.obj({ ok: s.bool() });
+const handler = () => ({ ok: true });
+
+// @ts-expect-error method is required.
+route({ path: "/x", auth: "public", cache: "none", budget, input: {}, output, handler });
+// @ts-expect-error path is required.
+route({ method: "GET", auth: "public", cache: "none", budget, input: {}, output, handler });
+// @ts-expect-error auth is required (no silent public default).
+route({ method: "GET", path: "/x", cache: "none", budget, input: {}, output, handler });
+// @ts-expect-error cache is required (no silent cache default).
+route({ method: "GET", path: "/x", auth: "public", budget, input: {}, output, handler });
+// @ts-expect-error budget is required.
+route({ method: "GET", path: "/x", auth: "public", cache: "none", input: {}, output, handler });
+// @ts-expect-error input is required (use {} for no input).
+route({ method: "GET", path: "/x", auth: "public", cache: "none", budget, output, handler });
+// @ts-expect-error output is required.
+route({ method: "GET", path: "/x", auth: "public", cache: "none", budget, input: {}, handler });
+// @ts-expect-error handler is required.
+route({ method: "GET", path: "/x", auth: "public", cache: "none", budget, input: {}, output });
+// @ts-expect-error budget.maxBytes is required (unbounded body inexpressible).
+route({ method: "POST", path: "/x", auth: "public", cache: "none", budget: { internal: 1, external: 0 }, input: {}, output, handler });
+
+// --- auth/cache and method/cache combinations ---
+route({
+  method: "GET",
+  path: "/private",
+  auth: "session",
+  // @ts-expect-error authenticated routes cannot declare a cache policy object.
+  cache: { browser: 60 },
+  budget,
+  input: {},
+  output,
+  handler,
+});
+route({
+  method: "POST",
+  path: "/submit",
+  auth: "public",
+  // @ts-expect-error non-GET routes cannot declare a cache policy object.
+  cache: { browser: 60 },
+  budget,
+  input: {},
+  output,
+  handler,
+});
+
+// --- handler output must match the output schema ---
+route({
+  method: "GET",
+  path: "/typed",
+  auth: "public",
+  cache: "none",
+  budget,
+  input: {},
+  output: s.obj({ count: s.int() }),
+  // @ts-expect-error handler return does not match output schema.
+  handler: () => ({ count: "many" }),
+});
+
+// --- sql: tagged template only, bindable params only ---
+const byId = sql`SELECT id FROM products WHERE id = ${42}`;
+type _Query = Expect<Equal<typeof byId.query, string>>;
+// @ts-expect-error sql cannot be called with a plain string.
+sql("SELECT id FROM products");
+// @ts-expect-error objects cannot be interpolated as SQL params.
+sql`SELECT ${{ id: 1 }}`;
+// @ts-expect-error arrays cannot be interpolated as SQL params.
+sql`SELECT ${[1, 2]}`;
+
+// --- defineApp requires a routes table of route descriptors ---
+const app = defineApp({
+  routes: [
+    route({ method: "GET", path: "/health", auth: "public", cache: "none", budget, input: {}, output, handler }),
+  ],
+});
+type _Routes = Expect<Equal<(typeof app.routes)[number]["path"], "/health">>;
+// @ts-expect-error routes is required.
+defineApp({});
+// @ts-expect-error routes must be route(...) descriptors.
+defineApp({ routes: [{ method: "GET", path: "/x" }] });
