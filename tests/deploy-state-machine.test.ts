@@ -530,9 +530,11 @@ describe("runDeploy orchestration, mocked CF (issue #15)", () => {
       now: () => NOW + 10 * 60_000,
     });
     expect(resumed.status).toBe("live");
-    expect(state.versionsCreated).toBe(1); // same idempotency key replayed
-    const keys = state.idempotencyKeys["upload_worker"] ?? [];
-    expect(keys[0]).toBe(keys[1]);
+    expect(state.versionsCreated).toBe(1);
+    // Resume reconciles via getWorker and skips the duplicate upload write
+    // entirely (Gemini R1 P2: no blind retry of a possibly-applied write).
+    expect(state.calls.filter((c) => c === "uploadWorker")).toHaveLength(1);
+    expect(state.calls).toContain("getWorker");
     expect(state.databases).toHaveLength(1);
   });
 
@@ -621,7 +623,8 @@ describe("rollback safety (issue #15)", () => {
     expect(result.record.resources.workerVersionId).toBe("ver-1");
     expect(result.record.resources.d1DatabaseId).toBe("db-uuid-1");
     const rollbackCalls = state.calls.slice(callsBefore);
-    expect(rollbackCalls).toEqual(["rollbackWorker"]);
+    // Tenant-fence read first, then the single mutating rollback write.
+    expect(rollbackCalls).toEqual(["getAccount", "rollbackWorker"]);
     expect(state.appliedMigrations).toEqual(["0001_init", "0002_add_slug"]);
   });
 
@@ -646,6 +649,93 @@ describe("rollback safety (issue #15)", () => {
     for (const forbidden of ["restore", "delete", "push", "import", "drop"]) {
       expect(surface.join(" ").toLowerCase()).not.toContain(forbidden);
     }
+  });
+});
+
+describe("Gemini R1 regressions (PR30 70/100 HOLD)", () => {
+  it("P1: wrong-account runRollback refused before any mutating write", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const good = mockClient();
+    const live = await runDeploy(connectedRecord(m), m, good.client, opts(store));
+    let r = transition(live.record, { type: "REDEPLOY", manifestDigest: m.digest }, NOW);
+    await store.save(r, live.record.revision);
+    const deploying = r;
+    r = transition(r, { type: "DEPLOYED_LIVE", accountId: ACCOUNT, workerVersionId: "ver-2" }, NOW);
+    await store.save(r, deploying.revision);
+
+    const wrong = mockClient({ accountId: OTHER_ACCOUNT });
+    await expect(runRollback(r, m, wrong.client, opts(store))).rejects.toThrowError(/fenced/);
+    expect(wrong.state.calls).toEqual(["getAccount"]);
+    expect(wrong.state.calls).not.toContain("rollbackWorker");
+  });
+
+  it("P2: resume from reconciling reads getWorker and skips applied upload", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const { client, state } = mockClient();
+    // Upload actually applied server-side before the response was lost,
+    // and the reconciliation read fails once -> parked reconciling.
+    const originalUpload = client.uploadWorker.bind(client);
+    client.uploadWorker = async (req) => {
+      await originalUpload(req);
+      throw new CfApiError(0, "NETWORK", "response lost", true);
+    };
+    let getWorkerFails = true;
+    const originalGet = client.getWorker.bind(client);
+    client.getWorker = async (name) => {
+      if (getWorkerFails) {
+        getWorkerFails = false;
+        throw new CfApiError(503, "UNAVAILABLE", "read failed");
+      }
+      return originalGet(name);
+    };
+    const first = await runDeploy(connectedRecord(m), m, client, opts(store));
+    expect(first.status).toBe("reconciling");
+    expect(first.record.pendingStep).toBe("upload_worker");
+    const uploadsBefore = state.calls.filter((c) => c === "uploadWorker").length;
+
+    const persisted = await store.load("dep-1");
+    const resumed = await runDeploy(persisted as DeploymentRecord, m, client, opts(store));
+    expect(resumed.status).toBe("live");
+    expect(state.calls.filter((c) => c === "uploadWorker")).toHaveLength(uploadsBefore);
+    expect(state.versionsCreated).toBe(1);
+  });
+
+  it("P2: D1 actual-id fence enforced in deploying (swapped and missing)", async () => {
+    const m = manifest();
+    for (const databases of [
+      [{ id: "db-swapped", name: "bpai-toko-budi-db" }],
+      [] as { id: string; name: string }[],
+    ]) {
+      let r = transition(connectedRecord(m), { type: "START_PROVISIONING", accountId: ACCOUNT }, NOW);
+      r = transition(r, { type: "D1_READY", accountId: ACCOUNT, d1DatabaseId: "db-bound", databaseName: m.databaseName }, NOW);
+      r = transition(r, { type: "START_DEPLOYING", accountId: ACCOUNT }, NOW);
+      const { client, state } = mockClient({ databases });
+      const result = await runDeploy(r, m, client, opts());
+      expect(result.status).toBe("failed");
+      expect(result.error?.code).toBe("RESOURCE_FENCE");
+      expect(state.calls).not.toContain("applyMigrations");
+      expect(state.calls).not.toContain("uploadWorker");
+    }
+  });
+
+  it("P2: 401 on preflight reads parks auth_expired and resumes", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const { client, state } = mockClient({
+      faults: { getAccount: () => new CfApiError(401, "AUTH_EXPIRED", "token expired") },
+    });
+    const first = await runDeploy(connectedRecord(m), m, client, opts(store));
+    expect(first.status).toBe("auth_expired");
+    expect(first.record.state).toBe("auth_expired");
+    expect(first.record.resumeState).toBe("provisioning");
+    expect(state.calls).not.toContain("createD1Database");
+
+    const persisted = await store.load("dep-1");
+    const resumed = await runDeploy(persisted as DeploymentRecord, m, client, opts(store));
+    expect(resumed.status).toBe("live");
+    expect(state.databases).toHaveLength(1);
   });
 });
 

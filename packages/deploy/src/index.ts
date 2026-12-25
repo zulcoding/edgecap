@@ -772,6 +772,9 @@ export interface DeployRunResult {
 const DEFAULT_LEASE_TTL_MS = 5 * 60_000;
 
 class Runner {
+  /** Set on resume when reconciliation proves a pending write already applied. */
+  private skipMigrations = false;
+  private reconciledUploadVersionId: string | null = null;
   private record: DeploymentRecord;
   private readonly manifest: DeployManifest;
   private readonly client: CloudflareDeployClient;
@@ -915,7 +918,7 @@ class Runner {
     }
   }
 
-  private async failStep(step: DeployStep, err: CfApiError): Promise<DeployRunResult> {
+  private async failStep(step: string, err: CfApiError): Promise<DeployRunResult> {
     const retryable = err.status === 429 || err.status >= 500;
     await this.apply({
       type: "STEP_FAILED",
@@ -971,22 +974,98 @@ class Runner {
     }
   }
 
+  /** Park auth_expired from a state where AUTH_EXPIRED is legal. */
+  private async parkAuthExpired(err: CfApiError): Promise<DeployRunResult> {
+    await this.apply({ type: "AUTH_EXPIRED" });
+    this.log(`deploy ${this.record.deploymentId} auth expired; parked for re-auth`);
+    return this.result("auth_expired", { code: "AUTH_EXPIRED", message: err.message });
+  }
+
+  /**
+   * Resume reconciliation: a persisted pendingStep means a write may have
+   * applied before a crash / lost response. Read actual remote state and
+   * mark proven-applied steps to skip; only proof of non-application lets
+   * the step redo (same idempotency key). A failed read keeps the record
+   * in/returning to reconciling — never a blind retry.
+   * Returns a terminal result, or null to continue the run.
+   */
+  private async reconcilePendingOnResume(): Promise<DeployRunResult | null> {
+    const step = this.record.pendingStep;
+    if (step === null) {
+      if (this.record.state === "reconciling") {
+        await this.apply({ type: "RECONCILED", applied: false });
+      }
+      return null;
+    }
+    const { client, manifest } = this;
+    let applied = false;
+    try {
+      if (step === "ensure_d1") {
+        const databases = await client.listD1Databases();
+        applied = databases.some((db) => db.name === manifest.databaseName);
+        // Adoption in provisioning binds the actual id; no create redo.
+      } else if (step === "apply_migrations") {
+        const databaseId = this.record.resources.d1DatabaseId;
+        if (databaseId !== undefined) {
+          const done = new Set(await client.listAppliedMigrations(databaseId));
+          applied = manifest.migrations.every((m) => done.has(m.id));
+          this.skipMigrations = applied;
+        }
+      } else if (step === "upload_worker") {
+        const worker = await client.getWorker(manifest.workerName);
+        applied = worker !== null && worker.bundleSha256 === manifest.bundleSha256;
+        if (applied && worker !== null) this.reconciledUploadVersionId = worker.versionId;
+      } else {
+        applied = false; // health_check is read-only; safe to redo
+      }
+    } catch (err) {
+      if (!(err instanceof CfApiError)) throw err;
+      if (this.record.state === "reconciling") {
+        return this.result("reconciling", {
+          code: err.isAuthExpired ? "AUTH_EXPIRED" : "UNKNOWN_OUTCOME",
+          message: `resume reconciliation read for ${step} failed; not retrying blind`,
+        });
+      }
+      if (err.isAuthExpired) return this.parkAuthExpired(err);
+      await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step });
+      return this.result("reconciling", {
+        code: "UNKNOWN_OUTCOME",
+        message: `resume reconciliation read for ${step} failed; not retrying blind`,
+      });
+    }
+    if (this.record.state === "reconciling") {
+      await this.apply({ type: "RECONCILED", applied });
+    }
+    await this.endStep();
+    if (applied) {
+      this.log(
+        `deploy ${this.record.deploymentId} resume: ${step} already applied remotely, skipping duplicate write`,
+      );
+    }
+    return null;
+  }
+
   private async runLeased(): Promise<DeployRunResult> {
     const { client, manifest } = this;
 
     if (this.record.state === "auth_expired") {
       // Caller re-authenticated out of band; confirm the account fence with
       // a read before resuming any write.
-      const account = await client.getAccount();
+      let account: { accountId: string; plan: string };
+      try {
+        account = await client.getAccount();
+      } catch (err) {
+        if (err instanceof CfApiError && err.isAuthExpired) {
+          return this.result("auth_expired", { code: "AUTH_EXPIRED", message: err.message });
+        }
+        throw err;
+      }
       fenceAccount(this.record, account.accountId);
       await this.apply({ type: "AUTH_RESTORED", accountId: account.accountId });
     }
-    if (this.record.state === "reconciling") {
-      // Resume after crash/unknown outcome. Steps below are adopt-first /
-      // idempotent, so returning to the resume state re-derives progress
-      // from actual resource ids without duplicating writes.
-      await this.apply({ type: "RECONCILED", applied: this.record.pendingStep !== null });
-      await this.endStep();
+    if (this.record.state === "reconciling" || this.record.pendingStep !== null) {
+      const terminal = await this.reconcilePendingOnResume();
+      if (terminal !== null) return terminal;
     }
     if (this.record.state === "failed") {
       if (this.record.failure?.retryable !== true) {
@@ -1011,9 +1090,18 @@ class Runner {
       );
     }
 
-    /* Preflight reads: account fence, paid-plan refusal, D1 inventory. */
-    const account = await client.getAccount();
-    const databases = await client.listD1Databases();
+    /* Preflight reads: account fence, paid-plan refusal, D1 inventory.
+       A 401 here parks auth_expired exactly like a mid-step 401. */
+    let account: { accountId: string; plan: string };
+    let databases: readonly { id: string; name: string }[];
+    try {
+      account = await client.getAccount();
+      databases = await client.listD1Databases();
+    } catch (err) {
+      if (!(err instanceof CfApiError)) throw err;
+      if (err.isAuthExpired) return this.parkAuthExpired(err);
+      return this.failStep("preflight", err);
+    }
     const existing = databases.find((db) => db.name === manifest.databaseName);
     const preflight = evaluatePreflight({
       plan: account.plan,
@@ -1027,6 +1115,19 @@ class Runner {
       return this.failGuard(refusal.code, refusal.message);
     }
     const accountId = account.accountId;
+
+    /* Actual-ID D1 fence in EVERY state: a bound database that now
+       resolves to a different id, or no longer exists, refuses before
+       migrations/upload — including redeploy and deploying resumes. */
+    const boundD1 = this.record.resources.d1DatabaseId;
+    if (boundD1 !== undefined && (existing === undefined || existing.id !== boundD1)) {
+      return this.failGuard(
+        "RESOURCE_FENCE",
+        existing === undefined
+          ? `bound database ${manifest.databaseName} (${boundD1}) no longer exists; refusing`
+          : `database ${manifest.databaseName} now resolves to ${existing.id}, deployment is bound to ${boundD1}; refusing`,
+      );
+    }
 
     /* Provisioning: adopt-or-create D1 by actual id, never duplicate. */
     if (this.record.state === "provisioning") {
@@ -1071,7 +1172,7 @@ class Runner {
 
     /* Deploying: expand migrations, worker upload, health check. */
     const databaseId = this.record.resources.d1DatabaseId as string;
-    if (manifest.migrations.length > 0) {
+    if (manifest.migrations.length > 0 && !this.skipMigrations) {
       const migrated = await this.step(
         "apply_migrations",
         () =>
@@ -1090,8 +1191,11 @@ class Runner {
       if (!migrated.ok) return migrated.result;
     }
 
-    const uploaded = await this.step(
-      "upload_worker",
+    const uploaded =
+      this.reconciledUploadVersionId !== null
+        ? { ok: true as const, value: { versionId: this.reconciledUploadVersionId } }
+        : await this.step(
+            "upload_worker",
       () =>
         client.uploadWorker({
           name: manifest.workerName,
@@ -1140,6 +1244,12 @@ class Runner {
   }
 
   async rollback(): Promise<DeployRunResult> {
+    if (!verifyDeployManifest(this.manifest) || this.manifest.digest !== this.record.manifestDigest) {
+      throw new DeployError("MANIFEST_MISMATCH", "manifest does not match the pinned deployment digest");
+    }
+    if (this.manifest.appSlug !== this.record.appSlug) {
+      throw new DeployError("RESOURCE_FENCE", "manifest app slug differs from deployment record");
+    }
     await this.persist(
       acquireLease(
         this.record,
@@ -1161,9 +1271,28 @@ class Runner {
 
   private async rollbackLeased(): Promise<DeployRunResult> {
     {
+      // Tenant fence is unconditional before any mutating rollback write:
+      // the client must prove it is authenticated to the bound account.
+      let account: { accountId: string; plan: string };
+      try {
+        account = await this.client.getAccount();
+      } catch (err) {
+        if (err instanceof CfApiError && err.isAuthExpired) {
+          // AUTH_EXPIRED transition is legal only from active states; from
+          // live/failed the record stays put and rollback retries post-reauth.
+          if (this.record.state === "rolling_back") return this.parkAuthExpired(err);
+          return this.result("auth_expired", { code: "AUTH_EXPIRED", message: err.message });
+        }
+        throw err;
+      }
+      fenceAccount(this.record, account.accountId);
+      if (account.plan !== "free") {
+        throw new DeployError(
+          "PAID_PLAN_REFUSED",
+          `account plan is "${account.plan}"; edgecap deploys to Cloudflare Free only`,
+        );
+      }
       if (this.record.state === "auth_expired") {
-        const account = await this.client.getAccount();
-        fenceAccount(this.record, account.accountId);
         await this.apply({ type: "AUTH_RESTORED", accountId: account.accountId });
       }
       const target = this.record.resources.previousWorkerVersionId;
@@ -1185,11 +1314,21 @@ class Runner {
         );
       } catch (err) {
         if (err instanceof CfApiError && err.isAuthExpired) {
-          await this.apply({ type: "AUTH_EXPIRED" });
-          return this.result("auth_expired", { code: "AUTH_EXPIRED", message: err.message });
+          return this.parkAuthExpired(err);
         }
-        if (err instanceof CfApiError) return this.failStep("upload_worker", err);
-        throw err;
+        if (err instanceof CfApiError && err.outcomeUnknown) {
+          // Reconcile by reading actual worker version before concluding.
+          const worker = await this.client.getWorker(workerNameFor(this.record.appSlug));
+          if (worker !== null && worker.versionId === target) {
+            rolled = { versionId: target };
+          } else {
+            return this.failStep("rollback", err);
+          }
+        } else if (err instanceof CfApiError) {
+          return this.failStep("rollback", err);
+        } else {
+          throw err;
+        }
       }
       await this.apply({ type: "ROLLBACK_DONE", workerVersionId: rolled.versionId });
       this.log(
