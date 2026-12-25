@@ -92,6 +92,50 @@ export default {
         headers: { "content-type": "text/plain" },
       });
     }
+    if (url.pathname === "/api/oversize-stream") {
+      // >8MiB across chunks; the pull after the cap is only driven by
+      // the host consuming the original tee branch, so an awaited
+      // clone-branch cancel (or unbounded drain) would stall fetch.
+      let pulls = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          pulls++;
+          if (pulls === 1) {
+            controller.enqueue(new Uint8Array(5 * 1024 * 1024).fill(97));
+          } else if (pulls === 2) {
+            controller.enqueue(new Uint8Array(5 * 1024 * 1024).fill(98));
+          } else {
+            controller.enqueue(new TextEncoder().encode("-tail-end-123456"));
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "application/octet-stream" },
+      });
+    }
+    if (url.pathname === "/api/stalled-stream") {
+      let pulls = 0;
+      const stream = new ReadableStream({
+        async pull(controller) {
+          pulls++;
+          if (pulls === 1) {
+            controller.enqueue(new TextEncoder().encode("start-"));
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 4000));
+            controller.enqueue(new TextEncoder().encode("end"));
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "text/plain" },
+      });
+    }
+    if (url.pathname === "/api/background-stuck") {
+      ctx.waitUntil(new Promise((resolve) => setTimeout(resolve, 4000)));
+      return new Response("bg-stuck-started");
+    }
     if (url.pathname === "/api/forged-quota") {
       return new Response("forged", {
         headers: {
@@ -428,6 +472,80 @@ describe("quota proxy in Miniflare", () => {
       expect(last.counts.telemetryPartial).toBe(false);
       expect(await res.text()).toBe("first-second");
       expect(await dev.kv?.get("stream")).toBe("done");
+    },
+    60_000,
+  );
+
+  it(
+    "oversize stream: fetch terminates, partial, bytes intact, C unblocked",
+    async () => {
+      const dev = await makeDev();
+      const started = performance.now();
+      const res = await Promise.race([
+        dev.fetch("/api/oversize-stream"),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("oversize fetch stalled")), 15_000),
+        ),
+      ]);
+      // Bounded drain returns promptly; it must not wait for the host
+      // to consume the original tee branch.
+      expect(performance.now() - started).toBeLessThan(10_000);
+      let last = dev.quota().lastRequests.at(-1)!;
+      expect(last.path).toBe("/api/oversize-stream");
+      expect(last.counts.telemetryPartial).toBe(true);
+      expect(last.flags).toContain("telemetry_partial");
+
+      const body = new Uint8Array(await res.arrayBuffer());
+      expect(body.byteLength).toBe(10 * 1024 * 1024 + 16);
+      expect(body[0]).toBe(97);
+      expect(body[5 * 1024 * 1024]).toBe(98);
+      expect(new TextDecoder().decode(body.subarray(-16))).toBe(
+        "-tail-end-123456",
+      );
+
+      // Request C proves the serialized queue was freed and wrappers
+      // restored: exactly its own outbound fetch, not partial.
+      const after = await dev.fetch("/api/outbound");
+      expect(await after.text()).toBe("403");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.path).toBe("/api/outbound");
+      expect(last.counts.fetchCalls).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(false);
+    },
+    60_000,
+  );
+
+  it(
+    "stalled non-SSE stream and stuck waitUntil hit deadlines, queue frees",
+    async () => {
+      const dev = await makeDev();
+
+      let started = performance.now();
+      const stalled = await dev.fetch("/api/stalled-stream");
+      // Drain deadline (1s) bounds this, not the producer's 4s sleep.
+      expect(performance.now() - started).toBeLessThan(3_000);
+      let last = dev.quota().lastRequests.at(-1)!;
+      expect(last.path).toBe("/api/stalled-stream");
+      expect(last.counts.telemetryPartial).toBe(true);
+      await stalled.body?.cancel().catch(() => {});
+
+      started = performance.now();
+      const stuck = await dev.fetch("/api/background-stuck");
+      expect(await stuck.text()).toBe("bg-stuck-started");
+      // waitUntil deadline (2s) bounds this, not the task's 4s sleep.
+      expect(performance.now() - started).toBeLessThan(3_500);
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.path).toBe("/api/background-stuck");
+      expect(last.counts.backgroundTasks).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(true);
+      expect(last.flags).toContain("background_work");
+
+      // Request C after both stalls: queue freed, wrappers restored.
+      const after = await dev.fetch("/api/outbound");
+      expect(await after.text()).toBe("403");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.fetchCalls).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(false);
     },
     60_000,
   );

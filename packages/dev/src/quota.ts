@@ -24,16 +24,32 @@
  * not Cloudflare billing and never talks to Cloudflare.
  *
  * Exactness contract: with quota enabled, host dispatch is sequential
- * and tracked `ctx.waitUntil()` work is awaited before the response is
- * returned to the host, so background D1/KV/fetch/cache work is counted
- * in the originating request instead of silently reporting zero. If
- * global instrumentation cannot be installed/restored transactionally,
- * or background work rejects, `telemetryPartial` is set explicitly.
+ * and tracked `ctx.waitUntil()` work is awaited — bounded by
+ * QUOTA_WAIT_UNTIL_DEADLINE_MS — before the response is returned to
+ * the host, so background D1/KV/fetch/cache work is counted in the
+ * originating request instead of silently reporting zero. If global
+ * instrumentation cannot be installed/restored transactionally,
+ * background work rejects, or a deadline expires, `telemetryPartial`
+ * is set explicitly; a deadline never stalls the serialized dispatch
+ * queue (or dispose behind it) on unresolved background work.
  * Floating promises that bypass `ctx.waitUntil()` cannot be tracked.
- * Lazy response streams are drained via a clone (up to 8MiB) while
- * instrumentation is installed; event streams and oversize bodies are
- * explicit `telemetryPartial` instead of false exact counts.
+ * Lazy response streams are drained via a clone (up to
+ * QUOTA_STREAM_DRAIN_MAX_BYTES, within QUOTA_STREAM_DRAIN_DEADLINE_MS)
+ * while instrumentation is installed; event streams, oversize bodies
+ * and long-lived/stalled streams are explicit `telemetryPartial`
+ * instead of false exact counts. The clone reader is never awaited on
+ * cancel: cancelling one tee branch can wait for the other branch,
+ * which the host cannot consume until fetch returns, so an awaited
+ * cancel would deadlock the queue. Cancel is fire-and-forget with a
+ * swallowed rejection; the original branch stays host-readable.
  */
+
+/** Max clone-drain bytes for lazy stream counting before partial. */
+export const QUOTA_STREAM_DRAIN_MAX_BYTES = 8 * 1024 * 1024;
+/** Wall-clock bound for the clone drain; expiry marks partial. */
+export const QUOTA_STREAM_DRAIN_DEADLINE_MS = 1_000;
+/** Wall-clock bound for tracked waitUntil drain; expiry marks partial. */
+export const QUOTA_WAIT_UNTIL_DEADLINE_MS = 2_000;
 
 export interface RouteBudget {
   /** Max internal subrequests (D1 + KV ops) per request. */
@@ -558,18 +574,47 @@ export default {
       } else {
         // A lazy stream producer can call fetch/D1/KV while the host
         // consumes the body, after a header snapshot would have been
-        // taken. Drain a clone now (bounded) so that work is counted;
-        // the original branch remains readable by the host.
+        // taken. Drain a clone now so that work is counted; the
+        // original branch remains readable by the host. The drain is
+        // bounded in bytes AND wall-clock: an oversize or long-lived
+        // stream marks partial and returns instead of stalling the
+        // serialized dispatch queue. The clone reader cancel is
+        // fire-and-forget, never awaited — cancelling one tee branch
+        // can wait for the other branch, which the host cannot
+        // consume until this fetch returns (awaited cancel deadlocks).
         try {
           const reader = response.clone().body.getReader();
+          const abandon = () => {
+            counts.telemetryPartial = true;
+            try {
+              const cancelled = reader.cancel();
+              if (cancelled && typeof cancelled.catch === "function") {
+                cancelled.catch(() => {});
+              }
+            } catch {}
+          };
           let bytes = 0;
+          const deadline = Date.now() + ${QUOTA_STREAM_DRAIN_DEADLINE_MS};
           for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            bytes += value.byteLength;
-            if (bytes > 8 * 1024 * 1024) {
-              counts.telemetryPartial = true;
-              await reader.cancel();
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+              abandon();
+              break;
+            }
+            let timer;
+            const timedOut = new Promise((resolve) => {
+              timer = setTimeout(() => resolve("timeout"), remaining);
+            });
+            const result = await Promise.race([reader.read(), timedOut]);
+            clearTimeout(timer);
+            if (result === "timeout") {
+              abandon();
+              break;
+            }
+            if (result.done) break;
+            bytes += result.value.byteLength;
+            if (bytes > ${QUOTA_STREAM_DRAIN_MAX_BYTES}) {
+              abandon();
               break;
             }
           }
@@ -578,11 +623,33 @@ export default {
         }
       }
     }
-    // Dev exactness over production timing: drain tracked background
-    // work (including nested waitUntil registrations) while global
-    // wrappers are still installed and host dispatch is serialized.
+    // Dev exactness over production timing, bounded: drain tracked
+    // background work (including nested waitUntil registrations)
+    // while global wrappers are still installed and host dispatch is
+    // serialized, but never past the deadline — an unresolved
+    // waitUntil marks partial and frees the queue/dispose instead of
+    // blocking every later preview call. Work settling after the
+    // deadline is uncounted (hence partial), never false-exact.
+    const backgroundDeadline = Date.now() + ${QUOTA_WAIT_UNTIL_DEADLINE_MS};
     while (background.size > 0) {
-      await Promise.allSettled([...background]);
+      const remaining = backgroundDeadline - Date.now();
+      if (remaining <= 0) {
+        counts.telemetryPartial = true;
+        break;
+      }
+      let timer;
+      const timedOut = new Promise((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), remaining);
+      });
+      const result = await Promise.race([
+        Promise.allSettled([...background]).then(() => "settled"),
+        timedOut,
+      ]);
+      clearTimeout(timer);
+      if (result === "timeout") {
+        counts.telemetryPartial = true;
+        break;
+      }
     }
     restoreGlobals();
 
