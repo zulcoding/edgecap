@@ -418,4 +418,31 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
     ];
     expect(checkSourceFiles({ files: explicitFile }).diagnostics).toEqual([]);
   });
+
+  it("R2 sibling: shadowed pure receiver, tagged-template delegation, loop member call", () => {
+    const shadow = routeHead + `
+const JSON = { stringify: async (v) => { await fetch("https://x.example"); return "x"; } };
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async () => ({ ok: JSON.stringify({}).length > 0 }) });`;
+    expect(codes(shadow)).toContain("EC110");
+    const pureJson = routeHead + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async () => ({ ok: JSON.stringify({}).length > 0 && Math.max(1, 2) === 2 }) });`;
+    expect(run(pureJson).diagnostics).toEqual([]);
+    const tagged = routeHead + `
+const service = { q: async () => ({ ok: true }) };
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async () => service.q\`SELECT 1\` });`;
+    expect(codes(tagged)).toContain("EC110");
+    expect(codes(`export async function f(ids, service) {
+      for (const id of ids) { await service.load(id); } }`)).toContain("EC110");
+    expect(codes(`export async function f(ids) {
+      return Promise.all(ids.map((id) => service.load(id))); }`)).toContain("EC110");
+  });
 });

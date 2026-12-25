@@ -520,6 +520,12 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
             "new Response inside an edgecap route handler bypasses output schema, cache policy, and error envelope.",
             "Return the typed output value or fail(...) and let the compiler emit the Response."));
         }
+        if (ts.isTaggedTemplateExpression(node) &&
+            !(ts.isIdentifier(node.tag) && imports.allowed.has(node.tag.text))) {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            "Tagged template with an unproven tag inside an edgecap route handler delegates to code this route's auth/cache/budget policy cannot qualify (only the approved sql tag is proven).",
+            "Use the sql`` tagged template from @edgecap/contract, or plain string building with bounded pure methods."));
+        }
       }
 
       ts.forEachChild(node, (child) => visit(child, childRoute, childLoop));
@@ -974,13 +980,11 @@ function isProvenMemberCall(
   if (ts.isIdentifier(receiver)) {
     const root = resolveAlias(receiver.text, delegates);
     if (imports.allowed.has(root)) return true;
-    if (PURE_RECEIVERS.has(root)) {
-      // Provenance-mutating Object methods would invalidate body proofs.
-      return !(root === "Object" &&
-        ["assign", "defineProperty", "defineProperties", "setPrototypeOf"].includes(method));
-    }
     if (handlerParams?.has(receiver.text)) return false; // ctx has no methods
     if (imports.unproven.has(root)) return false;
+    // Local provenance before the pure-receiver name: a local object,
+    // class, or instance named JSON/Math/Object shadows the global and
+    // must be proven from its body, never trusted by name.
     if (delegates.objectNames.has(root) || delegates.objectMethods.has(`${root}.${method}`)) {
       return provenBody(`${root}.${method}`, delegates.objectMethods.get(`${root}.${method}`));
     }
@@ -990,6 +994,11 @@ function isProvenMemberCall(
     }
     if (delegates.classMethods.has(`${root}.${method}`)) {
       return provenBody(`${root}.${method}`, delegates.classMethods.get(`${root}.${method}`));
+    }
+    if (PURE_RECEIVERS.has(root)) {
+      // Provenance-mutating Object methods would invalidate body proofs.
+      return !(root === "Object" &&
+        ["assign", "defineProperty", "defineProperties", "setPrototypeOf"].includes(method));
     }
     if (delegates.functions.has(root)) return false; // helper.call/apply/custom
     // Plain local data variable: bounded pure methods only.
@@ -1012,11 +1021,12 @@ function isProvenMemberCall(
     if (imports.allowed.has(root)) return true; // ns.s.obj(...), contract.s.*
     if (imports.unproven.has(root)) return false;
     if (handlerParams?.has(cursor.text)) return PURE_METHODS.has(method); // ctx.input.body.name.trim()
-    if (PURE_RECEIVERS.has(root)) return PURE_METHODS.has(method); // Math.PI.toFixed()
     if (delegates.objectNames.has(root)) {
+      // Shadowed pure-receiver name (local JSON/Math object): prove body.
       const key = [root, ...segments, method].join(".");
       return provenBody(key, delegates.objectMethods.get(key));
     }
+    if (PURE_RECEIVERS.has(root)) return PURE_METHODS.has(method); // Math.PI.toFixed()
     if (delegates.instanceClass.has(root) || delegates.functions.has(root)) return false;
     return PURE_METHODS.has(method); // plain data chain: user.profile.name.trim()
   }
@@ -1184,6 +1194,21 @@ function checkCall(
         `Call to ${callee}(...) inside a loop/iteration callback is UNPROVEN: an imported or unresolved helper may perform I/O once per item (N+1).`,
         "Batch the I/O outside the loop (IN (...) / db.batch / JOIN), or define the helper locally in this file so its body can be proven I/O-free."));
     }
+  }
+  // Per-item member delegation in a loop (any framework): unresolved
+  // service/imported method once per item is UNPROVEN N+1, the member
+  // form of the identifier seam above. Proven pure data methods and
+  // proven local object/class methods pass; edgecap handlers are
+  // already covered by the member-delegation rule below.
+  if (safeMode && inLoop && !provenIo && route?.framework !== "edgecap" &&
+      (ts.isPropertyAccessExpression(node.expression) ||
+        ts.isElementAccessExpression(node.expression)) &&
+      !(name !== undefined && ITERATION_METHODS.has(name)) &&
+      !isFetchCall(node) && isKvWrite(sf, node) === undefined &&
+      !isProvenMemberCall(node, delegates, imports, route?.handlerParams, new Set())) {
+    out.push(diag(sf, node, "EC110", "error",
+      `Member call .${name ?? "computed"}(...) inside a loop/iteration callback is UNPROVEN: an unresolved service/imported method may perform I/O once per item (N+1).`,
+      "Batch the I/O outside the loop (IN (...) / db.batch / JOIN), define the method locally with a raw-capability-free body, or use bounded pure data methods inside the iteration."));
   }
   // Inline edgecap handler delegating to a helper: the helper declaration
   // is visited without route context, so delegation is only proven when
