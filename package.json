@@ -1,0 +1,20 @@
+{
+  "name": "edgecap-monorepo",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Zero-runtime TS contract, compiler, quota simulator, local-first dev stack for Cloudflare Free (pre-alpha)",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.14.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.0"
+  }
+}

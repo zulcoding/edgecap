@@ -1,0 +1,39 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  type-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --no-frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan repository (must pass clean)
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.3 detect --source /repo --config /repo/.gitleaks.toml --redact --exit-code 1
+      - name: Synthetic-secret negative test (scanner must fail)
+        run: |
+          set -eu
+          neg="$(mktemp -d)"
+          # Synthetic, non-real credential assembled at runtime; never committed.
+          printf 'aws_access_key_id = AKIA%s\n' "SYNTHETIC0000000" > "$neg/fixture.txt"
+          if docker run --rm -v "$neg:/neg" -v "$PWD/.gitleaks.toml:/cfg.toml" zricethezav/gitleaks:v8.24.3 detect --source /neg --no-git --config /cfg.toml --redact --exit-code 1; then
+            echo "ERROR: gitleaks passed a synthetic secret fixture" >&2
+            exit 1
+          fi
+          echo "OK: gitleaks rejected the synthetic secret fixture"
