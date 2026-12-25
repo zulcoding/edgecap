@@ -852,5 +852,99 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
   handler: async (ctx) => ({ ok: label({ name: ctx.input.query.name }).length > 0 }) });`;
       expect(run(pureHelper).diagnostics).toEqual([]);
     });
+
+    // Dot PR40 P1: module-scope capture read by a handler later.
+    it("module-initialization process.env/import.meta.env EC110 (named + inline handler)", () => {
+      for (const decl of [
+        `const MODE = process.env.MODE;`,
+        `const MODE = process["env"].MODE;`,
+        `const MODE = globalThis.process.env.MODE;`,
+        `const MODE = import.meta.env.MODE;`,
+        `const { env } = process; const MODE = env.MODE;`,
+        `const { env: e } = process; const MODE = e.MODE;`,
+        `const { MODE } = process.env;`,
+        `const { env } = import.meta; const MODE = env.MODE;`,
+        `let MODE; ({ MODE } = process.env);`,
+      ]) {
+        const src = routeHead + decl + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: MODE === "prod" }) });`;
+        expect(codes(src), decl).toContain("EC110");
+        expect(run(src).ok, decl).toBe(false);
+      }
+      // Named exported handler reading the captured module constant.
+      const named = routeHead + `const MODE = process.env.MODE;
+export async function listProducts(ctx) { return { ok: MODE === "prod" }; }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler: listProducts });`;
+      expect(codes(named)).toContain("EC110");
+      expect(run(named).ok).toBe(false);
+      // Plain module config data and a shadowed local process pass.
+      const plain = routeHead + `const config = { env: "prod" };
+const process = { env: { MODE: "local" } };
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: config.env === "prod" && process.env.MODE === "local" }) });`;
+      expect(run(plain).diagnostics).toEqual([]);
+    });
+
+    // Dot PR40 P2: schema/profile field named env is plain data.
+    it("ctx.input/ctx.user env field read + destructuring passes; direct ctx.env still EC110", () => {
+      for (const body of [
+        `return { ok: ctx.input.body.env === "prod" };`,
+        `return { ok: ctx.user.env === "prod" };`,
+        `const c = ctx; return { ok: c.input.body.env === "prod" };`,
+        `const { env } = ctx.input.body; return { ok: env === "prod" };`,
+        `const { env: mode } = ctx.input.body; return { ok: mode === "prod" };`,
+        `const { input: { body: { env } } } = ctx; return { ok: env === "prod" };`,
+        `const { user: { env } } = ctx; return { ok: env === "prod" };`,
+        `let env; ({ env } = ctx.input.body); return { ok: env === "prod" };`,
+      ]) {
+        expect(run(inline(body)).diagnostics, body).toEqual([]);
+      }
+      // Handler parameter destructuring the plain-data path.
+      expect(run(inline(`return { ok: env === "prod" };`,
+        "{ input: { body: { env } } }")).diagnostics).toEqual([]);
+      // Helper delegation over plain data, incl. parameter destructure.
+      const helper = routeHead + `
+function modeOf(c) { return c.input.body.env; }
+function modeParam({ input: { body: { env } } }) { return env; }
+function modeLocal(c) { const { env } = c.input.body; return env; }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: modeOf(ctx) === modeParam(ctx) && modeLocal(ctx).length > 0 }) });`;
+      expect(run(helper).diagnostics).toEqual([]);
+      // Capability env stays raw in every shape, renamed helper param too.
+      for (const body of [
+        `return { ok: ctx.env.SECRET.length > 0 };`,
+        `const { env: e } = ctx; return { ok: e.SECRET.length > 0 };`,
+        `const { db: { env } } = ctx; return { ok: env.SECRET.length > 0 };`,
+        `const { env } = ctx.db; return { ok: env.SECRET.length > 0 };`,
+      ]) {
+        expect(codes(inline(body)), body).toContain("EC110");
+        expect(run(inline(body)).ok, body).toBe(false);
+      }
+      const renamedHelper = routeHead + `
+function load({ env: e }) { return e.SECRET; }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: (await load(ctx)).length > 0 }) });`;
+      expect(codes(renamedHelper)).toContain("EC110");
+      expect(run(renamedHelper).ok).toBe(false);
+      const renamedMethod = routeHead + `
+const service = { load({ env: e }) { return e.SECRET; } };
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: (await service.load(ctx)).length > 0 }) });`;
+      expect(codes(renamedMethod)).toContain("EC110");
+      expect(run(renamedMethod).ok).toBe(false);
+    });
   });
 });
