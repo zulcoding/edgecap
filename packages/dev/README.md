@@ -90,7 +90,27 @@ to beat in the hot-reload slice, not a claim. Kill criteria in
 `docs/PRD.md` (edit-to-correct p95, cold p95) need a dedicated benchmark
 before any product claim.
 
+## Quota proxy/telemetry (issue #7 part 1)
+
+By default the user Worker runs behind an instrumentation wrapper inside
+Miniflare that proxies `env.DB`, `env.KV` (opt-in via `kv: true`), global
+`fetch`, and the Cache API, counting per request: D1 queries and rows
+read/written from result `meta` (rows scanned, as D1 free quota charges;
+`first()`/`raw()` expose no meta and set `rowsReadPartial` instead of
+guessing), internal subrequests (D1+KV, free 1,000/request) vs external
+(fetch + 2 per Cache API call, free 50/request), KV writes tracked
+cumulatively against 1,000/day, and repeated identical SQL fingerprints
+(N+1 suspicion at >= 3). Static assets bypass the Worker and record as
+`static_free` with zero Worker quota. Counts return host-side in a header
+that `fetch()` strips; `dev.quota()` and `GET /__edgecap/quota` expose
+JSON diagnostics (totals, free limits, last-20 ring buffer, flags,
+per-route `quotaBudgets` exceeded entries) for the future HUD. This is a
+local estimate, not Cloudflare billing. `quota: false` runs the script
+completely unwrapped. Caveat: global fetch/cache patching is restored
+after each request; overlapping concurrent requests could cross-attribute
+fetch/cache counts (D1/KV binding counts stay per-request exact).
+
 ## Non-goals (this slice)
 
-Hot reload / last-good banner, quota HUD, remote bindings, and any deploy
-path are separate slices. Nothing here talks to Cloudflare.
+Hot reload / last-good banner, quota HUD UI, remote bindings, and any
+deploy path are separate slices. Nothing here talks to Cloudflare.
