@@ -47,6 +47,8 @@ const MANIFEST: Manifest = {
     route({ method: "GET", path: "/me", auth: "session", handler: { file: "src/handlers.ts", name: "me" } }),
     route({ method: "GET", path: "/ping", handler: { file: "src/handlers.ts", name: "ping" } }),
     route({ method: "GET", path: "/items/new", handler: { file: "src/handlers.ts", name: "ping" } }),
+    route({ method: "GET", path: "/dual", handler: { file: "src/handlers.ts", name: "ping" } }),
+    route({ method: "HEAD", path: "/dual", auth: "session", handler: { file: "src/handlers.ts", name: "ping" } }),
     route({ method: "GET", path: "/boom", handler: { file: "src/handlers.ts", name: "boom" } }),
     route({ method: "GET", path: "/wait", handler: { file: "src/handlers.ts", name: "waiter" } }),
     route({
@@ -176,7 +178,7 @@ describe("emitWorker determinism and fail-closed validation", () => {
     expect(b.code).toBe(a.code);
     expect(b.sha256).toBe(a.sha256);
     expect(a.routeCount).toBe(MANIFEST.routes.length);
-    expect(a.code).toContain("// GET /items — src/handlers.ts:listItems");
+    expect(a.code).toContain("// GET /items\n");
     const imports = a.code.split("\n").filter((line) => line.startsWith("import "));
     expect(imports.every((line) => !line.includes("@edgecap"))).toBe(true);
     expect(imports.some((line) => line.includes('"./validators.js"'))).toBe(true);
@@ -198,6 +200,19 @@ describe("emitWorker determinism and fail-closed validation", () => {
       routes: [route({ method: "GET", path: "/x", handler: { file: "../secret.ts", name: "x" } })],
     };
     expect(() => emitWorker(escaping)).toThrow(EmitError);
+    const injected: Manifest = {
+      version: 1,
+      routes: [route({ method: "GET", path: "/x", handler: { file: "src/a.ts\nexport const pwned = 1;//", name: "x" } })],
+    };
+    expect(() => emitWorker(injected)).toThrow(EmitError);
+    const literal: Manifest = {
+      version: 1,
+      routes: [route({ method: "GET", path: "/__AUTH__", handler: { file: "src/__DB__.ts", name: "x" } })],
+    };
+    const literalCode = emitWorker(literal).code;
+    expect(literalCode).toContain('"/__AUTH__"');
+    expect(literalCode).toContain('"../src/__DB__.js"');
+    expect(literalCode).toContain("EDGECAP_AUTH?: AuthBinding");
     const dup: Manifest = {
       version: 1,
       routes: [
@@ -232,6 +247,13 @@ describe("generated worker dispatch", () => {
     const head = await worker.fetch(req("/ping", { method: "HEAD" }), env);
     expect(head.status).toBe(200);
     expect(await head.text()).toBe("");
+    // Explicit HEAD route keeps its own auth policy over public GET.
+    expect((await worker.fetch(req("/dual"), env)).status).toBe(200);
+    expect((await worker.fetch(req("/dual", { method: "HEAD" }), env)).status).toBe(401);
+    const dualHead = await worker.fetch(
+      req("/dual", { method: "HEAD", headers: bearer(OWNER_TOKEN) }), env);
+    expect(dualHead.status).toBe(200);
+    expect(dualHead.headers.get("cache-control")).toBe("no-store");
   });
 
   it("rejects encoded slash/backslash/NUL and double slash in path", async () => {

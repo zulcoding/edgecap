@@ -160,7 +160,8 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
     if (
       typeof handler.file !== "string" || handler.file.length === 0 ||
       handler.file.startsWith("/") || handler.file.includes("\\") ||
-      handler.file.split("/").some((part) => part === ".." || part === "." || part === "")
+      handler.file.split("/").some((part) => part === ".." || part === "." || part === "") ||
+      /[\u0000-\u001f\u007f]/.test(handler.file)
     ) {
       issues.push(`${label}: handler file must be a safe relative posix path`);
     }
@@ -261,18 +262,29 @@ export function emitWorker(manifest: Manifest, options: EmitOptions = {}): EmitR
       hasQuery: route.hasQuery,
       hasBody: route.hasBody,
     };
-    return `  // ${route.method} ${route.path} — ${route.handlerFile}:${route.handlerName}\n` +
+    // Route comment carries only validated method/path; handler
+    // file/name are untrusted manifest text and never enter comments.
+    return `  // ${route.method} ${route.path}\n` +
       `  { ...${stableStringify(entry).trim()}, handler: ${route.alias} },`;
   });
 
-  const code = GENERATED
-    .replace("__IMPORTS__", importLines.join("\n"))
-    .replace("__VALIDATORS_IMPORT__", JSON.stringify(validatorsImport))
-    .replace("__ROUTES__", routeLines.join("\n"))
-    .replaceAll("__ASSETS__", assetsBinding)
-    .replaceAll("__DB__", dbBinding)
-    .replaceAll("__AUTH__", authBinding)
-    .replaceAll("__COOKIE__", sessionCookie);
+  // Substitute binding placeholders only in the fixed template
+  // sections, then splice untrusted imports/routes between them: a
+  // literal route path "/__AUTH__" or handler file "__DB__.ts" must
+  // survive verbatim, and replacement-string "$" patterns in
+  // manifest data must never expand.
+  const [beforeImports, afterImports] = GENERATED.split("__IMPORTS__") as [string, string];
+  const [beforeRoutes, afterRoutes] = afterImports.split("__ROUTES__") as [string, string];
+  const fill = (section: string): string => section
+    .replace("__VALIDATORS_IMPORT__", () => JSON.stringify(validatorsImport))
+    .replaceAll("__ASSETS__", () => assetsBinding)
+    .replaceAll("__DB__", () => dbBinding)
+    .replaceAll("__AUTH__", () => authBinding)
+    .replaceAll("__COOKIE__", () => sessionCookie);
+  const code =
+    fill(beforeImports) + importLines.join("\n") +
+    fill(beforeRoutes) + routeLines.join("\n") +
+    fill(afterRoutes);
   return {
     code,
     sha256: createHash("sha256").update(code).digest("hex"),
@@ -677,9 +689,10 @@ async function dispatch(request: Request, env: Env, exec: ExecCtx | undefined): 
       })),
     });
   }
-  const effective = method === "HEAD" ? "GET" : method;
-  const match = pathMatches.find((m) => m.route.method === effective) ??
-    pathMatches.find((m) => m.route.method === method);
+  // An explicit HEAD route wins with its own auth/cache policy;
+  // GET is only the fallback when no HEAD route is declared.
+  const match = pathMatches.find((m) => m.route.method === method) ??
+    (method === "HEAD" ? pathMatches.find((m) => m.route.method === "GET") : undefined);
   if (!match) {
     return problem(405, "method_not_allowed", { allow: allow.sort().join(", ") });
   }
