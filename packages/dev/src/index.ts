@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { hudJson, renderHudHtml, type HudState } from "./hud.js";
 import {
   QUOTA_HEADER,
   QuotaTracker,
@@ -24,6 +25,52 @@ import {
   type QuotaDiagnostics,
   type RouteBudget,
 } from "./quota.js";
+import {
+  summarizeTiming,
+  type TimingKind,
+  type TimingSummary,
+} from "./timing.js";
+import {
+  WatchSession,
+  nodeWatchSource,
+  type BuildDiagnostic,
+  type BuildFn,
+  type BuildOutput,
+  type WatchSource,
+  type WatchState,
+} from "./watch.js";
+
+export {
+  escapeHtml,
+  hudJson,
+  renderHudHtml,
+  type HudState,
+} from "./hud.js";
+export {
+  MIN_TIMING_RUNS,
+  SHARED_MACHINE_LABEL,
+  TIMING_THRESHOLDS,
+  formatTimingReport,
+  percentile,
+  runAlternatingTiming,
+  runTimingScenario,
+  summarizeTiming,
+  type AlternatingTiming,
+  type TimingKind,
+  type TimingSummary,
+  type TimingThreshold,
+  type TimingVerdict,
+} from "./timing.js";
+export {
+  WatchSession,
+  nodeWatchSource,
+  type BuildDiagnostic,
+  type BuildFn,
+  type BuildOutput,
+  type WatchSessionOptions,
+  type WatchSource,
+  type WatchState,
+} from "./watch.js";
 
 export {
   FREE_LIMITS,
@@ -162,6 +209,36 @@ export interface DevHandle {
   exportSql(): Promise<string>;
   /** Replace local user tables with an export produced by exportSql(). */
   importSql(sql: string): Promise<void>;
+  /**
+   * Hot-swap the Worker script in place (Miniflare setOptions, same
+   * stateDir): local D1/KV rows survive, no runtime restart. New
+   * migrations (by name) apply before the swap; a changed applied
+   * migration is an error, as at startup. If the swap fails, the
+   * last-good script is restored and the error rethrown — a broken
+   * save never takes the preview down. Returns measured ms and
+   * whether this was a handler-only or schema reload. Concurrent
+   * fetch() calls wait out the swap instead of hitting a half-swapped
+   * runtime.
+   */
+  reload(
+    script: string,
+    options?: { migrations?: Migration[] },
+  ): Promise<{ ms: number; kind: "handler" | "schema" }>;
+  /**
+   * Watch files and rebuild+hot-swap on change. `build` is injected
+   * (wire checker/compiler in the caller); error diagnostics or a
+   * throwing build keep the last-good Worker and surface in the HUD
+   * overlay. Pass `paths` for the real fs watcher or a fake
+   * `source` in tests.
+   */
+  watch(options: {
+    build: BuildFn;
+    paths?: readonly string[];
+    source?: WatchSource;
+    debounceMs?: number;
+  }): WatchSession;
+  /** HUD payload: quota estimate + diagnostics + watch + timings. */
+  hud(): HudState;
   dispose(): Promise<void>;
   /** Measured create+migrate+seed time of this handle. */
   coldMs: number;
@@ -688,12 +765,23 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
   const tracker = new QuotaTracker();
   const quotaEnabled = options.quota !== false;
 
-  const start = async (): Promise<void> => {
-    mf = new Miniflare(
-      convertV4MiniflareOptions({
+  // Last-good script/migrations: reload() swaps these only after the
+  // new script is live, and restores them if a swap fails.
+  let currentScript = options.script;
+  let currentMigrations: Migration[] = [...(options.migrations ?? [])];
+  let lastDiagnostics: BuildDiagnostic[] = [];
+  const timingSamples: Record<TimingKind, number[]> = {
+    cold: [],
+    handler: [],
+    schema: [],
+  };
+  const watchSessions = new Set<WatchSession>();
+
+  const mfOptions = (script: string) =>
+    convertV4MiniflareOptions({
         ...(quotaEnabled
-          ? { modules: quotaModules(options.script) }
-          : { modules: true, script: options.script }),
+          ? { modules: quotaModules(script) }
+          : { modules: true, script }),
         compatibilityDate: options.compatibilityDate ?? "2025-01-01",
         // Stable local id so reopening the same stateDir reuses the
         // same SQLite file instead of minting a fresh database.
@@ -719,12 +807,18 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
               },
             }
           : {}),
-      }),
-    );
-    db = (await mf.getD1Database("DB")) as unknown as D1Like;
+    });
+
+  const refreshBindings = async (): Promise<void> => {
+    db = (await mf!.getD1Database("DB")) as unknown as D1Like;
     if (options.kv) {
-      kv = (await mf.getKVNamespace("KV")) as unknown as KVLike;
+      kv = (await mf!.getKVNamespace("KV")) as unknown as KVLike;
     }
+  };
+
+  const start = async (): Promise<void> => {
+    mf = new Miniflare(mfOptions(currentScript));
+    await refreshBindings();
     await applyMigrationsAndSeed(db, options, "initial");
   };
 
@@ -742,8 +836,131 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
     throw error;
   }
   const coldMs = performance.now() - t0;
+  timingSamples.cold.push(coldMs);
 
   let disposed = false;
+  // Swap gate: fetch/reset/export/import register as active ops;
+  // reload() waits for them to drain and new ops wait out the swap,
+  // so nothing dispatches into a half-swapped runtime. Check +
+  // increment happen in one synchronous block (no await between), so
+  // a reload starting in the same tick cannot slip past a fetch.
+  let activeOps = 0;
+  let swapping: Promise<void> | null = null;
+  let drainWaiters: (() => void)[] = [];
+  const enterOp = async <T>(fn: () => Promise<T>): Promise<T> => {
+    while (swapping) await swapping;
+    if (disposed) throw new Error("@edgecap/dev handle is disposed");
+    activeOps++;
+    try {
+      return await fn();
+    } finally {
+      activeOps--;
+      if (activeOps === 0) {
+        const waiters = drainWaiters;
+        drainWaiters = [];
+        for (const wake of waiters) wake();
+      }
+    }
+  };
+  let reloadQueue: Promise<void> = Promise.resolve();
+  const reload = (
+    script: string,
+    reloadOptions?: { migrations?: Migration[] },
+  ): Promise<{ ms: number; kind: "handler" | "schema" }> => {
+    const run = reloadQueue.then(async () => {
+      if (disposed) throw new Error("@edgecap/dev handle is disposed");
+      const migrations = reloadOptions?.migrations ?? currentMigrations;
+      const fingerprint = (list: readonly Migration[]) =>
+        list.map((m) => `${m.name}:${sha256(m.sql)}`).join("\n");
+      const kind: "handler" | "schema" =
+        fingerprint(migrations) === fingerprint(currentMigrations)
+          ? "handler"
+          : "schema";
+      const t0 = performance.now();
+      let releaseSwap!: () => void;
+      swapping = new Promise<void>((resolve) => {
+        releaseSwap = resolve;
+      });
+      try {
+        while (activeOps > 0) {
+          await new Promise<void>((resolve) => drainWaiters.push(resolve));
+        }
+        if (kind === "schema") {
+          // Migrations first (expand-only assumption): new code may
+          // need the new schema; if this throws, the old script is
+          // still serving. Already-applied migrations are ledger-
+          // skipped on retry, so a failed reload is resumable.
+          await applyMigrationsAndSeed(
+            db,
+            { ...options, migrations },
+            "initial",
+          );
+        }
+        try {
+          await mf!.setOptions(mfOptions(script));
+        } catch (swapError) {
+          // Restore last-good; only if that also fails is the preview
+          // actually down, and the error must say so plainly.
+          try {
+            await mf!.setOptions(mfOptions(currentScript));
+            await refreshBindings();
+          } catch (restoreError) {
+            throw new Error(
+              "reload failed and restoring the last-good worker also " +
+                `failed; preview may be down, dispose and recreate. ` +
+                `Reload: ${swapError instanceof Error ? swapError.message : String(swapError)}; ` +
+                `restore: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+            );
+          }
+          throw swapError;
+        }
+        await refreshBindings();
+        currentScript = script;
+        currentMigrations = [...migrations];
+        lastDiagnostics = [];
+        const ms = performance.now() - t0;
+        const samples = timingSamples[kind];
+        samples.push(ms);
+        if (samples.length > 50) samples.splice(0, samples.length - 50);
+        return { ms, kind };
+      } catch (error) {
+        lastDiagnostics = [
+          {
+            code: "RELOAD_FAILED",
+            severity: "error",
+            message:
+              error instanceof Error ? error.message : String(error),
+            fix: "Fix the error and save again; the last-good worker is still serving.",
+          },
+        ];
+        throw error;
+      } finally {
+        swapping = null;
+        releaseSwap();
+      }
+    });
+    reloadQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+  const hudState = (): HudState => {
+    const session = [...watchSessions].at(-1);
+    const timings: TimingSummary[] = (
+      Object.keys(timingSamples) as TimingKind[]
+    )
+      .filter((kind) => timingSamples[kind].length > 0)
+      .map((kind) => summarizeTiming(kind, timingSamples[kind]));
+    return {
+      quota: tracker.diagnostics(),
+      diagnostics: session
+        ? session.state().lastDiagnostics
+        : lastDiagnostics,
+      watch: session ? session.state() : null,
+      timings,
+    };
+  };
   // Quota instrumentation patches Worker globals per request. Serialize
   // public dispatch (and DB mutations) while quota is enabled so two
   // overlapping fetch() calls can never install/restore wrappers in
@@ -774,10 +991,28 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
     },
     async fetch(path, init) {
       const url = new URL(path, "http://localhost");
-      if (url.pathname === "/__edgecap/quota" && (init?.method ?? "GET").toUpperCase() === "GET") {
+      const isGet = (init?.method ?? "GET").toUpperCase() === "GET";
+      if (url.pathname === "/__edgecap/quota" && isGet) {
         return Response.json(tracker.diagnostics());
       }
-      return runExclusive(async () => {
+      if (url.pathname === "/__edgecap/hud" && isGet) {
+        const accept = new Headers(init?.headers).get("accept") ?? "";
+        if (
+          url.searchParams.get("format") === "json" ||
+          accept.includes("application/json")
+        ) {
+          return Response.json(hudJson(hudState()), {
+            headers: { "cache-control": "no-store" },
+          });
+        }
+        return new Response(renderHudHtml(hudState()), {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
+      }
+      return enterOp(() => runExclusive(async () => {
       const method = (init?.method ?? "GET").toUpperCase();
       const workerRoutes = options.workerRoutes ?? ["/api/*"];
       const isWorkerRoute = workerRoutes.some((pattern) =>
@@ -833,28 +1068,67 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
         statusText: response.statusText,
         headers,
       });
-      });
+      }));
     },
+    reload,
+    watch(watchOptions) {
+      if (disposed) throw new Error("@edgecap/dev handle is disposed");
+      const source =
+        watchOptions.source ??
+        nodeWatchSource(watchOptions.paths ?? ["."]);
+      const session = new WatchSession({
+        source,
+        build: watchOptions.build,
+        ...(watchOptions.debounceMs !== undefined
+          ? { debounceMs: watchOptions.debounceMs }
+          : {}),
+        swap: async (output: BuildOutput) => {
+          const result = await reload(
+            output.script,
+            output.migrations
+              ? { migrations: [...output.migrations] }
+              : undefined,
+          );
+          return { ms: result.ms };
+        },
+      });
+      watchSessions.add(session);
+      return session.start();
+    },
+    hud: hudState,
     async reset() {
-      return runExclusive(async () => {
+      return enterOp(() => runExclusive(async () => {
       // In-place DB reset: drop every local schema object (views,
       // triggers, tables incl. migration/credential bookkeeping),
       // then re-apply migrations + seed. The Miniflare instance stays
       // up, so reset is a SQLite operation, not a runtime restart.
       const startMs = performance.now();
       await dropAllObjects(db, true);
-      await applyMigrationsAndSeed(db, options, "reset");
+      // Reset re-applies the *current* (possibly hot-swapped)
+      // migrations, not the ones the handle was created with.
+      await applyMigrationsAndSeed(
+        db,
+        { ...options, migrations: currentMigrations },
+        "reset",
+      );
       return { ms: performance.now() - startMs };
-      });
+      }));
     },
-    exportSql: () => runExclusive(() => exportSql(db)),
-    importSql: (sql) => runExclusive(() => importSql(db, sql)),
+    exportSql: () => enterOp(() => runExclusive(() => exportSql(db))),
+    importSql: (sql) =>
+      enterOp(() => runExclusive(() => importSql(db, sql))),
     async dispose() {
       if (disposed) return;
       disposed = true;
-      await runExclusive(async () => {
-        await mf?.dispose();
-      });
+      for (const session of watchSessions) session.close();
+      watchSessions.clear();
+      // Wait out an in-flight swap and active ops; enterOp would
+      // reject now that disposed is set, so drain manually.
+      if (swapping) await swapping.catch(() => undefined);
+      while (activeOps > 0) {
+        await new Promise<void>((resolve) => drainWaiters.push(resolve));
+      }
+      await mf?.dispose();
     },
   };
 }

@@ -82,13 +82,16 @@ Same trivial D1 count route + 2 seeded rows, local only:
 | First fetch after ready | 11–71ms | included above |
 | Dispatch p50 (20 fetches) | 3.8–6.9ms | not measured |
 | DB reset (drop+migrate+seed, in-place) | 54–163ms | n/a (separate CLI) |
-| Edit-to-reload | not implemented yet | 679–802ms |
+| Edit-to-reload (handler, alternating v1/v2, correct response verified, n=10) | p50 324ms, p95 399ms — **above the 300ms p95 gate on this shared VM, verdict fail** (reload-only 262–391ms; quota on/off similar) | 679–802ms (earlier, not same-session alternating) |
 
-Caveats: shared/virtualized host, small sample, warm caches after first
-run, and edgecap has no hot reload yet — the reload row is the baseline
-to beat in the hot-reload slice, not a claim. Kill criteria in
-`docs/PRD.md` (edit-to-correct p95, cold p95) need a dedicated benchmark
-before any product claim.
+Caveats: shared/virtualized host (1.5 CPU), warm caches after first
+run. Handler reload beats the earlier Wrangler baseline range but
+misses the 300ms p95 gate here; Miniflare `setOptions` workerd reload
+dominates (~260–390ms) and quota instrumentation is not the cause.
+Kill criteria in `docs/PRD.md` (edit-to-correct p95, cold p95) need a
+dedicated benchmark on a quiet host with the generated 30-route
+fixture before any product claim — the timing harness below refuses
+a pass verdict under 10 runs so this cannot be papered over.
 
 ## Quota proxy/telemetry (issue #7 part 1)
 
@@ -123,7 +126,40 @@ completely unwrapped and concurrently; its Worker records are
 `telemetryPartial`, and a user-supplied `x-edgecap-quota` header is
 neither trusted nor stripped.
 
+## Watcher, hot-swap, quota HUD (issue #7 part 2)
+
+`dev.reload(script, { migrations })` hot-swaps the Worker in place
+(Miniflare `setOptions`, same stateDir): local D1/KV rows survive, new
+migrations apply before the swap, a changed applied migration errors,
+and a failed swap restores the last-good script — a broken save never
+takes the preview down. Concurrent `fetch()` waits out the swap.
+`reset()` re-applies the *current* (possibly hot-swapped) migrations.
+
+`dev.watch({ paths, build })` debounces filesystem changes (ignoring
+`node_modules`/`.git`/state dirs), runs the injected `build` callback
+— wire `@edgecap/checker` + `@edgecap/compiler` there; dev takes no
+dependency on them — and swaps only on a clean build. Error
+diagnostics (structural checker shape: code/file/line/column/fix) or
+a throwing build keep the last-good Worker and surface in the HUD
+overlay. A save landing mid-build discards the stale result and
+rebuilds; builds are serialized.
+
+`GET /__edgecap/hud` serves an escaped HTML HUD (session totals vs
+Free limits, last-20 requests with rows/subrequests/KV writes/flags,
+diagnostics overlay, reload timings); `?format=json` (or
+`Accept: application/json`) returns the same as JSON. It is labeled
+a local estimate, not Cloudflare billing, and HUD/quota requests are
+not recorded as Worker requests.
+
+Timing: `runTimingScenario` / `runAlternatingTiming` (candidate vs
+baseline interleaved A,B,A,B) measure change-to-correct-response —
+the callback must verify the new response — and `summarizeTiming`
+applies the PRD gates (cold p95<2.5s stretch<2s, handler p95<300ms,
+schema p95<500ms, kill p95>800ms). Under 10 runs the verdict is
+always `insufficient-data`; reports carry a shared-machine label by
+default.
+
 ## Non-goals (this slice)
 
-Hot reload / last-good banner, quota HUD UI, remote bindings, and any
-deploy path are separate slices. Nothing here talks to Cloudflare.
+Remote bindings and any deploy path are separate slices. Nothing
+here talks to Cloudflare.
