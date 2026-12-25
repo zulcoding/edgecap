@@ -18,9 +18,11 @@ D1/SQLite with deterministic migrations/seed/reset and a DB CLI.
   (add a new migration or reset).
 - **Deterministic seed/reset.** Migrations apply atomically with their
   ledger row (D1 batch). Seed SQL/credentials run only on first
-  initialization of a fresh `stateDir` and on `reset()` — never on
-  reopen, so local edits to seeded rows survive restarts and plain
-  `INSERT` seeds are safe. `reset()` drops all local schema objects
+  initialization and on `reset()` — never on reopen, so local edits to
+  seeded rows survive restarts and plain `INSERT` seeds are safe.
+  Completion is an explicit `_edgecap_meta` marker committed atomically
+  with seed/credentials: a failed first migration or seed retries
+  seeding on next start instead of skipping it forever. `reset()` drops all local schema objects
   (views/triggers/tables) and re-applies migrations + seed, returning
   measured milliseconds.
 - **Seed credentials are local-only.** Stored SHA-256 hashed in
@@ -29,14 +31,18 @@ D1/SQLite with deterministic migrations/seed/reset and a DB CLI.
 - **Static assets bypass the Worker.** With `assetsDir`, only
   `workerRoutes` (default `/api/*`) invoke the Worker; other paths are
   served as assets.
-- **Export/import.** `exportSql()` is a deterministic SQL dump (tables,
-  rows, indexes, views, triggers; `WITHOUT ROWID` and generated columns
-  handled; credentials excluded; virtual tables explicitly refused).
-  `importSql()` first proves the candidate on a disposable empty D1 —
-  an invalid/truncated dump is rejected with existing data untouched —
-  then replaces schema atomically in one batch, restoring a pre-import
-  backup if replacement still fails. `ATTACH`/`DETACH`/`VACUUM INTO`,
-  credential-table, virtual-table, and empty imports are refused.
+- **Export/import.** `exportSql()` is a deterministic SQL dump in a
+  verified envelope (`edgecap-export v1` header/footer with SHA-256 +
+  byte length of the body; tables, rows incl. BLOB bytes, indexes,
+  views, triggers; `WITHOUT ROWID` and generated columns handled;
+  credentials excluded; virtual tables explicitly refused).
+  `importSql()` accepts only complete envelope dumps — truncation at a
+  statement boundary or tampering fails hash/length verification with
+  existing data untouched, arbitrary SQL is not a backup format — then
+  proves the candidate on a disposable empty D1 and replaces schema
+  atomically in one batch (failure rolls back, original preserved).
+  `ATTACH`/`DETACH`/`VACUUM INTO`, credential-table, virtual-table, and
+  empty imports are refused.
 
 ## Usage
 

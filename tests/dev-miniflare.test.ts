@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { access, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -207,9 +208,18 @@ describe("embedded Miniflare + local D1", () => {
         .first<{ c: number }>();
       expect(rows?.c).toBe(2);
 
+      const attachBody = "ATTACH DATABASE 'x.db' AS x;\n";
+      const attachDigest = createHash("sha256").update(attachBody).digest("hex");
+      const attachBytes = new TextEncoder().encode(attachBody).length;
       await expect(
-        dev.importSql("ATTACH DATABASE 'x.db' AS x;"),
+        dev.importSql(
+          `-- edgecap-export v1 sha256:${attachDigest} bytes:${attachBytes}\n` +
+            attachBody +
+            `-- edgecap-export-end sha256:${attachDigest} bytes:${attachBytes}\n`,
+        ),
       ).rejects.toThrow(/ATTACH/);
+      // Arbitrary SQL without envelope is not a backup format.
+      await expect(dev.importSql("SELECT 1;")).rejects.toThrow(/envelope/);
     },
     60_000,
   );
@@ -541,6 +551,7 @@ describe("Dot R1 regressions", () => {
         migrations: [
           { name: "0001_bad.sql", sql: "CREATE TABLE t (id INTEGER);" },
         ],
+        seedSql: "INSERT INTO t VALUES (7);",
         env: {},
       });
       handles.push(dev);
@@ -550,6 +561,134 @@ describe("Dot R1 regressions", () => {
         )
         .all<{ name: string }>();
       expect(tables.results).toEqual([{ name: "t" }]);
+      // Init marker was absent after the failed first start, so the
+      // retry actually seeds (ledger existence alone must not skip).
+      const seeded = await dev.db
+        .prepare("SELECT id FROM t")
+        .all<{ id: number }>();
+      expect(seeded.results).toEqual([{ id: 7 }]);
+    },
+    60_000,
+  );
+});
+
+describe("Dot R2 regressions", () => {
+  it(
+    "statement-boundary truncation and tampering preserve old data",
+    async () => {
+      const dev = await createDev({
+        script: WORKER,
+        stateDir: await tempDir(),
+        migrations: MIGRATIONS,
+        seedSql: SEED,
+        env: {},
+      });
+      handles.push(dev);
+      const dump = await dev.exportSql();
+      // Truncate exactly after the first complete CREATE TABLE:
+      // syntactically valid, but envelope hash/length must reject.
+      const cut = dump.indexOf(";", dump.indexOf("CREATE TABLE")) + 1;
+      await expect(dev.importSql(dump.slice(0, cut))).rejects.toThrow(
+        /unchanged/,
+      );
+      // Tamper one byte inside the body, keep envelope intact.
+      const tampered = dump.replace("'kopi'", "'kopx'");
+      await expect(dev.importSql(tampered)).rejects.toThrow(/unchanged/);
+      const rows = await dev.db
+        .prepare("SELECT id, name FROM items ORDER BY id")
+        .all<{ id: number; name: string }>();
+      expect(rows.results).toEqual([
+        { id: 1, name: "kopi" },
+        { id: 2, name: "teh 'melati'" },
+      ]);
+    },
+    60_000,
+  );
+
+  it(
+    "BLOB columns round-trip storage class and bytes incl zero/empty",
+    async () => {
+      const mig = [
+        {
+          name: "0001_blob.sql",
+          sql: "CREATE TABLE files (id INTEGER PRIMARY KEY, data BLOB);",
+        },
+      ];
+      const seed =
+        "INSERT INTO files VALUES (1, X'00ff10'), (2, X''), (3, X'deadbeef');";
+      const dev = await createDev({
+        script: WORKER,
+        stateDir: await tempDir(),
+        migrations: mig,
+        seedSql: seed,
+        env: {},
+      });
+      handles.push(dev);
+      const before = await dev.db
+        .prepare("SELECT id, typeof(data) AS t, hex(data) AS h FROM files ORDER BY id")
+        .all<{ id: number; t: string; h: string }>();
+      expect(before.results).toEqual([
+        { id: 1, t: "blob", h: "00FF10" },
+        { id: 2, t: "blob", h: "" },
+        { id: 3, t: "blob", h: "DEADBEEF" },
+      ]);
+      const dump = await dev.exportSql();
+      expect(dump).toContain("X'00ff10'");
+      const dev2 = await createDev({
+        script: WORKER,
+        stateDir: await tempDir(),
+        env: {},
+      });
+      handles.push(dev2);
+      await dev2.importSql(dump);
+      const after = await dev2.db
+        .prepare("SELECT id, typeof(data) AS t, hex(data) AS h FROM files ORDER BY id")
+        .all<{ id: number; t: string; h: string }>();
+      expect(after.results).toEqual(before.results);
+    },
+    60_000,
+  );
+
+  it(
+    "failed initial seed retries and seeds once, then preserves edits",
+    async () => {
+      const stateDir = await tempDir();
+      const mig = [
+        {
+          name: "0001_init.sql",
+          sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);",
+        },
+      ];
+      await expect(
+        createDev({
+          script: WORKER,
+          stateDir,
+          migrations: mig,
+          seedSql: "INSERT INTO missing VALUES (1);",
+          env: {},
+        }),
+      ).rejects.toThrow();
+      const dev = await createDev({
+        script: WORKER,
+        stateDir,
+        migrations: mig,
+        seedSql: "INSERT INTO items VALUES (1, 'kopi');",
+        env: {},
+      });
+      await dev.db.exec("UPDATE items SET name='edited' WHERE id=1");
+      await dev.dispose();
+      const reopened = await createDev({
+        script: WORKER,
+        stateDir,
+        migrations: mig,
+        seedSql: "INSERT INTO items VALUES (1, 'kopi');",
+        env: {},
+      });
+      handles.push(reopened);
+      const rows = await reopened.db
+        .prepare("SELECT name FROM items WHERE id=1")
+        .all<{ name: string }>();
+      expect(rows.results).toEqual([{ name: "edited" }]);
     },
     60_000,
   );

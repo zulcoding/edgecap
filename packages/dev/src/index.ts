@@ -261,19 +261,22 @@ async function applyMigrationsAndSeed(
   options: DevOptions,
   mode: "initial" | "reset",
 ): Promise<void> {
-  // Fresh = no migration ledger yet. Seed runs only on fresh initial
-  // creation and on reset, never on reopen of persistent state.
-  const ledger = await db
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type='table' " +
-        "AND name='_edgecap_migrations'",
-    )
-    .first<{ name: string }>();
-  const fresh = ledger === null;
   await db.exec(
     "CREATE TABLE IF NOT EXISTS _edgecap_migrations " +
       "(name TEXT PRIMARY KEY, sha256 TEXT NOT NULL)",
   );
+  await db.exec(
+    "CREATE TABLE IF NOT EXISTS _edgecap_meta " +
+      "(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  );
+  // Initialization is complete only when the marker was committed
+  // atomically with seed/credentials. Ledger existence alone does not
+  // count: a failed first migration/seed must retry seeding, while a
+  // completed initialization never reseeds on reopen.
+  const marker = await db
+    .prepare("SELECT value FROM _edgecap_meta WHERE key='initialized'")
+    .first<{ value: string }>();
+  const initialized = marker !== null;
   const applied = await db
     .prepare("SELECT name, sha256 FROM _edgecap_migrations")
     .all<{ name: string; sha256: string }>();
@@ -300,17 +303,19 @@ async function applyMigrationsAndSeed(
         .bind(migration.name, digest),
     ]);
   }
-  if (mode !== "reset" && !fresh) return;
+  if (mode !== "reset" && initialized) return;
+  // Seed + credentials + completion marker commit atomically: any
+  // failure leaves the marker absent so the next start retries.
+  const seedBatch: unknown[] = [];
   if (options.seedSql) {
-    const seed = splitSql(options.seedSql);
-    if (seed.length) await db.batch(seed.map((stmt) => db.prepare(stmt)));
+    seedBatch.push(...splitSql(options.seedSql).map((stmt) => db.prepare(stmt)));
   }
   if (options.seedCredentials) {
     const { username, password } = options.seedCredentials;
     if (!username || !password) {
       throw new Error("seedCredentials requires non-empty username and password");
     }
-    await db.batch([
+    seedBatch.push(
       db.prepare(
         "CREATE TABLE IF NOT EXISTS _edgecap_local_credentials " +
           "(username TEXT PRIMARY KEY, password_sha256 TEXT NOT NULL)",
@@ -321,8 +326,15 @@ async function applyMigrationsAndSeed(
             "(username, password_sha256) VALUES (?, ?)",
         )
         .bind(username, sha256(password)),
-    ]);
+    );
   }
+  seedBatch.push(
+    db.prepare(
+      "INSERT OR REPLACE INTO _edgecap_meta (key, value) " +
+        "VALUES ('initialized', '1')",
+    ),
+  );
+  await db.batch(seedBatch);
 }
 
 interface SchemaObject {
@@ -380,6 +392,15 @@ function sqlLiteral(value: unknown): string {
     return String(value);
   }
   if (typeof value === "boolean") return value ? "1" : "0";
+  if (
+    Array.isArray(value) &&
+    value.every(
+      (b) => typeof b === "number" && Number.isInteger(b) && b >= 0 && b <= 255,
+    )
+  ) {
+    // D1 returns BLOB columns as plain byte arrays.
+    return `X'${value.map((b) => b.toString(16).padStart(2, "0")).join("")}'`;
+  }
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
     const bytes = new Uint8Array(
       value instanceof ArrayBuffer ? value : value.buffer,
@@ -437,9 +458,7 @@ async function exportSql(db: D1Like): Promise<string> {
     tables.push(next!);
     placed.add(next!.name);
   }
-  const lines: string[] = [
-    "-- edgecap local D1 export (deterministic; local credentials excluded)",
-  ];
+  const lines: string[] = [];
   for (const table of tables) {
     lines.push(`${table.sql};`);
     // table_xinfo: hidden 2/3 = generated columns, excluded from INSERT.
@@ -473,7 +492,49 @@ async function exportSql(db: D1Like): Promise<string> {
       if (o.type === type && o.sql) lines.push(`${o.sql};`);
     }
   }
-  return `${lines.join("\n")}\n`;
+  const body = `${lines.join("\n")}\n`;
+  const digest = sha256(body);
+  const bytes = new TextEncoder().encode(body).length;
+  // Envelope with verified hash+length footer: a dump truncated at a
+  // valid statement boundary (or tampered) is rejected on import
+  // before any live table is touched.
+  return (
+    `-- edgecap-export v1 sha256:${digest} bytes:${bytes}\n` +
+    body +
+    `-- edgecap-export-end sha256:${digest} bytes:${bytes}\n`
+  );
+}
+
+const EXPORT_HEADER =
+  /^-- edgecap-export v1 sha256:([0-9a-f]{64}) bytes:(\d+)\n/;
+const EXPORT_FOOTER =
+  /-- edgecap-export-end sha256:([0-9a-f]{64}) bytes:(\d+)\n$/;
+
+function parseExportEnvelope(sql: string): string {
+  const header = EXPORT_HEADER.exec(sql);
+  const footer = EXPORT_FOOTER.exec(sql);
+  if (!header || !footer) {
+    throw new Error(
+      "import rejected, existing local data unchanged: missing " +
+        "edgecap-export v1 envelope (only complete exportSql() dumps " +
+        "are importable, arbitrary SQL is not a backup format)",
+    );
+  }
+  const body = sql.slice(header[0].length, sql.length - footer[0].length);
+  const digest = sha256(body);
+  const bytes = new TextEncoder().encode(body).length;
+  if (
+    header[1] !== digest ||
+    footer[1] !== digest ||
+    Number(header[2]) !== bytes ||
+    Number(footer[2]) !== bytes
+  ) {
+    throw new Error(
+      "import rejected, existing local data unchanged: export envelope " +
+        "hash/length mismatch (truncated or tampered dump)",
+    );
+  }
+  return body;
 }
 
 async function validateImportCandidate(sql: string): Promise<void> {
@@ -497,77 +558,59 @@ async function validateImportCandidate(sql: string): Promise<void> {
 }
 
 async function importSql(db: D1Like, sql: string): Promise<void> {
-  if (/\b(ATTACH|DETACH)\b/i.test(sql) || /\bVACUUM\s+INTO\b/i.test(sql)) {
+  const body = parseExportEnvelope(sql);
+  if (/\b(ATTACH|DETACH)\b/i.test(body) || /\bVACUUM\s+INTO\b/i.test(body)) {
     throw new Error("import refuses ATTACH/DETACH/VACUUM INTO statements");
   }
-  if (/_edgecap_local_credentials/i.test(sql)) {
+  if (/_edgecap_local_credentials/i.test(body)) {
     throw new Error(
       "import refuses _edgecap_local_credentials: local credentials are never imported",
     );
   }
-  if (/CREATE\s+VIRTUAL\s+TABLE/i.test(sql)) {
+  if (/CREATE\s+VIRTUAL\s+TABLE/i.test(body)) {
     throw new Error("import refuses virtual tables (unsupported round-trip)");
   }
-  if (!splitSql(sql).length) throw new Error("import refuses empty SQL");
+  if (!splitSql(body).length) throw new Error("import refuses empty SQL");
   try {
-    await validateImportCandidate(sql);
+    await validateImportCandidate(body);
   } catch (error) {
     throw new Error(
       "import rejected, existing local data unchanged: " +
         (error instanceof Error ? error.message : String(error)),
     );
   }
-  const backup = await exportSql(db);
+  await db.exec("PRAGMA foreign_keys=OFF");
   try {
-    await db.exec("PRAGMA foreign_keys=OFF");
-    try {
-      // Atomic replacement: drops + candidate in one D1 batch.
-      const objects = await schemaObjects(db);
-      const drops: string[] = [];
-      for (const type of ["view", "trigger", "table"]) {
-        for (const o of objects) {
-          if (o.type !== type) continue;
-          if (
-            o.name === "_edgecap_local_credentials" ||
-            o.tbl_name === "_edgecap_local_credentials"
-          ) {
-            continue;
-          }
-          drops.push(
-            `DROP ${type.toUpperCase()} IF EXISTS ${quoteIdent(o.name)}`,
-          );
+    // Atomic replacement: drops + candidate in one D1 batch. If the
+    // batch fails it rolls back, preserving the original data — no
+    // destructive backup re-import is attempted.
+    const objects = await schemaObjects(db);
+    const drops: string[] = [];
+    for (const type of ["view", "trigger", "table"]) {
+      for (const o of objects) {
+        if (o.type !== type) continue;
+        if (
+          o.name === "_edgecap_local_credentials" ||
+          o.tbl_name === "_edgecap_local_credentials"
+        ) {
+          continue;
         }
-      }
-      await db.batch([
-        ...drops.map((stmt) => db.prepare(stmt)),
-        ...splitSql(sql).map((stmt) => db.prepare(stmt)),
-      ]);
-    } finally {
-      await db.exec("PRAGMA foreign_keys=ON");
-    }
-  } catch (error) {
-    // Belt and braces: restore the pre-import export, then rethrow.
-    try {
-      await dropAllObjects(db, false);
-      await db.exec("PRAGMA foreign_keys=OFF");
-      try {
-        await db.batch(
-          splitSql(backup).map((stmt) => db.prepare(stmt)),
+        drops.push(
+          `DROP ${type.toUpperCase()} IF EXISTS ${quoteIdent(o.name)}`,
         );
-      } finally {
-        await db.exec("PRAGMA foreign_keys=ON");
       }
-    } catch {
-      throw new Error(
-        "import failed and backup restore also failed; local DB may be " +
-          "incomplete. Original error: " +
-          (error instanceof Error ? error.message : String(error)),
-      );
     }
+    await db.batch([
+      ...drops.map((stmt) => db.prepare(stmt)),
+      ...splitSql(body).map((stmt) => db.prepare(stmt)),
+    ]);
+  } catch (error) {
     throw new Error(
-      "import failed, prior local data restored from backup: " +
+      "import failed and rolled back, prior local data preserved: " +
         (error instanceof Error ? error.message : String(error)),
     );
+  } finally {
+    await db.exec("PRAGMA foreign_keys=ON");
   }
 }
 
