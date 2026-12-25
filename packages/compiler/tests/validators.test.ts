@@ -85,13 +85,15 @@ interface Diag { code: string; route: string; path: string; reason: string; sugg
 type ValidateFn = (key: string, input: unknown, meta: unknown) =>
   { ok: boolean; value?: { params: Record<string, unknown>; query: Record<string, unknown>; body: never }; diagnostics?: Diag[] };
 
-async function materialize(): Promise<{ worker: Worker; validateInput: ValidateFn; clientMod: Record<string, never> }> {
-  const emitted = emitWorker(MANIFEST);
+async function materialize(
+  manifest: Manifest = MANIFEST, handlers: string = HANDLERS,
+): Promise<{ worker: Worker; validateInput: ValidateFn; clientMod: Record<string, never> }> {
+  const emitted = emitWorker(manifest);
   const dir = await mkdtemp(join(tmpdir(), "edgecap-validators-"));
   await mkdir(join(dir, ".edge"), { recursive: true });
   await mkdir(join(dir, "src"), { recursive: true });
   await writeFile(join(dir, "package.json"), JSON.stringify({ type: "module" }));
-  await writeFile(join(dir, "src/handlers.js"), HANDLERS);
+  await writeFile(join(dir, "src/handlers.js"), handlers);
   const transpile = (code: string) => ts.transpileModule(code, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
@@ -377,6 +379,61 @@ describe("generated client", () => {
     expect(failure.status).toBe(422);
     expect(failure.code).toBe("validation_failed");
     expect(failure.diagnostics[0]).toMatchObject({ code: "EC_VAL_TOO_SMALL", path: "body.price" });
+  });
+
+  it("method names are globally allocated across base/suffix collisions", async () => {
+    const collision: Manifest = {
+      version: 1,
+      routes: ["/foo-bar", "/foo-bar2", "/foo/bar"].map((path, i) => route({
+        method: "GET", path,
+        output: obj({ route: str(16) }),
+        handler: { file: "src/handlers.ts", name: `h${i}` },
+      })),
+    };
+    const { methods } = emitClient(collision);
+    expect(new Set(methods).size).toBe(3);
+    expect(methods).toEqual(["getFooBar", "getFooBar2", "getFooBar3"]);
+    const handlers = [0, 1, 2].map((i) =>
+      `export function h${i}() { return { route: "h${i}" }; }`).join("\n");
+    const { worker, clientMod } = await materialize(collision, handlers);
+    const createClient = clientMod["createClient"] as (options: unknown) => Record<
+      string, (input: unknown) => Promise<unknown>>;
+    const client = createClient({
+      baseUrl: "https://shop.example",
+      fetch: (url: string, init: RequestInit) => worker.fetch(new Request(url, init), {}),
+    });
+    // Sorted route order: /foo-bar, /foo-bar2, /foo/bar.
+    await expect(client["getFooBar"]?.({})).resolves.toEqual({ route: "h0" });
+    await expect(client["getFooBar2"]?.({})).resolves.toEqual({ route: "h1" });
+    await expect(client["getFooBar3"]?.({})).resolves.toEqual({ route: "h2" });
+  });
+
+  it("optional root body undefined round-trips client to worker as null", async () => {
+    const optional: Manifest = {
+      version: 1,
+      routes: [route({
+        method: "POST", path: "/note",
+        input: { body: opt(str(32)) },
+        output: obj({ note: opt(str(32)) }),
+        handler: { file: "src/handlers.ts", name: "note" },
+      })],
+    };
+    const handlers =
+      "export function note(ctx) { return { note: ctx.input.body ?? null }; }";
+    const { worker, clientMod } = await materialize(optional, handlers);
+    const createClient = clientMod["createClient"] as (options: unknown) => Record<
+      string, (input: unknown) => Promise<unknown>>;
+    const client = createClient({
+      baseUrl: "https://shop.example",
+      fetch: (url: string, init: RequestInit) => worker.fetch(new Request(url, init), {}),
+    });
+    await expect(client["postNote"]?.({ body: undefined })).resolves.toEqual({ note: null });
+    await expect(client["postNote"]?.({ body: "hello" })).resolves.toEqual({ note: "hello" });
+    // A genuinely missing body still rejects at dispatch, before validation.
+    const missing = await worker.fetch(new Request("https://shop.example/note", {
+      method: "POST", headers: { "content-type": "application/json" },
+    }), {});
+    expect(missing.status).toBe(400);
   });
 
   it("client source is strict-typed and dependency-free", () => {

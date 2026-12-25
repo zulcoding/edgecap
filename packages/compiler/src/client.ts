@@ -187,7 +187,14 @@ async function call<T>(options: ClientOptions, spec: CallSpec): Promise<T> {
   const init: RequestInit = { method: spec.method, headers };
   if (spec.hasBody) {
     headers["content-type"] = "application/json";
-    init.body = JSON.stringify(encodeFilesAt(spec.body, spec.filePaths));
+    // An optional root body of undefined is a legal typed value:
+    // encode it as canonical JSON null (validators normalize null
+    // back to undefined) instead of sending no body at all, which
+    // dispatch rejects before validation. Mandatory schemas then
+    // fail validation on null rather than silently passing.
+    init.body = spec.body === undefined
+      ? "null"
+      : JSON.stringify(encodeFilesAt(spec.body, spec.filePaths));
   }
   const doFetch = options.fetch ?? fetch;
   const response = await doFetch(url, init);
@@ -233,14 +240,17 @@ export function emitClient(manifest: Manifest): ClientResult {
   const issues = manifestSchemaIssues(manifest);
   if (issues.length > 0) throw new ValidatorsError(issues);
   const routes = sortedRoutes(manifest);
-  const used = new Map<string, number>();
+  const used = new Set<string>();
   const methods: string[] = [];
   const methodLines: string[] = [];
   for (const route of routes) {
     const base = methodBase(route);
-    const count = used.get(base) ?? 0;
-    used.set(base, count + 1);
-    const name = count === 0 ? base : `${base}${count + 1}`;
+    // Global allocation: a suffixed name can itself collide with a
+    // later route's natural base (/foo-bar, /foo-bar2, /foo/bar), so
+    // reserve every emitted name and take the next free suffix.
+    let name = base;
+    for (let suffix = 2; used.has(name); suffix++) name = `${base}${suffix}`;
+    used.add(name);
     methods.push(name);
     const inputFields: string[] = [];
     if (route.input?.params) inputFields.push(`params: ${schemaToTs(route.input.params)}`);
