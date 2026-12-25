@@ -406,6 +406,29 @@ describe("generated client", () => {
     await expect(client["getFooBar"]?.({})).resolves.toEqual({ route: "h0" });
     await expect(client["getFooBar2"]?.({})).resolves.toEqual({ route: "h1" });
     await expect(client["getFooBar3"]?.({})).resolves.toEqual({ route: "h2" });
+    // The collision manifest's generated worker+client also typecheck
+    // strict (a duplicate method declaration would fail here).
+    const emitted = emitWorker(collision);
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-collision-tsc-"));
+    await mkdir(join(dir, "src"), { recursive: true });
+    await writeFile(join(dir, "src/handlers.ts"),
+      [0, 1, 2].map((i) => `export function h${i}(ctx: any) { return ctx; }`).join("\n"));
+    await writeFile(join(dir, "validators.ts"), emitted.validators);
+    await writeFile(join(dir, "client.ts"), emitted.client);
+    await writeFile(join(dir, "worker.ts"),
+      emitted.code.replaceAll("../src/handlers.js", "./src/handlers.js"));
+    const program = ts.createProgram(
+      [join(dir, "worker.ts"), join(dir, "client.ts")],
+      {
+        strict: true, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true,
+        target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext, skipLibCheck: true,
+        types: [],
+      });
+    const diagnostics = ts.getPreEmitDiagnostics(program)
+      .filter((d) => d.file?.fileName.startsWith(dir))
+      .map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "));
+    expect(diagnostics).toEqual([]);
   });
 
   it("optional root body undefined round-trips client to worker as null", async () => {
