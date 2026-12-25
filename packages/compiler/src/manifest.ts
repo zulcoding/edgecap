@@ -1,0 +1,1525 @@
+/**
+ * Fail-closed manifest extraction (issue #8).
+ *
+ * Statically extracts the single `defineApp(...)` in the entry module —
+ * routes may be inline or imported across files, policy values and
+ * schema trees may reference `const` declarations across files — into a
+ * deterministic manifest. Nothing is executed: input is an in-memory
+ * source map, parsed with the TypeScript Compiler API, and only an
+ * explicit static subset is accepted. Anything outside the subset
+ * (spread, computed/dynamic values, dynamic registration, forged
+ * contract functions, unresolved references) is an EC001-EC009 error
+ * diagnostic with file:line, and no manifest is produced.
+ *
+ * Worker/client emission is issue #9; this module only proves the
+ * contract is statically knowable and hashes it canonically.
+ */
+import { createHash } from "node:crypto";
+import ts from "typescript";
+
+export type CompilerDiagnosticCode =
+  | "EC001" | "EC002" | "EC003" | "EC004" | "EC005"
+  | "EC006" | "EC007" | "EC008" | "EC009";
+
+export interface CompilerDiagnostic {
+  code: CompilerDiagnosticCode;
+  severity: "error";
+  file: string;
+  line: number;
+  column: number;
+  message: string;
+  fix: string;
+}
+
+export interface CompilerRuleInfo {
+  code: CompilerDiagnosticCode;
+  title: string;
+}
+
+export const COMPILER_RULES: readonly CompilerRuleInfo[] = [
+  { code: "EC001", title: "Spread in static contract position" },
+  { code: "EC002", title: "Computed or dynamic value in static contract position" },
+  { code: "EC003", title: "Dynamic route/app registration (not one static defineApp)" },
+  { code: "EC004", title: "Duplicate route (same method + path)" },
+  { code: "EC005", title: "Path param conflict or params schema mismatch" },
+  { code: "EC006", title: "Regex/wildcard or malformed route path" },
+  { code: "EC007", title: "Invalid route config field or policy value" },
+  { code: "EC008", title: "Invalid schema tree (s.* bounds/kind/shape)" },
+  { code: "EC009", title: "Unresolved, circular, or forged contract reference" },
+];
+
+export interface ManifestSchema {
+  kind: "str" | "int" | "num" | "bool" | "enum" | "arr" | "obj" | "opt" | "file";
+  max?: number;
+  min?: number;
+  values?: string[];
+  item?: ManifestSchema;
+  shape?: Record<string, ManifestSchema>;
+  inner?: ManifestSchema;
+  types?: string[];
+}
+
+export type ManifestAuth = "public" | "session" | { role: string };
+export type ManifestCache =
+  | "none"
+  | { browser: number; swr?: number; edgeApi?: boolean };
+
+export interface ManifestRoute {
+  method: string;
+  path: string;
+  params: string[];
+  auth: ManifestAuth;
+  cache: ManifestCache;
+  budget: { internal: number; external: number; maxBytes: number };
+  input: { params?: ManifestSchema; query?: ManifestSchema; body?: ManifestSchema };
+  output: ManifestSchema;
+  handler: { file: string; name: string | null };
+}
+
+export interface Manifest {
+  version: 1;
+  routes: ManifestRoute[];
+}
+
+export interface ExtractInput {
+  /** Entry module key inside `files`, e.g. "src/app.ts". */
+  entry: string;
+  /** In-memory sources keyed by posix relative path. Never executed. */
+  files: Readonly<Record<string, string>>;
+}
+
+export interface ExtractResult {
+  ok: boolean;
+  diagnostics: CompilerDiagnostic[];
+  manifest?: Manifest;
+  /** Canonical JSON (sorted keys, routes sorted) + trailing newline. */
+  manifestJson?: string;
+  sha256?: string;
+}
+
+const CONTRACT_PACKAGE = "@edgecap/contract";
+const CONTRACT_EXPORTS = new Set(["defineApp", "route", "s", "fail", "sql"]);
+const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
+const SCHEMA_KINDS = new Set(["str", "int", "num", "bool", "enum", "arr", "obj", "opt", "file"]);
+const IMAGE_MIME_TYPES = new Set([
+  "image/avif", "image/gif", "image/jpeg", "image/png", "image/webp",
+]);
+const MAX_FILE_BYTES = 256 * 1024;
+const MAX_SCHEMA_DEPTH = 32;
+const FAIL: unique symbol = Symbol("edgecap.extract.fail");
+type Fail = typeof FAIL;
+
+function normalizePath(path: string): string {
+  const out: string[] = [];
+  for (const part of path.replace(/\\/g, "/").split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return out.join("/");
+}
+
+function dirname(path: string): string {
+  const idx = path.lastIndexOf("/");
+  return idx === -1 ? "" : path.slice(0, idx);
+}
+
+/** Resolve a relative import specifier against the in-memory file map. */
+function resolveRelative(fromFile: string, specifier: string, files: ReadonlyMap<string, string>): string | null {
+  if (specifier.startsWith("/") || specifier.includes("\\")) return null;
+  const segments = dirname(fromFile) === "" ? [] : dirname(fromFile).split("/");
+  for (const part of specifier.split("/")) {
+    if (part === "" || part === ".") {
+      if (part === "") return null;
+      continue;
+    }
+    if (part === "..") {
+      if (segments.length === 0) return null; // escaping the app root never clamps
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  const base = segments.join("/");
+  const candidates = [
+    base,
+    base.replace(/\.js$/, ".ts"),
+    base.replace(/\.mjs$/, ".mts"),
+    `${base}.ts`,
+    `${base}/index.ts`,
+  ];
+  for (const candidate of candidates) {
+    if (files.has(candidate)) return candidate;
+  }
+  return null;
+}
+
+type ImportBinding =
+  | { kind: "contract"; name: string }
+  | { kind: "contract-namespace" }
+  | { kind: "local"; file: string; exportName: string }
+  | { kind: "local-namespace"; file: string }
+  | { kind: "external"; specifier: string; exportName: string }
+  | { kind: "unresolved"; specifier: string };
+
+interface LocalDecl {
+  initializer: ts.Expression | undefined;
+  isConst: boolean;
+  node: ts.Node;
+}
+
+type ExportEntry =
+  | { kind: "local"; localName: string }
+  | { kind: "reexport"; file: string; exportName: string }
+  | { kind: "star"; file: string }
+  | { kind: "expr"; expr: ts.Expression };
+
+interface ModuleInfo {
+  file: string;
+  source: ts.SourceFile;
+  imports: Map<string, ImportBinding>;
+  locals: Map<string, LocalDecl>;
+  functions: Map<string, ts.FunctionDeclaration>;
+  exports: Map<string, ExportEntry>;
+}
+
+class Extractor {
+  readonly diagnostics: CompilerDiagnostic[] = [];
+  private readonly files: ReadonlyMap<string, string>;
+  private readonly modules = new Map<string, ModuleInfo>();
+
+  constructor(files: ReadonlyMap<string, string>) {
+    this.files = files;
+  }
+
+  private diag(
+    code: CompilerDiagnosticCode,
+    file: string,
+    node: ts.Node | undefined,
+    message: string,
+    fix: string,
+  ): Fail {
+    let line = 1;
+    let column = 1;
+    const mod = this.modules.get(file);
+    if (node && mod) {
+      const pos = mod.source.getLineAndCharacterOfPosition(node.getStart(mod.source));
+      line = pos.line + 1;
+      column = pos.character + 1;
+    }
+    this.diagnostics.push({ code, severity: "error", file, line, column, message, fix });
+    return FAIL;
+  }
+
+  /**
+   * Parse the entry module; imported local modules parse lazily on
+   * first reference (see module()). createSourceFile per file keeps
+   * extraction fast enough for the dev-loop reload budget — a full
+   * ts.Program with checker/lib loading is not needed because only
+   * the static AST subset is read, never types.
+   */
+  load(entry: string): ModuleInfo | null {
+    if (!this.files.has(entry)) {
+      this.diag("EC009", entry, undefined,
+        `entry module "${entry}" is not in the provided sources`,
+        "pass the app entry file (the module exporting defineApp) in files");
+      return null;
+    }
+    return this.module(entry);
+  }
+
+  private buildModule(file: string, source: ts.SourceFile): ModuleInfo {
+    const mod: ModuleInfo = {
+      file, source,
+      imports: new Map(), locals: new Map(), functions: new Map(), exports: new Map(),
+    };
+    const hasExport = (node: ts.Node): boolean =>
+      ts.canHaveModifiers(node) &&
+      (ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false);
+    const isDefault = (node: ts.Node): boolean =>
+      ts.canHaveModifiers(node) &&
+      (ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword) ?? false);
+
+    for (const stmt of source.statements) {
+      if (ts.isImportDeclaration(stmt)) {
+        const specifier = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
+        const clause = stmt.importClause;
+        if (!clause) continue;
+        const bind = (local: string, binding: ImportBinding): void => {
+          mod.imports.set(local, binding);
+        };
+        const bindingFor = (exportName: string): ImportBinding => {
+          if (specifier === CONTRACT_PACKAGE) {
+            return CONTRACT_EXPORTS.has(exportName)
+              ? { kind: "contract", name: exportName }
+              : { kind: "unresolved", specifier };
+          }
+          if (specifier.startsWith(".")) {
+            const target = resolveRelative(file, specifier, this.files);
+            return target === null
+              ? { kind: "unresolved", specifier }
+              : { kind: "local", file: target, exportName };
+          }
+          return { kind: "external", specifier, exportName };
+        };
+        if (clause.name) bind(clause.name.text, bindingFor("default"));
+        const named = clause.namedBindings;
+        if (named && ts.isNamespaceImport(named)) {
+          if (specifier === CONTRACT_PACKAGE) {
+            bind(named.name.text, { kind: "contract-namespace" });
+          } else if (specifier.startsWith(".")) {
+            const target = resolveRelative(file, specifier, this.files);
+            bind(named.name.text, target === null
+              ? { kind: "unresolved", specifier }
+              : { kind: "local-namespace", file: target });
+          } else {
+            bind(named.name.text, { kind: "external", specifier, exportName: "*" });
+          }
+        } else if (named && ts.isNamedImports(named)) {
+          for (const element of named.elements) {
+            bind(element.name.text, bindingFor((element.propertyName ?? element.name).text));
+          }
+        }
+      } else if (ts.isVariableStatement(stmt)) {
+        const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name)) {
+            mod.locals.set(decl.name.text, { initializer: decl.initializer, isConst, node: decl });
+            if (hasExport(stmt)) {
+              mod.exports.set(isDefault(stmt) ? "default" : decl.name.text,
+                { kind: "local", localName: decl.name.text });
+            }
+          }
+        }
+      } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+        mod.functions.set(stmt.name.text, stmt);
+        if (hasExport(stmt)) {
+          mod.exports.set(isDefault(stmt) ? "default" : stmt.name.text,
+            { kind: "local", localName: stmt.name.text });
+        }
+      } else if (ts.isExportDeclaration(stmt)) {
+        const specifier = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
+          ? stmt.moduleSpecifier.text
+          : undefined;
+        const target = specifier?.startsWith(".")
+          ? resolveRelative(file, specifier, this.files)
+          : null;
+        if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+          for (const element of stmt.exportClause.elements) {
+            const exported = element.name.text;
+            const original = (element.propertyName ?? element.name).text;
+            if (specifier !== undefined) {
+              if (target !== null) {
+                mod.exports.set(exported, { kind: "reexport", file: target, exportName: original });
+              }
+            } else {
+              mod.exports.set(exported, { kind: "local", localName: original });
+            }
+          }
+        } else if (specifier !== undefined && target !== null) {
+          mod.exports.set("*", { kind: "star", file: target });
+        }
+      } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+        mod.exports.set("default", { kind: "expr", expr: stmt.expression });
+      }
+    }
+    return mod;
+  }
+
+  private module(file: string): ModuleInfo | null {
+    const existing = this.modules.get(file);
+    if (existing) return existing;
+    const text = this.files.get(file);
+    if (text === undefined) return null;
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true);
+    const parseDiagnostics =
+      (source as ts.SourceFile & { parseDiagnostics?: readonly ts.DiagnosticWithLocation[] })
+        .parseDiagnostics ?? [];
+    for (const diagnostic of parseDiagnostics) {
+      const pos = source.getLineAndCharacterOfPosition(diagnostic.start);
+      this.diagnostics.push({
+        code: "EC002", severity: "error", file,
+        line: pos.line + 1, column: pos.character + 1,
+        message: `syntax error, not in the static subset: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`,
+        fix: "fix the syntax error; the compiler only extracts statically parseable contract code",
+      });
+    }
+    const mod = this.buildModule(file, source);
+    this.modules.set(file, mod);
+    return mod;
+  }
+
+  /**
+   * Resolve an exported name to its declaration expression, following
+   * re-export/star chains. Returns the declaring file + initializer, or
+   * a function declaration marker via `fn`.
+   */
+  private resolveExport(
+    file: string,
+    exportName: string,
+    stack: Set<string>,
+    at: { file: string; node: ts.Node },
+  ): { file: string; expr: ts.Expression } | { file: string; fn: string } | Fail {
+    const key = `${file}#${exportName}`;
+    if (stack.has(key)) {
+      return this.diag("EC009", at.file, at.node,
+        `circular reference through "${exportName}" in ${file}`,
+        "break the cycle; contract values must resolve to a static literal tree");
+    }
+    const mod = this.module(file);
+    if (!mod) {
+      return this.diag("EC009", at.file, at.node,
+        `module "${file}" is not in the provided sources`,
+        "include every local module the contract imports in files");
+    }
+    stack.add(key);
+    try {
+      let entry = mod.exports.get(exportName);
+      if (!entry && exportName !== "default") entry = mod.exports.get("*");
+      if (!entry) {
+        return this.diag("EC009", at.file, at.node,
+          `"${exportName}" is not exported by ${file}`,
+          "export it statically (export const …) or fix the import name");
+      }
+      if (entry.kind === "expr") return { file, expr: entry.expr };
+      if (entry.kind === "reexport") return this.resolveExport(entry.file, entry.exportName, stack, at);
+      if (entry.kind === "star") return this.resolveExport(entry.file, exportName, stack, at);
+      return this.resolveLocal(file, entry.localName, stack, at);
+    } finally {
+      stack.delete(key);
+    }
+  }
+
+  private resolveLocal(
+    file: string,
+    localName: string,
+    stack: Set<string>,
+    at: { file: string; node: ts.Node },
+  ): { file: string; expr: ts.Expression } | { file: string; fn: string } | Fail {
+    const key = `${file}@${localName}`;
+    if (stack.has(key)) {
+      return this.diag("EC009", at.file, at.node,
+        `circular reference through "${localName}" in ${file}`,
+        "break the cycle; contract values must resolve to a static literal tree");
+    }
+    const mod = this.module(file);
+    if (!mod) {
+      return this.diag("EC009", at.file, at.node,
+        `module "${file}" is not in the provided sources`,
+        "include every local module the contract imports in files");
+    }
+    stack.add(key);
+    try {
+      const binding = mod.imports.get(localName);
+      if (binding) {
+        if (binding.kind === "local") {
+          return this.resolveExport(binding.file, binding.exportName, stack, at);
+        }
+        return this.diag("EC009", at.file, at.node,
+          `"${localName}" in ${file} is not a local static declaration`,
+          "contract values must be literals or const declarations in provided sources");
+      }
+      if (mod.functions.has(localName)) return { file, fn: localName };
+      const decl = mod.locals.get(localName);
+      if (!decl) {
+        return this.diag("EC009", at.file, at.node,
+          `"${localName}" is not declared in ${file}`,
+          "declare it as a const in a provided source file");
+      }
+      if (!decl.isConst) {
+        return this.diag("EC002", file, decl.node,
+          `"${localName}" is not const; mutable values cannot be extracted statically`,
+          "change it to const with a static literal initializer");
+      }
+      if (!decl.initializer) {
+        return this.diag("EC002", file, decl.node,
+          `"${localName}" has no static initializer`,
+          "initialize it inline with a static literal value");
+      }
+      return { file, expr: decl.initializer };
+    } finally {
+      stack.delete(key);
+    }
+  }
+
+  /** Follow an identifier to its declaration expression (const chains). */
+  private deref(
+    node: ts.Expression,
+    file: string,
+    stack: Set<string>,
+  ): { file: string; expr: ts.Expression } | Fail {
+    let current = node;
+    let currentFile = file;
+    const visited = new Set<string>();
+    for (;;) {
+      while (
+        ts.isParenthesizedExpression(current) ||
+        ts.isAsExpression(current) ||
+        ts.isSatisfiesExpression(current) ||
+        ts.isTypeAssertionExpression(current)
+      ) {
+        current = current.expression;
+      }
+      if (!ts.isIdentifier(current)) return { file: currentFile, expr: current };
+      const visitKey = `${currentFile}@${current.text}`;
+      if (visited.has(visitKey)) {
+        return this.diag("EC009", currentFile, current,
+          `circular reference through "${current.text}" in ${currentFile}`,
+          "break the cycle; contract values must resolve to a static literal tree");
+      }
+      visited.add(visitKey);
+      const resolved = this.resolveLocal(currentFile, current.text, stack,
+        { file: currentFile, node: current });
+      if (resolved === FAIL) return FAIL;
+      if ("fn" in resolved) {
+        return this.diag("EC002", currentFile, current,
+          `"${current.text}" is a function, not a static contract value`,
+          "use a static literal, const object/array, or s.* schema here");
+      }
+      current = resolved.expr;
+      currentFile = resolved.file;
+    }
+  }
+
+  /** Evaluate the static literal subset; anything else is EC001/EC002. */
+  private evalStatic(node: ts.Expression, file: string, stack: Set<string>, depth = 0): unknown {
+    if (depth > 64) {
+      return this.diag("EC002", file, node, "static value nesting/cycle exceeds 64 levels",
+        "flatten the value; cyclic const objects cannot be extracted");
+    }
+    const derefed = this.deref(node, file, stack);
+    if (derefed === FAIL) return FAIL;
+    const expr = derefed.expr;
+    const at = derefed.file;
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
+    if (ts.isNumericLiteral(expr)) return Number(expr.text);
+    if (expr.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (expr.kind === ts.SyntaxKind.FalseKeyword) return false;
+    if (expr.kind === ts.SyntaxKind.NullKeyword) return null;
+    if (ts.isPrefixUnaryExpression(expr) &&
+        (expr.operator === ts.SyntaxKind.MinusToken || expr.operator === ts.SyntaxKind.PlusToken)) {
+      const operand = this.evalStatic(expr.operand, at, stack, depth + 1);
+      if (typeof operand === "number") {
+        return expr.operator === ts.SyntaxKind.MinusToken ? -operand : operand;
+      }
+      return this.diag("EC002", at, expr, "unary +/- is only static on number literals",
+        "inline a numeric literal");
+    }
+    if (ts.isArrayLiteralExpression(expr)) {
+      const out: unknown[] = [];
+      for (const element of expr.elements) {
+        if (ts.isSpreadElement(element)) {
+          return this.diag("EC001", at, element,
+            "spread element in a static contract array",
+            "list every element explicitly; spread hides values from the compiler");
+        }
+        const value = this.evalStatic(element, at, stack, depth + 1);
+        if (value === FAIL) return FAIL;
+        out.push(value);
+      }
+      return out;
+    }
+    if (ts.isObjectLiteralExpression(expr)) {
+      const props = this.objectProps(expr, at);
+      if (props === FAIL) return FAIL;
+      const out: Record<string, unknown> = {};
+      for (const [key, valueNode] of props) {
+        const value = this.evalStatic(valueNode, at, stack, depth + 1);
+        if (value === FAIL) return FAIL;
+        // defineProperty so "__proto__" is an own key, not a prototype set.
+        Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+      }
+      return out;
+    }
+    if (ts.isPropertyAccessExpression(expr)) {
+      const base = this.evalStatic(expr.expression, at, stack, depth + 1);
+      if (base === FAIL) return FAIL;
+      if (typeof base === "object" && base !== null && !Array.isArray(base) &&
+          Object.prototype.hasOwnProperty.call(base, expr.name.text)) {
+        return (base as Record<string, unknown>)[expr.name.text];
+      }
+      return this.diag("EC002", at, expr,
+        `property access ".${expr.name.text}" is not statically resolvable`,
+        "reference a const object property or inline the literal");
+    }
+    if (ts.isTemplateExpression(expr)) {
+      return this.diag("EC002", at, expr,
+        "template literal with substitutions in a static contract position",
+        "inline a plain string literal");
+    }
+    if (ts.isCallExpression(expr)) {
+      return this.diag("EC002", at, expr,
+        "function call in a static contract position (only s.* schemas are static calls)",
+        "inline the literal value or a const declaration");
+    }
+    return this.diag("EC002", at, expr,
+      `dynamic expression (${ts.SyntaxKind[expr.kind]}) in a static contract position`,
+      "use literals, const references, plain objects/arrays, or s.* schemas only");
+  }
+
+  /** Object literal properties with EC001/EC002 on spread/computed/methods. */
+  private objectProps(
+    expr: ts.ObjectLiteralExpression,
+    file: string,
+  ): Map<string, ts.Expression> | Fail {
+    const props = new Map<string, ts.Expression>();
+    for (const prop of expr.properties) {
+      if (ts.isSpreadAssignment(prop)) {
+        return this.diag("EC001", file, prop,
+          "spread assignment in a static contract object",
+          "list every field explicitly; spread hides policy from the compiler");
+      }
+      if (ts.isShorthandPropertyAssignment(prop)) {
+        if (prop.objectAssignmentInitializer) {
+          return this.diag("EC002", file, prop,
+            "shorthand default value in a static contract object",
+            "assign the static value explicitly");
+        }
+        if (prop.name.text === "__proto__") {
+          return this.diag("EC002", file, prop,
+            "\"__proto__\" literal key has prototype-setting JS semantics, not an own field",
+            "rename the field; __proto__ cannot round-trip through the contract");
+        }
+        if (props.has(prop.name.text)) {
+          return this.diag("EC002", file, prop, `duplicate key "${prop.name.text}"`,
+            "keep exactly one value per key");
+        }
+        props.set(prop.name.text, prop.name);
+        continue;
+      }
+      if (!ts.isPropertyAssignment(prop)) {
+        return this.diag("EC002", file, prop,
+          "method/getter/setter in a static contract object",
+          "use plain field: value assignments only");
+      }
+      if (ts.isComputedPropertyName(prop.name)) {
+        return this.diag("EC002", file, prop,
+          "computed property name in a static contract object",
+          "use a literal field name");
+      }
+      const key = prop.name.text;
+      if (key === "__proto__") {
+        return this.diag("EC002", file, prop,
+          "\"__proto__\" literal key has prototype-setting JS semantics, not an own field",
+          "rename the field; __proto__ cannot round-trip through the contract");
+      }
+      if (props.has(key)) {
+        return this.diag("EC002", file, prop, `duplicate key "${key}"`,
+          "keep exactly one value per key");
+      }
+      props.set(key, prop.initializer);
+    }
+    return props;
+  }
+
+  /** Is this callee the contract `s` builder (direct, alias, or namespace)? */
+  private schemaKindOf(call: ts.CallExpression, file: string): string | null {
+    const callee = call.expression;
+    if (!ts.isPropertyAccessExpression(callee)) return null;
+    const base = callee.expression;
+    if (!ts.isIdentifier(base)) return null;
+    const binding = this.modules.get(file)?.imports.get(base.text);
+    if (binding?.kind === "contract" && binding.name === "s") return callee.name.text;
+    if (binding?.kind === "contract-namespace" && ts.isPropertyAccessExpression(callee.expression)) {
+      return null;
+    }
+    return null;
+  }
+
+  private namespaceSchemaKindOf(call: ts.CallExpression, file: string): string | null {
+    // ec.s.str(...) — callee is (ec.s).str
+    const callee = call.expression;
+    if (!ts.isPropertyAccessExpression(callee)) return null;
+    const inner = callee.expression;
+    if (!ts.isPropertyAccessExpression(inner) || inner.name.text !== "s") return null;
+    if (!ts.isIdentifier(inner.expression)) return null;
+    const binding = this.modules.get(file)?.imports.get(inner.expression.text);
+    return binding?.kind === "contract-namespace" ? callee.name.text : null;
+  }
+
+  private evalSchema(
+    node: ts.Expression,
+    file: string,
+    stack: Set<string>,
+    depth: number,
+    label: string,
+  ): ManifestSchema | Fail {
+    if (depth > MAX_SCHEMA_DEPTH) {
+      return this.diag("EC008", file, node, `${label}: schema nesting exceeds ${MAX_SCHEMA_DEPTH}`,
+        "flatten the schema tree");
+    }
+    const derefed = this.deref(node, file, stack);
+    if (derefed === FAIL) return FAIL;
+    const expr = derefed.expr;
+    const at = derefed.file;
+    if (!ts.isCallExpression(expr)) {
+      return this.diag("EC008", at, expr,
+        `${label}: schema must be built with s.* from ${CONTRACT_PACKAGE}`,
+        "use s.str/s.int/s.obj/… or a const referencing one; forged descriptors are rejected");
+    }
+    const kind = this.schemaKindOf(expr, at) ?? this.namespaceSchemaKindOf(expr, at);
+    if (kind === null) {
+      return this.diag("EC002", at, expr,
+        `${label}: only s.* schema calls are static; helper calls cannot be extracted`,
+        "inline the s.* schema or reference a const schema declaration");
+    }
+    if (!SCHEMA_KINDS.has(kind)) {
+      return this.diag("EC008", at, expr, `${label}: unknown schema builder s.${kind}`,
+        `use one of ${[...SCHEMA_KINDS].map((k) => `s.${k}`).join(", ")}`);
+    }
+    const args = expr.arguments;
+    const badArgs = (want: string): Fail =>
+      this.diag("EC008", at, expr, `${label}: s.${kind} expects ${want}, got ${args.length} argument(s)`,
+        `call s.${kind}(${want})`);
+    const options = (index: number): Record<string, unknown> | Fail => {
+      const arg = args[index];
+      if (!arg) return badArgs("an options object");
+      const value = this.evalStatic(arg, at, stack);
+      if (value === FAIL) return FAIL;
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return this.diag("EC008", at, arg, `${label}: s.${kind} options must be a static object`,
+          "pass a literal options object, e.g. { max: 64 }");
+      }
+      return value as Record<string, unknown>;
+    };
+    const checkKeys = (opts: Record<string, unknown>, allowed: string[]): boolean => {
+      for (const key of Object.keys(opts)) {
+        if (!allowed.includes(key)) {
+          this.diag("EC008", at, expr, `${label}: s.${kind} has unknown option "${key}"`,
+            `allowed options: ${allowed.join(", ")}`);
+          return false;
+        }
+      }
+      return true;
+    };
+    const bound = (
+      opts: Record<string, unknown>, key: "min" | "max",
+      integer: boolean, nonNegative: boolean, required: boolean,
+    ): number | undefined | Fail => {
+      const value = opts[key];
+      if (value === undefined) {
+        if (required) {
+          return this.diag("EC008", at, expr,
+            `${label}: s.${kind} requires an explicit ${key} (unbounded is inexpressible)`,
+            `add ${key}: <number> to the s.${kind} options`);
+        }
+        return undefined;
+      }
+      if (typeof value !== "number" || !Number.isFinite(value) ||
+          (integer && !Number.isInteger(value)) || (nonNegative && value < 0)) {
+        return this.diag("EC008", at, expr,
+          `${label}: s.${kind} ${key} must be a ${nonNegative ? "non-negative " : ""}${integer ? "integer" : "finite number"}`,
+          `set ${key} to a static ${integer ? "integer" : "number"} literal`);
+      }
+      return value;
+    };
+    const minMax = (
+      opts: Record<string, unknown>, integer: boolean, nonNegative: boolean, maxRequired: boolean,
+    ): { min?: number; max?: number } | Fail => {
+      const min = bound(opts, "min", integer, nonNegative, false);
+      if (min === FAIL) return FAIL;
+      const max = bound(opts, "max", integer, nonNegative, maxRequired);
+      if (max === FAIL) return FAIL;
+      if (min !== undefined && max !== undefined && min > max) {
+        return this.diag("EC008", at, expr, `${label}: s.${kind} min (${min}) exceeds max (${max})`,
+          "make min <= max");
+      }
+      return { ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
+    };
+
+    switch (kind) {
+      case "str": {
+        if (args.length !== 1) return badArgs("{ max }");
+        const opts = options(0);
+        if (opts === FAIL || !checkKeys(opts, ["min", "max"])) return FAIL;
+        const bounds = minMax(opts, true, true, true);
+        return bounds === FAIL ? FAIL : { kind: "str", ...bounds };
+      }
+      case "int":
+      case "num": {
+        if (args.length > 1) return badArgs("{ min?, max? }?");
+        const opts = args.length === 0 ? {} : options(0);
+        if (opts === FAIL || !checkKeys(opts, ["min", "max"])) return FAIL;
+        const bounds = minMax(opts, kind === "int", false, false);
+        return bounds === FAIL ? FAIL : { kind, ...bounds };
+      }
+      case "bool": {
+        if (args.length !== 0) return badArgs("no arguments");
+        return { kind: "bool" };
+      }
+      case "enum": {
+        if (args.length !== 1) return badArgs("a values array");
+        const value = this.evalStatic(args[0]!, at, stack);
+        if (value === FAIL) return FAIL;
+        if (!Array.isArray(value) || value.length === 0 ||
+            value.some((v) => typeof v !== "string" || v.length === 0) ||
+            new Set(value).size !== value.length) {
+          return this.diag("EC008", at, expr,
+            `${label}: s.enum requires unique non-empty string values`,
+            "pass a literal array like s.enum([\"a\", \"b\"])");
+        }
+        return { kind: "enum", values: [...(value as string[])].sort() };
+      }
+      case "arr": {
+        if (args.length !== 2) return badArgs("item schema, { max }");
+        const item = this.evalSchema(args[0]!, at, stack, depth + 1, `${label}.item`);
+        if (item === FAIL) return FAIL;
+        const opts = options(1);
+        if (opts === FAIL || !checkKeys(opts, ["min", "max"])) return FAIL;
+        const bounds = minMax(opts, true, true, true);
+        return bounds === FAIL ? FAIL : { kind: "arr", item, ...bounds };
+      }
+      case "obj": {
+        if (args.length !== 1) return badArgs("a shape object");
+        const shapeDeref = this.deref(args[0]!, at, stack);
+        if (shapeDeref === FAIL) return FAIL;
+        if (!ts.isObjectLiteralExpression(shapeDeref.expr)) {
+          return this.diag("EC008", shapeDeref.file, shapeDeref.expr,
+            `${label}: s.obj shape must be a static object literal`,
+            "pass { field: s.… } inline or via a const object literal");
+        }
+        const props = this.objectProps(shapeDeref.expr, shapeDeref.file);
+        if (props === FAIL) return FAIL;
+        const shape: Record<string, ManifestSchema> = {};
+        for (const key of [...props.keys()].sort()) {
+          const field = this.evalSchema(props.get(key)!, shapeDeref.file, stack,
+            depth + 1, `${label}.${key}`);
+          if (field === FAIL) return FAIL;
+          Object.defineProperty(shape, key,
+            { value: field, enumerable: true, writable: true, configurable: true });
+        }
+        return { kind: "obj", shape };
+      }
+      case "opt": {
+        if (args.length !== 1) return badArgs("an inner schema");
+        const inner = this.evalSchema(args[0]!, at, stack, depth + 1, `${label}.inner`);
+        if (inner === FAIL) return FAIL;
+        if (inner.kind === "opt") {
+          return this.diag("EC008", at, expr, `${label}: s.opt cannot wrap s.opt`,
+            "keep a single s.opt layer");
+        }
+        return { kind: "opt", inner };
+      }
+      case "file": {
+        if (args.length !== 1) return badArgs("{ max, types? }");
+        const opts = options(0);
+        if (opts === FAIL || !checkKeys(opts, ["max", "types"])) return FAIL;
+        const max = bound(opts, "max", true, true, true);
+        if (max === FAIL || max === undefined) return FAIL;
+        if (max === 0 || max > MAX_FILE_BYTES) {
+          return this.diag("EC008", at, expr,
+            `${label}: s.file max must be 1..${MAX_FILE_BYTES} bytes (256 KiB v1 media cap), got ${max}`,
+            "cap uploads at 256 KiB; larger media belongs on the Hostinger stack");
+        }
+        let types = [...IMAGE_MIME_TYPES];
+        if (opts["types"] !== undefined) {
+          const raw = opts["types"];
+          if (!Array.isArray(raw) || raw.length === 0 ||
+              raw.some((t) => typeof t !== "string" || !IMAGE_MIME_TYPES.has(t)) ||
+              new Set(raw).size !== raw.length) {
+            return this.diag("EC008", at, expr,
+              `${label}: s.file types must be unique image MIME types (no PDF/SVG in v1)`,
+              "use image/jpeg, image/png, image/webp, image/gif, or image/avif");
+          }
+          types = raw as string[];
+        }
+        return { kind: "file", max, types: [...types].sort() };
+      }
+      default:
+        return this.diag("EC008", at, expr, `${label}: unknown schema builder s.${kind}`,
+          "use a documented s.* builder");
+    }
+  }
+
+  /** Contract function name for a callee, or null if not from the contract. */
+  private contractCallee(call: ts.CallExpression, file: string): string | null {
+    const callee = call.expression;
+    if (ts.isIdentifier(callee)) {
+      const binding = this.modules.get(file)?.imports.get(callee.text);
+      return binding?.kind === "contract" ? binding.name : null;
+    }
+    if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
+      const binding = this.modules.get(file)?.imports.get(callee.expression.text);
+      if (binding?.kind === "contract-namespace" && CONTRACT_EXPORTS.has(callee.name.text)) {
+        return callee.name.text;
+      }
+    }
+    return null;
+  }
+
+  private resolveHandler(
+    node: ts.Expression,
+    file: string,
+    stack: Set<string>,
+    seen: Set<string> = new Set(),
+  ): { file: string; name: string | null } | Fail {
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+      return { file, name: null };
+    }
+    if (ts.isIdentifier(node)) {
+      const seenKey = `${file}@${node.text}`;
+      if (seen.has(seenKey)) {
+        return this.diag("EC009", file, node,
+          `circular handler reference through "${node.text}"`,
+          "point the handler at a real function declaration");
+      }
+      seen.add(seenKey);
+      const binding = this.modules.get(file)?.imports.get(node.text);
+      const resolved = this.resolveLocal(file, node.text, stack, { file, node });
+      if (resolved === FAIL) return FAIL;
+      if ("fn" in resolved) {
+        return binding?.kind === "local"
+          ? { file: binding.file, name: binding.exportName }
+          : { file: resolved.file, name: resolved.fn };
+      }
+      if (ts.isArrowFunction(resolved.expr) || ts.isFunctionExpression(resolved.expr)) {
+        return binding?.kind === "local"
+          ? { file: binding.file, name: binding.exportName }
+          : { file: resolved.file, name: node.text };
+      }
+      if (ts.isIdentifier(resolved.expr)) {
+        return this.resolveHandler(resolved.expr, resolved.file, stack, seen);
+      }
+    }
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+      const binding = this.modules.get(file)?.imports.get(node.expression.text);
+      if (binding?.kind === "local-namespace") {
+        const resolved = this.resolveExport(binding.file, node.name.text, stack, { file, node });
+        if (resolved === FAIL) return FAIL;
+        const callable = "fn" in resolved ||
+          ts.isArrowFunction(resolved.expr) || ts.isFunctionExpression(resolved.expr) ||
+          ts.isIdentifier(resolved.expr);
+        if (!callable) {
+          return this.diag("EC009", file, node,
+            `handler "${node.name.text}" exported by ${binding.file} is not a function`,
+            "point the handler at a function declaration or const arrow export");
+        }
+        if (!("fn" in resolved) && ts.isIdentifier(resolved.expr)) {
+          const inner = this.resolveHandler(resolved.expr, resolved.file, stack, seen);
+          if (inner === FAIL) return FAIL;
+        }
+        return { file: binding.file, name: node.name.text };
+      }
+    }
+    const derefed = this.deref(node, file, stack);
+    if (derefed !== FAIL &&
+        (ts.isArrowFunction(derefed.expr) || ts.isFunctionExpression(derefed.expr))) {
+      return { file: derefed.file, name: null };
+    }
+    return this.diag("EC009", file, node,
+      "handler must be a statically resolvable function (inline, local, or imported declaration)",
+      "define the handler as a function declaration or const arrow in a provided source");
+  }
+
+  private parseRoute(
+    call: ts.CallExpression,
+    file: string,
+    stack: Set<string>,
+  ): { route: ManifestRoute; node: ts.Node; file: string } | Fail {
+    if (call.arguments.length !== 1) {
+      return this.diag("EC007", file, call, "route(...) expects exactly one config object",
+        "call route({ method, path, auth, cache, budget, input, output, handler })");
+    }
+    const configDeref = this.deref(call.arguments[0]!, file, stack);
+    if (configDeref === FAIL) return FAIL;
+    if (!ts.isObjectLiteralExpression(configDeref.expr)) {
+      return this.diag("EC007", configDeref.file, configDeref.expr,
+        "route config must be a static object literal",
+        "pass the config inline or via a const object literal");
+    }
+    const at = configDeref.file;
+    const props = this.objectProps(configDeref.expr, at);
+    if (props === FAIL) return FAIL;
+    const required = ["method", "path", "auth", "cache", "budget", "input", "output", "handler"];
+    for (const key of props.keys()) {
+      if (!required.includes(key)) {
+        return this.diag("EC007", at, configDeref.expr,
+          `unknown route config field "${key}"`,
+          `route fields are exactly: ${required.join(", ")}`);
+      }
+    }
+    for (const key of required) {
+      if (!props.has(key)) {
+        return this.diag("EC007", at, configDeref.expr,
+          `route config is missing required field "${key}" (no silent defaults)`,
+          `add ${key}: … to the route config`);
+      }
+    }
+    const field = (key: string): ts.Expression => props.get(key)!;
+
+    const method = this.evalStatic(field("method"), at, stack);
+    if (method === FAIL) return FAIL;
+    if (typeof method !== "string" || !METHODS.has(method)) {
+      return this.diag("EC007", at, field("method"),
+        `route method must be one of ${[...METHODS].join(", ")}, got ${JSON.stringify(method)}`,
+        "use an uppercase HTTP method literal");
+    }
+    const path = this.evalStatic(field("path"), at, stack);
+    if (path === FAIL) return FAIL;
+    if (typeof path !== "string") {
+      return this.diag("EC006", at, field("path"), "route path must be a string literal",
+        "use a literal path like \"/items/:id\"");
+    }
+    const params = this.validatePath(path, at, field("path"));
+    if (params === FAIL) return FAIL;
+
+    const authRaw = this.evalStatic(field("auth"), at, stack);
+    if (authRaw === FAIL) return FAIL;
+    let auth: ManifestAuth;
+    if (authRaw === "public" || authRaw === "session") {
+      auth = authRaw;
+    } else if (typeof authRaw === "object" && authRaw !== null && !Array.isArray(authRaw) &&
+        Object.keys(authRaw).length === 1 &&
+        typeof (authRaw as Record<string, unknown>)["role"] === "string" &&
+        ((authRaw as Record<string, unknown>)["role"] as string).length > 0) {
+      auth = { role: (authRaw as Record<string, string>)["role"]! };
+    } else {
+      return this.diag("EC007", at, field("auth"),
+        "route auth must be \"public\", \"session\", or { role: \"<name>\" }",
+        "declare auth explicitly on every route");
+    }
+
+    const cacheRaw = this.evalStatic(field("cache"), at, stack);
+    if (cacheRaw === FAIL) return FAIL;
+    let cache: ManifestCache;
+    if (cacheRaw === "none") {
+      cache = "none";
+    } else if (typeof cacheRaw === "object" && cacheRaw !== null && !Array.isArray(cacheRaw)) {
+      const c = cacheRaw as Record<string, unknown>;
+      const keysOk = Object.keys(c).every((k) => ["browser", "swr", "edgeApi"].includes(k));
+      const browserOk = Number.isInteger(c["browser"]) && (c["browser"] as number) >= 0;
+      const swrOk = c["swr"] === undefined ||
+        (Number.isInteger(c["swr"]) && (c["swr"] as number) >= 0);
+      const edgeOk = c["edgeApi"] === undefined || typeof c["edgeApi"] === "boolean";
+      if (!keysOk || !browserOk || !swrOk || !edgeOk) {
+        return this.diag("EC007", at, field("cache"),
+          "route cache object must be { browser: int>=0, swr?: int>=0, edgeApi?: boolean }",
+          "fix the cache policy fields");
+      }
+      if (auth !== "public" || (method !== "GET" && method !== "HEAD")) {
+        return this.diag("EC007", at, field("cache"),
+          "cache policy object is only allowed on public GET/HEAD routes (auth+public cache is refused)",
+          "use cache: \"none\" for authenticated or mutating routes");
+      }
+      cache = {
+        browser: c["browser"] as number,
+        ...(c["swr"] === undefined ? {} : { swr: c["swr"] as number }),
+        ...(c["edgeApi"] === undefined ? {} : { edgeApi: c["edgeApi"] as boolean }),
+      };
+    } else {
+      return this.diag("EC007", at, field("cache"),
+        "route cache must be \"none\" or { browser, swr?, edgeApi? }",
+        "declare the cache policy explicitly on every route");
+    }
+
+    const budgetRaw = this.evalStatic(field("budget"), at, stack);
+    if (budgetRaw === FAIL) return FAIL;
+    if (typeof budgetRaw !== "object" || budgetRaw === null || Array.isArray(budgetRaw)) {
+      return this.diag("EC007", at, field("budget"),
+        "route budget must be { internal, external, maxBytes }",
+        "declare the per-route budget explicitly");
+    }
+    const b = budgetRaw as Record<string, unknown>;
+    if (Object.keys(b).sort().join(",") !== "external,internal,maxBytes" ||
+        !Number.isInteger(b["internal"]) || (b["internal"] as number) < 0 ||
+        !Number.isInteger(b["external"]) || (b["external"] as number) < 0 ||
+        !Number.isInteger(b["maxBytes"]) || (b["maxBytes"] as number) <= 0) {
+      return this.diag("EC007", at, field("budget"),
+        "route budget requires internal/external non-negative integers and maxBytes positive integer, no extra fields",
+        "fix the budget fields");
+    }
+    const budget = {
+      internal: b["internal"] as number,
+      external: b["external"] as number,
+      maxBytes: b["maxBytes"] as number,
+    };
+
+    const inputDeref = this.deref(field("input"), at, stack);
+    if (inputDeref === FAIL) return FAIL;
+    if (!ts.isObjectLiteralExpression(inputDeref.expr)) {
+      return this.diag("EC007", inputDeref.file, inputDeref.expr,
+        "route input must be a static object literal { params?, query?, body? }",
+        "declare input schemas inline or via a const object literal");
+    }
+    const inputProps = this.objectProps(inputDeref.expr, inputDeref.file);
+    if (inputProps === FAIL) return FAIL;
+    const input: ManifestRoute["input"] = {};
+    for (const key of inputProps.keys()) {
+      if (!["params", "query", "body"].includes(key)) {
+        return this.diag("EC007", inputDeref.file, inputDeref.expr,
+          `unknown route input field "${key}"`, "input fields are params, query, body");
+      }
+    }
+    for (const key of ["params", "query", "body"] as const) {
+      const schemaNode = inputProps.get(key);
+      if (!schemaNode) continue;
+      const schema = this.evalSchema(schemaNode, inputDeref.file, stack, 0, `input.${key}`);
+      if (schema === FAIL) return FAIL;
+      if ((key === "params" || key === "query") && schema.kind !== "obj") {
+        return this.diag("EC008", inputDeref.file, schemaNode,
+          `route input.${key} must be an s.obj(...) schema`,
+          `wrap the ${key} fields in s.obj({ … })`);
+      }
+      input[key] = schema;
+    }
+    const declaredParams = input.params?.shape ? Object.keys(input.params.shape) : [];
+    const missing = params.filter((p) => !declaredParams.includes(p));
+    const extra = declaredParams.filter((p) => !params.includes(p));
+    if (missing.length > 0 || extra.length > 0) {
+      return this.diag("EC005", at, field("input"),
+        `path params [${params.join(", ")}] do not match input.params fields [${declaredParams.join(", ")}]`,
+        "declare exactly the path params in input.params (bounded s.* schemas)");
+    }
+
+    const output = this.evalSchema(field("output"), at, stack, 0, "output");
+    if (output === FAIL) return FAIL;
+    const handler = this.resolveHandler(field("handler"), at, stack);
+    if (handler === FAIL) return FAIL;
+
+    return {
+      route: { method, path, params, auth, cache, budget, input, output, handler },
+      node: call,
+      file,
+    };
+  }
+
+  private validatePath(path: string, file: string, node: ts.Node): string[] | Fail {
+    const bad = (message: string): Fail =>
+      this.diag("EC006", file, node, `route path ${JSON.stringify(path)}: ${message}`,
+        "use literal segments and whole-segment :param only, e.g. \"/items/:id\"");
+    if (!path.startsWith("/")) return bad("must start with \"/\"");
+    if (/[*+?()[\]{}|^$\\]/.test(path)) {
+      return bad("regex/wildcard syntax is not supported in v1 paths");
+    }
+    if (path.includes("?") || path.includes("#") || path.includes("%") || path.includes(" ")) {
+      return bad("query/fragment/percent-encoding/space is not allowed in a route path");
+    }
+    if (path.length > 1 && path.endsWith("/")) return bad("trailing slash is not allowed (except root \"/\")");
+    if (path === "/") return [];
+    const params: string[] = [];
+    for (const segment of path.split("/").slice(1)) {
+      if (segment === "") return bad("empty segment (\"//\") is not allowed");
+      if (segment === "." || segment === "..") return bad("dot segments are not allowed");
+      if (segment.startsWith(":")) {
+        const name = segment.slice(1);
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+          return bad(`param segment "${segment}" must be :name with a valid identifier`);
+        }
+        if (params.includes(name)) {
+          return this.diag("EC005", file, node,
+            `route path ${JSON.stringify(path)} repeats param ":${name}"`,
+            "give each path param a unique name");
+        }
+        params.push(name);
+      } else if (segment.includes(":")) {
+        return bad(`segment "${segment}" mixes literal text and param; params must own a whole segment`);
+      }
+    }
+    return params;
+  }
+
+  private resolveRouteElement(
+    node: ts.Expression,
+    file: string,
+    stack: Set<string>,
+  ): { route: ManifestRoute; node: ts.Node; file: string } | Fail {
+    if (ts.isSpreadElement(node)) {
+      return this.diag("EC001", file, node,
+        "spread element in defineApp routes array",
+        "list every route explicitly; spread registration cannot be extracted");
+    }
+    const derefed = this.deref(node, file, stack);
+    if (derefed === FAIL) return FAIL;
+    const expr = derefed.expr;
+    if (ts.isCallExpression(expr)) {
+      const callee = this.contractCallee(expr, derefed.file);
+      if (callee === "route") return this.parseRoute(expr, derefed.file, stack);
+      return this.diag("EC009", derefed.file, expr,
+        "routes must be built with route(...) imported from @edgecap/contract",
+        "import { route } from \"@edgecap/contract\"; local/forged route factories are rejected");
+    }
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+      const binding = this.modules.get(file)?.imports.get(node.expression.text);
+      if (binding?.kind === "local-namespace") {
+        const resolved = this.resolveExport(binding.file, node.name.text, stack, { file, node });
+        if (resolved === FAIL) return FAIL;
+        if ("fn" in resolved) {
+          return this.diag("EC003", file, node,
+            `"${node.name.text}" is a function, not a route descriptor`,
+            "register route(...) descriptors only");
+        }
+        return this.resolveRouteElement(resolved.expr, resolved.file, stack);
+      }
+    }
+    return this.diag("EC003", file, node,
+      "route registration must be a route(...) call or an identifier referencing one",
+      "register routes statically in the defineApp routes array; loops/conditionals/maps are dynamic registration");
+  }
+
+  /**
+   * Static-fidelity guard: every reachable contract module must be
+   * side-effect-free at top level. A const routes array mutated after
+   * declaration, a top-level push/call/loop, or a defineApp in an
+   * imported module would make the manifest describe a different app
+   * than the one that registers at runtime.
+   */
+
+  /**
+   * Traverse the complete static runtime import/re-export graph from
+   * the entry, including bindings the manifest never dereferences:
+   * ESM evaluates those modules too, so an unused import or barrel
+   * re-export with top-level side effects must enter validation.
+   * Type-only imports/exports are erased at runtime and excluded.
+   * Unresolved relative specifiers fail closed (EC009).
+   */
+  private loadImportGraph(entry: string): void {
+    const queue = [entry];
+    const visited = new Set<string>();
+    while (queue.length > 0) {
+      const file = queue.shift()!;
+      if (visited.has(file)) continue;
+      visited.add(file);
+      const mod = this.module(file);
+      if (!mod) continue;
+      for (const stmt of mod.source.statements) {
+        let specifier: string | undefined;
+        if (ts.isImportDeclaration(stmt)) {
+          const clause = stmt.importClause;
+          const typeOnly = clause?.isTypeOnly === true ||
+            (clause !== undefined && !clause.name &&
+              clause.namedBindings !== undefined && ts.isNamedImports(clause.namedBindings) &&
+              clause.namedBindings.elements.length > 0 &&
+              clause.namedBindings.elements.every((element) => element.isTypeOnly));
+          if (typeOnly) continue;
+          specifier = ts.isStringLiteral(stmt.moduleSpecifier)
+            ? stmt.moduleSpecifier.text : undefined;
+        } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier) {
+          if (stmt.isTypeOnly) continue;
+          specifier = ts.isStringLiteral(stmt.moduleSpecifier)
+            ? stmt.moduleSpecifier.text : undefined;
+        } else {
+          continue;
+        }
+        if (specifier === undefined || !specifier.startsWith(".")) continue;
+        const target = resolveRelative(file, specifier, this.files);
+        if (target === null) {
+          this.diag("EC009", file, stmt,
+            `relative import ${JSON.stringify(specifier)} does not resolve inside the provided sources`,
+            "include the module in files and keep imports inside the app root");
+          continue;
+        }
+        if (!visited.has(target)) queue.push(target);
+      }
+    }
+  }
+
+  private validateReachableModules(entry: string): void {
+    for (const mod of this.modules.values()) {
+      for (const stmt of mod.source.statements) {
+        if (ts.isImportDeclaration(stmt)) {
+          if (!stmt.importClause) {
+            this.diag("EC003", mod.file, stmt,
+              "side-effect import in a reachable contract module",
+              "remove the side-effect import; contract modules must be pure declarations");
+          }
+          continue;
+        }
+        if (ts.isFunctionDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) ||
+            ts.isTypeAliasDeclaration(stmt) || ts.isExportDeclaration(stmt)) {
+          continue;
+        }
+        if (ts.isVariableStatement(stmt)) {
+          if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) {
+            this.diag("EC003", mod.file, stmt,
+              "top-level let/var in a reachable contract module (mutable registration state)",
+              "use const declarations only in contract modules");
+            continue;
+          }
+          for (const decl of stmt.declarationList.declarations) {
+            if (decl.initializer) this.validateStaticInitializer(decl.initializer, mod.file, entry);
+          }
+          continue;
+        }
+        if (ts.isExportAssignment(stmt)) {
+          this.validateStaticInitializer(stmt.expression, mod.file, entry);
+          continue;
+        }
+        this.diag("EC003", mod.file, stmt,
+          `top-level ${ts.SyntaxKind[stmt.kind]} in a reachable contract module (side effect / dynamic registration)`,
+          "contract modules may only import, declare consts/functions/types, and export; move side effects into handlers");
+      }
+    }
+  }
+
+  private validateStaticInitializer(node: ts.Node, file: string, entry: string): void {
+    const walk = (current: ts.Node): void => {
+      if (ts.isArrowFunction(current) || ts.isFunctionExpression(current) ||
+          ts.isFunctionDeclaration(current) || ts.isMethodDeclaration(current)) {
+        return;
+      }
+      if (ts.isCallExpression(current)) {
+        const callee = this.contractCallee(current, file);
+        const schemaKind = this.schemaKindOf(current, file) ??
+          this.namespaceSchemaKindOf(current, file);
+        if (callee === "defineApp" && file !== entry) {
+          this.diag("EC003", file, current,
+            "defineApp(...) in an imported module (only the entry registers the app)",
+            "register the single app in the entry module");
+        } else if (callee === null && schemaKind === null) {
+          this.diag("EC003", file, current,
+            "top-level call in a reachable contract module (possible mutation of static contract state)",
+            "top-level initializers may only call route/s/defineApp from @edgecap/contract; move other calls into handlers");
+        }
+      }
+      if (ts.isTaggedTemplateExpression(current)) {
+        const tag = current.tag;
+        const binding = ts.isIdentifier(tag)
+          ? this.modules.get(file)?.imports.get(tag.text)
+          : undefined;
+        if (!(binding?.kind === "contract" && binding.name === "sql")) {
+          this.diag("EC003", file, current,
+            "top-level tagged template in a reachable contract module",
+            "only the contract sql tag is allowed at top level");
+        }
+      }
+      if (ts.isBinaryExpression(current) &&
+          current.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          current.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+        this.diag("EC003", file, current,
+          "top-level assignment/mutation in a reachable contract module",
+          "contract state is immutable const declarations; never mutate routes/schemas after declaration");
+      }
+      if ((ts.isPrefixUnaryExpression(current) || ts.isPostfixUnaryExpression(current)) &&
+          (current.operator === ts.SyntaxKind.PlusPlusToken ||
+           current.operator === ts.SyntaxKind.MinusMinusToken)) {
+        this.diag("EC003", file, current,
+          "top-level update expression in a reachable contract module",
+          "contract state is immutable const declarations");
+      }
+      if (ts.isDeleteExpression(current) || ts.isAwaitExpression(current) ||
+          ts.isYieldExpression(current) || ts.isNewExpression(current) ||
+          ts.isClassExpression(current)) {
+        this.diag("EC003", file, current,
+          `top-level ${ts.SyntaxKind[current.kind]} in a reachable contract module`,
+          "top-level initializers must be static contract declarations");
+      }
+      current.forEachChild(walk);
+    };
+    walk(node);
+  }
+
+  extract(entry: string): ExtractResult {
+    const entryMod = this.load(entry);
+    if (!entryMod || this.diagnostics.length > 0) return this.finish(null);
+
+    // Exactly one defineApp call, as a direct top-level initializer or
+    // export. Conditional/loop/function-wrapped registration would make
+    // the manifest claim an app that may never register at runtime.
+    const defineAppCalls: ts.CallExpression[] = [];
+    const directCalls = new Set<ts.Node>();
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && this.contractCallee(node, entry) === "defineApp") {
+        defineAppCalls.push(node);
+      }
+      node.forEachChild(visit);
+    };
+    for (const stmt of entryMod.source.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (decl.initializer && ts.isCallExpression(decl.initializer) &&
+              this.contractCallee(decl.initializer, entry) === "defineApp") {
+            directCalls.add(decl.initializer);
+          }
+        }
+      } else if (ts.isExportAssignment(stmt) && ts.isCallExpression(stmt.expression) &&
+          this.contractCallee(stmt.expression, entry) === "defineApp") {
+        directCalls.add(stmt.expression);
+      }
+      visit(stmt);
+    }
+    if (defineAppCalls.length !== 1) {
+      this.diag("EC003", entry, entryMod.source,
+        `entry module must contain exactly one defineApp(...) call, found ${defineAppCalls.length}`,
+        "export a single defineApp({ routes: [...] }) from the entry module");
+      return this.finish(null);
+    }
+    const call = defineAppCalls[0]!;
+    if (!directCalls.has(call)) {
+      this.diag("EC003", entry, call,
+        "defineApp(...) must be a direct top-level initializer/export, not conditional, loop, or function-wrapped registration",
+        "write export default defineApp({ routes: [...] }) or const app = defineApp({ routes: [...] }) at the top level");
+      return this.finish(null);
+    }
+    if (call.arguments.length !== 1) {
+      this.diag("EC003", entry, call, "defineApp(...) expects exactly one config object",
+        "call defineApp({ routes: [...] })");
+      return this.finish(null);
+    }
+    const stack = new Set<string>();
+    const configDeref = this.deref(call.arguments[0]!, entry, stack);
+    if (configDeref === FAIL) return this.finish(null);
+    if (!ts.isObjectLiteralExpression(configDeref.expr)) {
+      this.diag("EC003", configDeref.file, configDeref.expr,
+        "defineApp config must be a static object literal",
+        "call defineApp({ routes: [...] }) inline or via a const object literal");
+      return this.finish(null);
+    }
+    const configProps = this.objectProps(configDeref.expr, configDeref.file);
+    if (configProps === FAIL) return this.finish(null);
+    for (const key of configProps.keys()) {
+      if (key !== "routes") {
+        this.diag("EC003", configDeref.file, configDeref.expr,
+          `unknown defineApp field "${key}"`, "defineApp accepts exactly { routes }");
+        return this.finish(null);
+      }
+    }
+    const routesNode = configProps.get("routes");
+    if (!routesNode) {
+      this.diag("EC003", configDeref.file, configDeref.expr,
+        "defineApp config is missing routes", "call defineApp({ routes: [...] })");
+      return this.finish(null);
+    }
+    const routesDeref = this.deref(routesNode, configDeref.file, stack);
+    if (routesDeref === FAIL) return this.finish(null);
+    if (!ts.isArrayLiteralExpression(routesDeref.expr)) {
+      this.diag("EC003", routesDeref.file, routesDeref.expr,
+        "defineApp routes must be a static array literal",
+        "list routes explicitly: routes: [listItems, createItem, …]");
+      return this.finish(null);
+    }
+    if (routesDeref.expr.elements.length === 0) {
+      this.diag("EC003", routesDeref.file, routesDeref.expr,
+        "defineApp requires at least one route", "register at least one route(...)");
+      return this.finish(null);
+    }
+
+    const parsed: { route: ManifestRoute; node: ts.Node; file: string }[] = [];
+    for (const element of routesDeref.expr.elements) {
+      const result = this.resolveRouteElement(element, routesDeref.file, new Set());
+      if (result !== FAIL) parsed.push(result);
+    }
+    this.loadImportGraph(entry);
+    this.validateReachableModules(entry);
+    if (this.diagnostics.length > 0) return this.finish(null);
+
+    // Duplicate + param-shape conflicts.
+    const seenExact = new Map<string, { node: ts.Node; file: string }>();
+    const seenShape = new Map<string, { route: ManifestRoute; node: ts.Node; file: string }>();
+    for (const entryRoute of parsed) {
+      const { route } = entryRoute;
+      const exactKey = `${route.method} ${route.path}`;
+      if (seenExact.has(exactKey)) {
+        this.diag("EC004", entryRoute.file, entryRoute.node,
+          `duplicate route ${exactKey}`, "remove or rename one of the duplicate routes");
+        continue;
+      }
+      seenExact.set(exactKey, entryRoute);
+      const shape = route.path.split("/")
+        .map((segment) => (segment.startsWith(":") ? ":" : segment)).join("/");
+      const shapeKey = `${route.method} ${shape}`;
+      const prior = seenShape.get(shapeKey);
+      if (prior && prior.route.path !== route.path) {
+        this.diag("EC005", entryRoute.file, entryRoute.node,
+          `param conflict: ${route.method} ${route.path} has the same shape as ${prior.route.path} with different param names`,
+          "use one param name per position, or merge the routes");
+      } else if (!prior) {
+        seenShape.set(shapeKey, entryRoute);
+      }
+    }
+    if (this.diagnostics.length > 0) return this.finish(null);
+
+    const routes = parsed.map((p) => p.route).sort((a, b) =>
+      a.path < b.path ? -1 : a.path > b.path ? 1
+        : a.method < b.method ? -1 : a.method > b.method ? 1 : 0);
+    return this.finish({ version: 1, routes });
+  }
+
+  private finish(manifest: Manifest | null): ExtractResult {
+    const seen = new Set<string>();
+    const diagnostics = this.diagnostics
+      .filter((d) => {
+        const key = `${d.code}|${d.file}|${d.line}|${d.column}|${d.message}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) =>
+        a.file < b.file ? -1 : a.file > b.file ? 1
+          : a.line - b.line || a.column - b.column ||
+            (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
+    if (manifest === null || diagnostics.length > 0) {
+      return { ok: false, diagnostics };
+    }
+    const manifestJson = `${stableStringify(manifest)}\n`;
+    const sha256 = createHash("sha256").update(manifestJson, "utf8").digest("hex");
+    return { ok: true, diagnostics: [], manifest, manifestJson, sha256 };
+  }
+}
+
+/** Canonical JSON: object keys sorted recursively, arrays preserved. */
+export function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+}
+
+/**
+ * Extract the deterministic route manifest from in-memory sources.
+ * Fail-closed: any EC001-EC009 diagnostic means `ok: false` and no
+ * manifest. Shuffling route order, object key order, or the file map
+ * yields byte-identical `manifestJson` and the same `sha256`.
+ */
+/** Strict source-path normalization: no absolute, escaping, or ambiguous keys. */
+function strictNormalizePath(path: string): string | null {
+  if (path.length === 0 || path.startsWith("/") || path.startsWith("\\") ||
+      /^[A-Za-z]:/.test(path) || path.includes("\\")) {
+    return null;
+  }
+  const out: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "") return null;
+    if (part === ".") continue;
+    if (part === "..") {
+      if (out.length === 0) return null;
+      out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return out.length === 0 ? null : out.join("/");
+}
+
+export function extractManifest(input: ExtractInput): ExtractResult {
+  const files = new Map<string, string>();
+  const diagnostics: CompilerDiagnostic[] = [];
+  const reject = (file: string, message: string): void => {
+    diagnostics.push({
+      code: "EC009", severity: "error", file, line: 1, column: 1, message,
+      fix: "key sources by unique posix relative paths inside the app root, e.g. \"src/app.ts\"",
+    });
+  };
+  for (const [path, text] of Object.entries(input.files)) {
+    const normalized = strictNormalizePath(path);
+    if (normalized === null) {
+      reject(path, `source path ${JSON.stringify(path)} is absolute, escaping, or ambiguous`);
+      continue;
+    }
+    if (files.has(normalized)) {
+      reject(normalized,
+        `duplicate source path after normalization: ${JSON.stringify(path)} collides with an earlier key for "${normalized}"`);
+      continue;
+    }
+    files.set(normalized, text);
+  }
+  const entry = strictNormalizePath(input.entry);
+  if (entry === null) {
+    reject(input.entry, `entry path ${JSON.stringify(input.entry)} is absolute, escaping, or ambiguous`);
+  }
+  if (diagnostics.length > 0 || entry === null) {
+    return { ok: false, diagnostics };
+  }
+  return new Extractor(files).extract(entry);
+}
