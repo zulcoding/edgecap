@@ -1,7 +1,9 @@
 /**
- * @edgecap/compiler — fail-closed manifest extraction (issue #8).
- * Worker/client emission lands in issue #9; nothing here serves HTTP,
- * executes app code, or touches the network/credentials.
+ * @edgecap/compiler — fail-closed manifest extraction (issue #8) and
+ * deterministic zero-runtime Worker emission (issue #9). Nothing here
+ * serves HTTP, executes app code, or touches the network/credentials;
+ * emission returns source text for the pipeline to write to
+ * `.edge/worker.ts`.
  */
 export const PACKAGE_NAME = "@edgecap/compiler" as const;
 export {
@@ -19,3 +21,9 @@ export {
   type ManifestRoute,
   type ManifestSchema,
 } from "./manifest.js";
+export {
+  EmitError,
+  emitWorker,
+  type EmitOptions,
+  type EmitResult,
+} from "./emit.js";
