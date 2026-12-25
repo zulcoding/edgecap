@@ -291,19 +291,20 @@ export default {
         ...MIGRATIONS,
         {
           name: "0002_tags.sql",
-          sql: "CREATE TABLE tags (id INTEGER PRIMARY KEY); INSERT INTO tags DEFAULT VALUES;",
+          sql: "CREATE TABLE tags (id INTEGER PRIMARY KEY);",
         },
       ],
     });
     expect(result.kind).toBe("schema");
+    // Schema-only hot migration: new table exists, no DML backfill.
     expect(await (await handle.fetch("/api/anything")).json()).toEqual({
-      tags: 1,
+      tags: 0,
       items: 1,
     });
     // Reset after schema reload re-applies current migrations.
     await handle.reset();
     expect(await (await handle.fetch("/api/anything")).json()).toEqual({
-      tags: 1,
+      tags: 0,
       items: 1,
     });
   });
@@ -427,8 +428,6 @@ describe("expand-only migration admission + swap boundary", () => {
       "CREATE UNIQUE INDEX tags_id ON tags(id); CREATE VIEW tag_ids AS SELECT id FROM tags;",
       "ALTER TABLE items ADD COLUMN note TEXT;",
       "ALTER TABLE items ADD COLUMN flag INTEGER NOT NULL DEFAULT 0;",
-      "INSERT INTO tags DEFAULT VALUES;",
-      "INSERT OR IGNORE INTO tags (id) VALUES (1) ON CONFLICT(id) DO NOTHING;",
       "CREATE TABLE notes (body TEXT DEFAULT 'DROP TABLE items; DELETE'); -- DROP TABLE items",
     ]) {
       expect(() => assertExpandOnlyMigration(mig(sql)), sql).not.toThrow();
@@ -441,6 +440,10 @@ describe("expand-only migration admission + swap boundary", () => {
       "DELETE FROM items;",
       "UPDATE items SET name = 'x';",
       "REPLACE INTO items (id, name) VALUES (1, 'x');",
+      "INSERT INTO items (id, name) VALUES (1, 'x');",
+      "INSERT INTO tags DEFAULT VALUES;",
+      "INSERT OR IGNORE INTO tags (id) VALUES (1) ON CONFLICT(id) DO NOTHING;",
+      "CREATE TABLE copy AS SELECT * FROM items;",
       "INSERT OR REPLACE INTO items (id, name) VALUES (1, 'x');",
       "INSERT INTO items (id, name) VALUES (1, 'x') ON CONFLICT(id) DO UPDATE SET name = 'y';",
       "ALTER TABLE items DROP COLUMN name;",
@@ -544,6 +547,66 @@ describe("expand-only migration admission + swap boundary", () => {
       label: "v2",
       n: 2,
     });
+  });
+
+  it("plain INSERT rejected: ON CONFLICT REPLACE policy / INSERT trigger cannot eat rows", { timeout: 30_000 }, async () => {
+    // Existing schema where a plain duplicate INSERT would REPLACE
+    // the pre-existing row, plus a trigger that deletes on INSERT
+    // into another table. Hot migration INSERT + invalid script
+    // must leave exact previous rows and last-good serving.
+    stateDir = await mkdtemp(join(tmpdir(), "edgecap-watch-"));
+    dev = await createDev({
+      script: worker("v1"),
+      stateDir,
+      migrations: [
+        {
+          name: "0001_init.sql",
+          sql:
+            "CREATE TABLE items (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, name TEXT NOT NULL);" +
+            "CREATE TABLE audit (id INTEGER PRIMARY KEY);" +
+            "CREATE TRIGGER audit_wipe AFTER INSERT ON audit " +
+            "BEGIN DELETE FROM items; END;",
+        },
+      ],
+      seedSql: "INSERT INTO items (id, name) VALUES (1, 'seed');",
+    });
+    const handle = dev;
+    const rows = async () =>
+      (
+        await handle.db
+          .prepare("SELECT id, name FROM items ORDER BY id")
+          .all()
+      ).results;
+    expect(await rows()).toEqual([{ id: 1, name: "seed" }]);
+
+    for (const sql of [
+      // Duplicate PK: REPLACE policy would overwrite 'seed'.
+      "INSERT INTO items (id, name) VALUES (1, 'overwritten');",
+      // Trigger target: INSERT would delete every items row.
+      "INSERT INTO audit (id) VALUES (1);",
+    ]) {
+      await expect(
+        handle.reload("export default { async fetch( { broken", {
+          migrations: [
+            {
+              name: "0001_init.sql",
+              sql:
+                "CREATE TABLE items (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, name TEXT NOT NULL);" +
+                "CREATE TABLE audit (id INTEGER PRIMARY KEY);" +
+                "CREATE TRIGGER audit_wipe AFTER INSERT ON audit " +
+                "BEGIN DELETE FROM items; END;",
+            },
+            { name: "0002_backfill.sql", sql },
+          ],
+        }),
+        sql,
+      ).rejects.toThrow(/0002_backfill\.sql.*INSERT.*schema-only/s);
+      expect(await rows()).toEqual([{ id: 1, name: "seed" }]);
+      expect(await (await handle.fetch("/api/count")).json()).toEqual({
+        label: "v1",
+        n: 1,
+      });
+    }
   });
 });
 

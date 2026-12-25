@@ -458,7 +458,7 @@ function sqlForClassification(statement: string): string {
 
 const EXPAND_ONLY_ALLOWED =
   "allowed: CREATE TABLE/INDEX/VIEW, ALTER TABLE ... ADD COLUMN " +
-  "(nullable, or NOT NULL with DEFAULT), plain INSERT (additive rows)";
+  "(nullable, or NOT NULL with DEFAULT) — schema-only DDL, no DML";
 
 /**
  * Expand-only admission for a migration that would run against a
@@ -469,7 +469,13 @@ const EXPAND_ONLY_ALLOWED =
  * rejected before any migration write. Fail closed: unknown
  * statement heads, triggers (bodies can mutate/delete on future
  * writes), CTE-fronted writes, PRAGMA/ATTACH/VACUUM, and references
- * to reserved `_edgecap_`/`sqlite_` objects are all refused.
+ * to reserved `_edgecap_`/`sqlite_` objects are all refused. INSERT
+ * is refused too, even plain INSERT: an existing UNIQUE/PK
+ * ON CONFLICT REPLACE policy or an INSERT trigger on the target can
+ * replace/mutate/delete pre-existing rows, and a later script-swap
+ * failure cannot undo that. Hot migrations are schema-only additive
+ * DDL; data backfill belongs in an explicit separate step (seed on
+ * fresh/reset, or a snapshot-backed operation), never a save.
  * Destructive schema changes remain possible only through an
  * explicit reset() of the local DB, never as a side effect of a save.
  */
@@ -498,7 +504,16 @@ export function assertExpandOnlyMigration(migration: Migration): void {
     switch (head) {
       case "CREATE": {
         const kind = words[1] === "UNIQUE" ? words[2] : words[1];
-        if (kind === "TABLE" && words[1] !== "UNIQUE") return;
+        if (kind === "TABLE" && words[1] !== "UNIQUE") {
+          if (
+            /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[A-Z_][A-Z0-9_]*(?:\s*\.\s*[A-Z_][A-Z0-9_]*)?\s+AS\s+/.test(
+              normalized,
+            )
+          ) {
+            reject("CREATE TABLE ... AS SELECT copies data; hot migrations are schema-only DDL, backfill separately");
+          }
+          return;
+        }
         if (kind === "INDEX" || kind === "VIEW") return;
         reject(
           kind === "TRIGGER"
@@ -523,16 +538,18 @@ export function assertExpandOnlyMigration(migration: Migration): void {
         }
         return;
       }
-      case "INSERT": {
-        if (has("OR", "REPLACE")) reject("INSERT OR REPLACE overwrites existing rows");
-        if (!/^\s*INSERT\s+(?:OR\s+(?:IGNORE|ABORT|FAIL|ROLLBACK)\s+)?INTO\s+/.test(normalized)) {
-          reject("only plain INSERT INTO (additive rows) is expand-only");
-        }
-        if (has("ON", "CONFLICT") && !has("DO", "NOTHING")) {
-          reject("INSERT ... ON CONFLICT DO UPDATE overwrites existing rows");
-        }
-        return;
-      }
+      case "INSERT":
+        // Even plain INSERT is not provably additive against an
+        // existing DB: a UNIQUE/PK ON CONFLICT REPLACE policy or an
+        // INSERT trigger on the target can replace/mutate/delete
+        // pre-existing rows before the new script is proven.
+        reject(
+          "INSERT (data-mutating DML) is not schema-only expand DDL: " +
+            "an existing ON CONFLICT REPLACE policy or INSERT trigger " +
+            "can replace/delete pre-existing rows; backfill via an " +
+            "explicit separate/snapshot step, not a hot migration",
+        );
+        break;
       case "DROP":
       case "DELETE":
       case "UPDATE":
@@ -540,7 +557,7 @@ export function assertExpandOnlyMigration(migration: Migration): void {
         reject(`${head} destroys or overwrites existing local data`);
         break;
       case "WITH":
-        reject("CTE-fronted statements can hide UPDATE/DELETE; use plain INSERT ... SELECT for additive backfill");
+        reject("CTE-fronted statements can hide UPDATE/DELETE/INSERT; hot migrations are schema-only DDL, backfill separately");
         break;
       default:
         reject(`${head} is not a provably expand-only migration statement`);

@@ -141,11 +141,14 @@ migrations.
 Migrations applied to existing local data (hot-swap, or reopen with a
 new migration) must pass expand-only admission before any migration
 write: `CREATE TABLE/INDEX/VIEW`, `ALTER TABLE ... ADD COLUMN`
-(nullable or `NOT NULL` with `DEFAULT`), and plain additive `INSERT`
-are allowed; `DROP`/`DELETE`/`UPDATE`/destructive `ALTER`/triggers/
+(nullable or `NOT NULL` with `DEFAULT`) are allowed — schema-only
+additive DDL, no DML. `DROP`/`DELETE`/`UPDATE`/`INSERT` (even plain:
+an existing `ON CONFLICT REPLACE` policy or INSERT trigger can
+replace/delete pre-existing rows)/destructive `ALTER`/triggers/
 unknown statements are rejected with diagnostics, because restoring
-the old script cannot restore deleted rows. Destructive schema
-changes require an explicit `reset()` of the local DB.
+the old script cannot restore deleted rows. Data backfill is an
+explicit separate/snapshot step; destructive schema changes require
+an explicit `reset()` of the local DB.
 
 `dev.watch({ paths, build })` debounces filesystem changes (ignoring
 `node_modules`/`.git`/state dirs), runs the injected `build` callback
