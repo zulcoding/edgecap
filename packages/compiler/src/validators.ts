@@ -226,12 +226,12 @@ class Codegen {
     const key = `${mode}:${stableStringify(schema).trim()}`;
     const existing = this.nodes.get(key);
     if (existing) return existing;
-    const name = `v${this.nodes.size}`;
+    const name = `__edgecap_validators_v${this.nodes.size}`;
     // Register before recursing so shared subtrees dedupe; schema
     // trees are finite (depth-checked), so no cycle can form.
     this.nodes.set(key, name);
     const body = this.body(schema, mode);
-    this.functions.push(`function ${name}(v: unknown, p: string, d: Diag): unknown {\n${body}\n}`);
+    this.functions.push(`function ${name}(v: unknown, p: string, d: __edgecap_validators_Diag): unknown {\n${body}\n}`);
     return name;
   }
 
@@ -241,12 +241,12 @@ class Codegen {
     const lines: string[] = [];
     if (schema.min !== undefined) {
       lines.push(
-        `  if (${expr} < ${schema.min}) return fail(d, "EC_VAL_TOO_SMALL", p, ` +
+        `  if (${expr} < ${schema.min}) return __edgecap_validators_fail(d, "EC_VAL_TOO_SMALL", p, ` +
         `${q(`${label} must be at least ${schema.min}${unit}`)}, ${q(`send ${label} >= ${schema.min}${unit}`)});`);
     }
     if (schema.max !== undefined) {
       lines.push(
-        `  if (${expr} > ${schema.max}) return fail(d, "EC_VAL_TOO_LARGE", p, ` +
+        `  if (${expr} > ${schema.max}) return __edgecap_validators_fail(d, "EC_VAL_TOO_LARGE", p, ` +
         `${q(`${label} must be at most ${schema.max}${unit}`)}, ${q(`send ${label} <= ${schema.max}${unit}`)});`);
     }
     return lines;
@@ -256,7 +256,7 @@ class Codegen {
     switch (schema.kind) {
       case "str": {
         const lines = [
-          `  if (typeof v !== "string") return fail(d, "EC_VAL_TYPE", p, "expected a string", "send a JSON string");`,
+          `  if (typeof v !== "string") return __edgecap_validators_fail(d, "EC_VAL_TYPE", p, "expected a string", "send a JSON string");`,
           `  const n = [...v].length;`,
           ...this.rangeCheck(schema, "n", "string length", " characters"),
           `  return v;`,
@@ -268,18 +268,18 @@ class Codegen {
         if (mode === "string") {
           lines.push(
             `  if (typeof v !== "string" || !/^-?(0|[1-9][0-9]*)$/.test(v)) ` +
-            `return fail(d, "EC_VAL_FORMAT", p, "expected a base-10 integer string", "send an integer like \\"42\\" without decimals or exponent");`,
+            `return __edgecap_validators_fail(d, "EC_VAL_FORMAT", p, "expected a base-10 integer string", "send an integer like \\"42\\" without decimals or exponent");`,
             `  const n = Number(v);`,
           );
         } else {
           lines.push(
             `  if (typeof v !== "number" || !Number.isSafeInteger(v)) ` +
-            `return fail(d, "EC_VAL_TYPE", p, "expected an integer", "send a JSON integer within safe range");`,
+            `return __edgecap_validators_fail(d, "EC_VAL_TYPE", p, "expected an integer", "send a JSON integer within safe range");`,
             `  const n = v;`,
           );
         }
         lines.push(
-          `  if (!Number.isSafeInteger(n)) return fail(d, "EC_VAL_RANGE", p, "integer outside safe range", "send a smaller integer");`,
+          `  if (!Number.isSafeInteger(n)) return __edgecap_validators_fail(d, "EC_VAL_RANGE", p, "integer outside safe range", "send a smaller integer");`,
           ...this.rangeCheck(schema, "n", "integer", ""),
           `  return n;`,
         );
@@ -290,17 +290,17 @@ class Codegen {
         if (mode === "string") {
           lines.push(
             `  if (typeof v !== "string" || !/^-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(v)) ` +
-            `return fail(d, "EC_VAL_FORMAT", p, "expected a decimal number string", "send a finite decimal like \\"1.5\\"; NaN and Infinity are rejected");`,
+            `return __edgecap_validators_fail(d, "EC_VAL_FORMAT", p, "expected a decimal number string", "send a finite decimal like \\"1.5\\"; NaN and Infinity are rejected");`,
             `  const n = Number(v);`,
           );
         } else {
           lines.push(
-            `  if (typeof v !== "number") return fail(d, "EC_VAL_TYPE", p, "expected a number", "send a JSON number");`,
+            `  if (typeof v !== "number") return __edgecap_validators_fail(d, "EC_VAL_TYPE", p, "expected a number", "send a JSON number");`,
             `  const n = v;`,
           );
         }
         lines.push(
-          `  if (!Number.isFinite(n)) return fail(d, "EC_VAL_RANGE", p, "number must be finite", "send a finite number; NaN and Infinity are rejected");`,
+          `  if (!Number.isFinite(n)) return __edgecap_validators_fail(d, "EC_VAL_RANGE", p, "number must be finite", "send a finite number; NaN and Infinity are rejected");`,
           ...this.rangeCheck(schema, "n", "number", ""),
           `  return n;`,
         );
@@ -311,11 +311,11 @@ class Codegen {
           return [
             `  if (v === "true") return true;`,
             `  if (v === "false") return false;`,
-            `  return fail(d, "EC_VAL_FORMAT", p, "expected \\"true\\" or \\"false\\"", "send true or false as the query/param value");`,
+            `  return __edgecap_validators_fail(d, "EC_VAL_FORMAT", p, "expected \\"true\\" or \\"false\\"", "send true or false as the query/param value");`,
           ].join("\n");
         }
         return [
-          `  if (typeof v !== "boolean") return fail(d, "EC_VAL_TYPE", p, "expected a boolean", "send true or false without quotes");`,
+          `  if (typeof v !== "boolean") return __edgecap_validators_fail(d, "EC_VAL_TYPE", p, "expected a boolean", "send true or false without quotes");`,
           `  return v;`,
         ].join("\n");
       }
@@ -323,7 +323,7 @@ class Codegen {
         const values = schema.values as string[];
         return [
           `  const allowed = new Set(${q(values)});`,
-          `  if (typeof v !== "string" || !allowed.has(v)) return fail(d, "EC_VAL_ENUM", p, ` +
+          `  if (typeof v !== "string" || !allowed.has(v)) return __edgecap_validators_fail(d, "EC_VAL_ENUM", p, ` +
             `${q(`expected one of: ${values.join(", ")}`)}, ${q(`send one of: ${values.join(", ")}`)});`,
           `  return v;`,
         ].join("\n");
@@ -331,27 +331,27 @@ class Codegen {
       case "arr": {
         const itemFn = this.fn(schema.item as ManifestSchema, mode);
         return [
-          `  if (!Array.isArray(v)) return fail(d, "EC_VAL_TYPE", p, "expected an array", "send a JSON array");`,
+          `  if (!Array.isArray(v)) return __edgecap_validators_fail(d, "EC_VAL_TYPE", p, "expected an array", "send a JSON array");`,
           ...this.rangeCheck(schema, "v.length", "array length", " items"),
           `  const out: unknown[] = [];`,
           `  let bad = false;`,
           `  for (let i = 0; i < v.length; i++) {`,
           `    const item = ${itemFn}(v[i], p + "[" + i + "]", d);`,
-          `    if (item === FAIL) bad = true; else out.push(item);`,
+          `    if (item === __edgecap_validators_FAIL) bad = true; else out.push(item);`,
           `  }`,
-          `  return bad ? FAIL : out;`,
+          `  return bad ? __edgecap_validators_FAIL : out;`,
         ].join("\n");
       }
       case "obj": {
         const shape = schema.shape as Record<string, ManifestSchema>;
         const keys = Object.keys(shape).sort();
         const lines = [
-          `  if (!isPlainObject(v)) return fail(d, "EC_VAL_TYPE", p, "expected an object", "send a JSON object");`,
+          `  if (!__edgecap_validators_isPlainObject(v)) return __edgecap_validators_fail(d, "EC_VAL_TYPE", p, "expected an object", "send a JSON object");`,
           `  const allowed = new Set(${q(keys)});`,
           `  let bad = false;`,
           `  for (const key of Object.keys(v)) {`,
           `    if (!allowed.has(key)) {`,
-          `      fail(d, "EC_VAL_UNKNOWN_KEY", p + "." + key, "unknown key \\"" + key + "\\"", ${q(`remove the key; allowed keys: ${keys.join(", ") || "(none)"}`)});`,
+          `      __edgecap_validators_fail(d, "EC_VAL_UNKNOWN_KEY", p + "." + key, "unknown key \\"" + key + "\\"", ${q(`remove the key; allowed keys: ${keys.join(", ") || "(none)"}`)});`,
           `      bad = true;`,
           `    }`,
           `  }`,
@@ -363,24 +363,24 @@ class Codegen {
           const path = `p + ${q(`.${key}`)}`;
           if (field.kind === "opt") {
             lines.push(
-              `  if (has(v, ${q(key)}) && v[${q(key)}] !== undefined && v[${q(key)}] !== null) {`,
+              `  if (__edgecap_validators_has(v, ${q(key)}) && v[${q(key)}] !== undefined && v[${q(key)}] !== null) {`,
               `    const field = ${fieldFn}(v[${q(key)}], ${path}, d);`,
-              `    if (field === FAIL) bad = true; else if (field !== undefined) out[${q(key)}] = field;`,
+              `    if (field === __edgecap_validators_FAIL) bad = true; else if (field !== undefined) out[${q(key)}] = field;`,
               `  }`,
             );
           } else {
             lines.push(
-              `  if (!has(v, ${q(key)}) || v[${q(key)}] === undefined) {`,
-              `    fail(d, "EC_VAL_REQUIRED", ${path}, ${q(`missing required key "${key}"`)}, ${q(`include "${key}" in the object`)});`,
+              `  if (!__edgecap_validators_has(v, ${q(key)}) || v[${q(key)}] === undefined) {`,
+              `    __edgecap_validators_fail(d, "EC_VAL_REQUIRED", ${path}, ${q(`missing required key "${key}"`)}, ${q(`include "${key}" in the object`)});`,
               `    bad = true;`,
               `  } else {`,
               `    const field = ${fieldFn}(v[${q(key)}], ${path}, d);`,
-              `    if (field === FAIL) bad = true; else out[${q(key)}] = field;`,
+              `    if (field === __edgecap_validators_FAIL) bad = true; else out[${q(key)}] = field;`,
               `  }`,
             );
           }
         }
-        lines.push(`  return bad ? FAIL : out;`);
+        lines.push(`  return bad ? __edgecap_validators_FAIL : out;`);
         return lines.join("\n");
       }
       case "opt": {
@@ -393,50 +393,50 @@ class Codegen {
       case "file": {
         const types = [...(schema.types as string[])].sort();
         return [
-          `  if (!isPlainObject(v)) return fail(d, "EC_VAL_TYPE", p, "expected a file object { name, type, data }", "send { name, type, data } with base64 data");`,
+          `  if (!__edgecap_validators_isPlainObject(v)) return __edgecap_validators_fail(d, "EC_VAL_TYPE", p, "expected a file object { name, type, data }", "send { name, type, data } with base64 data");`,
           `  let bad = false;`,
           `  for (const key of Object.keys(v)) {`,
           `    if (key !== "name" && key !== "type" && key !== "data") {`,
-          `      fail(d, "EC_VAL_UNKNOWN_KEY", p + "." + key, "unknown file key \\"" + key + "\\"", "file objects carry exactly name, type, data");`,
+          `      __edgecap_validators_fail(d, "EC_VAL_UNKNOWN_KEY", p + "." + key, "unknown file key \\"" + key + "\\"", "file objects carry exactly name, type, data");`,
           `      bad = true;`,
           `    }`,
           `  }`,
           `  const name = v["name"];`,
           `  if (typeof name !== "string" || name.length < 1 || name.length > 255 || /[\\u0000-\\u001f\\u007f/\\\\]/.test(name)) {`,
-          `    fail(d, "EC_VAL_FILE_NAME", p + ".name", "file name must be 1..255 chars without path separators or controls", "send a bare file name like \\"photo.jpg\\"");`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FILE_NAME", p + ".name", "file name must be 1..255 chars without path separators or controls", "send a bare file name like \\"photo.jpg\\"");`,
           `    bad = true;`,
           `  }`,
           `  const type = v["type"];`,
           `  const allowedTypes = new Set(${q(types)});`,
           `  if (typeof type !== "string" || !allowedTypes.has(type)) {`,
-          `    fail(d, "EC_VAL_FILE_TYPE", p + ".type", ${q(`expected one of: ${types.join(", ")}`)}, ${q(`send an image of type: ${types.join(", ")}`)});`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FILE_TYPE", p + ".type", ${q(`expected one of: ${types.join(", ")}`)}, ${q(`send an image of type: ${types.join(", ")}`)});`,
           `    bad = true;`,
           `  }`,
           `  const data = v["data"];`,
           `  if (typeof data !== "string") {`,
-          `    fail(d, "EC_VAL_TYPE", p + ".data", "expected canonical base64 string", "base64-encode the file bytes");`,
-          `    return FAIL;`,
+          `    __edgecap_validators_fail(d, "EC_VAL_TYPE", p + ".data", "expected canonical base64 string", "base64-encode the file bytes");`,
+          `    return __edgecap_validators_FAIL;`,
           `  }`,
           // Canonical base64 length ceiling checked before decoding so
           // an oversize payload never allocates the decoded buffer.
           `  const maxEncoded = ${4 * Math.ceil((schema.max as number) / 3)};`,
           `  if (data.length > maxEncoded) {`,
-          `    fail(d, "EC_VAL_FILE_SIZE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
-          `    return FAIL;`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
+          `    return __edgecap_validators_FAIL;`,
           `  }`,
-          `  const bytes = decodeBase64(data);`,
+          `  const bytes = __edgecap_validators_decodeBase64(data);`,
           `  if (bytes === null) {`,
-          `    fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
-          `    return FAIL;`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
+          `    return __edgecap_validators_FAIL;`,
           `  }`,
           `  if (bytes.length < 1 || bytes.length > ${schema.max}) {`,
-          `    fail(d, "EC_VAL_FILE_SIZE", p + ".data", ${q(`file must be 1..${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", ${q(`file must be 1..${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
           `    bad = true;`,
-          `  } else if (!bad && !magicMatches(type as string, bytes)) {`,
-          `    fail(d, "EC_VAL_FILE_MAGIC", p + ".data", "file bytes do not match the declared image type", "send real image bytes matching the declared type; renamed or polyglot files are rejected");`,
+          `  } else if (!bad && !__edgecap_validators_magicMatches(type as string, bytes)) {`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FILE_MAGIC", p + ".data", "file bytes do not match the declared image type", "send real image bytes matching the declared type; renamed or polyglot files are rejected");`,
           `    bad = true;`,
           `  }`,
-          `  if (bad) return FAIL;`,
+          `  if (bad) return __edgecap_validators_FAIL;`,
           `  return { name, type, size: bytes.length, bytes };`,
         ].join("\n");
       }
@@ -459,14 +459,18 @@ class Codegen {
       routeEntries.push(`  ${q(key)}: { ${sections.join(", ")} },`);
     }
     return GENERATED_HEAD + this.functions.join("\n\n") + "\n\n" +
-      "const ROUTES: Record<string, RouteValidators> = {\n" +
+      "const __edgecap_validators_ROUTES: Record<string, __edgecap_validators_RouteValidators> = {\n" +
       routeEntries.join("\n") + "\n};\n" + GENERATED_TAIL;
   }
 }
 
 const GENERATED_HEAD = `// Generated by @edgecap/compiler (issue #10). Do not edit.
-// Inline compiled validators: zero runtime dependencies. Failures
-// carry structured diagnostics for AI repair loops.
+// Inline compiled validators: zero runtime dependencies. Internal
+// top-level identifiers are __edgecap_validators_-prefixed
+// (worker uses __edgecap_worker_) so this module can
+// be concatenated with the generated worker into one file without
+// namespace collisions; validateInput stays the public export.
+// Failures carry structured diagnostics for AI repair loops.
 
 export interface ValidationDiagnostic {
   code: string;
@@ -476,12 +480,12 @@ export interface ValidationDiagnostic {
   suggestedFix: string;
 }
 
-type Diag = Array<Omit<ValidationDiagnostic, "route">>;
-type ValidatorFn = (v: unknown, p: string, d: Diag) => unknown;
-interface RouteValidators {
-  params?: ValidatorFn;
-  query?: ValidatorFn;
-  body?: ValidatorFn;
+type __edgecap_validators_Diag = Array<Omit<ValidationDiagnostic, "route">>;
+type __edgecap_validators_ValidatorFn = (v: unknown, p: string, d: __edgecap_validators_Diag) => unknown;
+interface __edgecap_validators_RouteValidators {
+  params?: __edgecap_validators_ValidatorFn;
+  query?: __edgecap_validators_ValidatorFn;
+  body?: __edgecap_validators_ValidatorFn;
 }
 export interface ValidateMeta {
   hasParams: boolean;
@@ -492,25 +496,25 @@ export type ValidateResult =
   | { ok: true; value: { params: Record<string, unknown>; query: Record<string, unknown>; body: unknown } }
   | { ok: false; code: "validation_failed"; diagnostics: ValidationDiagnostic[] };
 
-const FAIL: unique symbol = Symbol("edgecap.validation.fail");
-const MAX_DIAGNOSTICS = 20;
+const __edgecap_validators_FAIL: unique symbol = Symbol("edgecap.validation.fail");
+const __edgecap_validators_MAX_DIAGNOSTICS = 20;
 
-function fail(d: Diag, code: string, path: string, reason: string, suggestedFix: string): typeof FAIL {
-  if (d.length < MAX_DIAGNOSTICS) d.push({ code, path, reason, suggestedFix });
-  return FAIL;
+function __edgecap_validators_fail(d: __edgecap_validators_Diag, code: string, path: string, reason: string, suggestedFix: string): typeof __edgecap_validators_FAIL {
+  if (d.length < __edgecap_validators_MAX_DIAGNOSTICS) d.push({ code, path, reason, suggestedFix });
+  return __edgecap_validators_FAIL;
 }
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
+function __edgecap_validators_isPlainObject(v: unknown): v is Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v) as unknown;
   return proto === Object.prototype || proto === null;
 }
 
-function has(v: Record<string, unknown>, key: string): boolean {
+function __edgecap_validators_has(v: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(v, key);
 }
 
-function decodeBase64(data: string): Uint8Array | null {
+function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
   if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return null;
   let binary: string;
   try {
@@ -530,23 +534,23 @@ function decodeBase64(data: string): Uint8Array | null {
   return btoa(roundTrip) === data ? bytes : null;
 }
 
-function startsWith(bytes: Uint8Array, prefix: number[]): boolean {
+function __edgecap_validators_startsWith(bytes: Uint8Array, prefix: number[]): boolean {
   return bytes.length >= prefix.length && prefix.every((b, i) => bytes[i] === b);
 }
 
-function magicMatches(type: string, bytes: Uint8Array): boolean {
+function __edgecap_validators_magicMatches(type: string, bytes: Uint8Array): boolean {
   switch (type) {
     case "image/jpeg":
-      return startsWith(bytes, [0xff, 0xd8, 0xff]) &&
+      return __edgecap_validators_startsWith(bytes, [0xff, 0xd8, 0xff]) &&
         bytes.length >= 4 && bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9;
     case "image/png": {
-      if (!startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return false;
+      if (!__edgecap_validators_startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return false;
       const tail = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
       return bytes.length >= 8 + tail.length &&
         tail.every((b, i) => bytes[bytes.length - tail.length + i] === b);
     }
     case "image/webp": {
-      if (bytes.length < 12 || !startsWith(bytes, [0x52, 0x49, 0x46, 0x46])) return false;
+      if (bytes.length < 12 || !__edgecap_validators_startsWith(bytes, [0x52, 0x49, 0x46, 0x46])) return false;
       const riffSize = (bytes[4] as number) | ((bytes[5] as number) << 8) |
         ((bytes[6] as number) << 16) | ((bytes[7] as number) << 24);
       return riffSize === bytes.length - 8 &&
@@ -554,8 +558,8 @@ function magicMatches(type: string, bytes: Uint8Array): boolean {
     }
     case "image/gif":
       return bytes.length >= 7 &&
-        (startsWith(bytes, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
-         startsWith(bytes, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) &&
+        (__edgecap_validators_startsWith(bytes, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
+         __edgecap_validators_startsWith(bytes, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) &&
         bytes[bytes.length - 1] === 0x3b;
     case "image/avif": {
       if (bytes.length < 12) return false;
@@ -579,10 +583,10 @@ export function validateInput(
   input: { params?: unknown; query?: unknown; body?: unknown },
   meta: ValidateMeta,
 ): ValidateResult {
-  const route = ROUTES[routeKey];
-  const diagnostics: Diag = [];
+  const route = __edgecap_validators_ROUTES[routeKey];
+  const diagnostics: __edgecap_validators_Diag = [];
   if (!route) {
-    fail(diagnostics, "EC_VAL_UNKNOWN_ROUTE", "$", "no compiled validator for route \\"" + routeKey + "\\"", "regenerate validators from the current manifest");
+    __edgecap_validators_fail(diagnostics, "EC_VAL_UNKNOWN_ROUTE", "$", "no compiled validator for route \\"" + routeKey + "\\"", "regenerate validators from the current manifest");
   } else {
     const value: { params: Record<string, unknown>; query: Record<string, unknown>; body: unknown } = {
       params: {}, query: {}, body: undefined,
@@ -595,14 +599,14 @@ export function validateInput(
     ] as const;
     for (const [section, fn, declared, raw] of sections) {
       if (fn && !declared) {
-        fail(diagnostics, "EC_VAL_META_MISMATCH", section, "validator compiled for " + section + " but dispatch declared none", "regenerate worker and validators from the same manifest");
+        __edgecap_validators_fail(diagnostics, "EC_VAL_META_MISMATCH", section, "validator compiled for " + section + " but dispatch declared none", "regenerate worker and validators from the same manifest");
         bad = true;
       } else if (!fn && declared) {
-        fail(diagnostics, "EC_VAL_META_MISMATCH", section, "dispatch declared " + section + " schema but no validator was compiled", "regenerate worker and validators from the same manifest");
+        __edgecap_validators_fail(diagnostics, "EC_VAL_META_MISMATCH", section, "dispatch declared " + section + " schema but no validator was compiled", "regenerate worker and validators from the same manifest");
         bad = true;
       } else if (fn) {
         const validated = fn(raw, section, diagnostics);
-        if (validated === FAIL) bad = true;
+        if (validated === __edgecap_validators_FAIL) bad = true;
         else if (section === "body") value.body = validated;
         else value[section] = validated as Record<string, unknown>;
       }
