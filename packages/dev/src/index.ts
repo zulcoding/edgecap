@@ -92,8 +92,13 @@ export interface DevOptions {
   /**
    * Quota proxy/telemetry (default true): wraps env.DB/env.KV/fetch/
    * Cache API in the Worker and records per-request counts, exposed
-   * via handle.quota() and GET /__edgecap/quota. Disable only to run
-   * the user script completely unwrapped.
+   * via handle.quota() and GET /__edgecap/quota. Quota-enabled dispatch
+   * is sequential and tracked ctx.waitUntil() work is awaited before
+   * fetch() returns, so global instrumentation cannot leak across
+   * overlapping requests and background work is not reported as zero.
+   * Disable only to run the user script completely unwrapped; records
+   * are then telemetryPartial and any user-supplied quota header is
+   * neither trusted nor stripped.
    */
   quota?: boolean;
   /**
@@ -736,6 +741,25 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
   const coldMs = performance.now() - t0;
 
   let disposed = false;
+  // Quota instrumentation patches Worker globals per request. Serialize
+  // public dispatch (and DB mutations) while quota is enabled so two
+  // overlapping fetch() calls can never install/restore wrappers in
+  // reverse order and leak a stale request context into the next call.
+  let dispatchQueue: Promise<void> = Promise.resolve();
+  const runExclusive = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (!quotaEnabled) return fn();
+    let release!: () => void;
+    const previous = dispatchQueue;
+    dispatchQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
   return {
     coldMs,
     get db() {
@@ -747,11 +771,11 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
     },
     async fetch(path, init) {
       const url = new URL(path, "http://localhost");
-      const method = (init?.method ?? "GET").toUpperCase();
-      if (url.pathname === "/__edgecap/quota" && method === "GET") {
-        // Diagnostics for the future HUD; not recorded as a request.
+      if (url.pathname === "/__edgecap/quota" && (init?.method ?? "GET").toUpperCase() === "GET") {
         return Response.json(tracker.diagnostics());
       }
+      return runExclusive(async () => {
+      const method = (init?.method ?? "GET").toUpperCase();
       const workerRoutes = options.workerRoutes ?? ["/api/*"];
       const isWorkerRoute = workerRoutes.some((pattern) =>
         pattern.endsWith("/*")
@@ -767,14 +791,23 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
         init as never,
       )) as Response;
       const durationMs = performance.now() - t0;
-      const headerCounts = parseQuotaHeader(
-        response.headers.get(QUOTA_HEADER),
-      );
+      // Only the instrumentation wrapper may produce trusted counts.
+      // With quota disabled the script is unwrapped, so a user-forged
+      // reserved header is ignored for telemetry and left untouched.
+      const headerCounts = quotaEnabled
+        ? parseQuotaHeader(response.headers.get(QUOTA_HEADER))
+        : null;
       // Header presence proves the Worker actually ran (e.g. asset
       // miss falling through); only headerless asset responses are
       // static_free zero-quota.
       const kind = headerCounts ? "worker" : routeKind;
-      const counts = headerCounts ?? emptyCounts();
+      const counts = headerCounts ?? {
+        ...emptyCounts(),
+        // Worker ran (or may have run) without instrumentation, or the
+        // wrapper header was missing/malformed: explicit partial, never
+        // a false exact zero. Static assets stay exact zero.
+        telemetryPartial: kind === "worker",
+      };
       const budget =
         options.quotaBudgets?.[`${method} ${url.pathname}`] ??
         options.quotaBudgets?.[url.pathname];
@@ -787,7 +820,9 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
         counts,
         ...(budget ? { budget } : {}),
       });
-      if (!response.headers.has(QUOTA_HEADER)) return response;
+      if (!quotaEnabled || !response.headers.has(QUOTA_HEADER)) {
+        return response;
+      }
       const headers = new Headers(response.headers);
       headers.delete(QUOTA_HEADER);
       return new Response(response.body, {
@@ -795,8 +830,10 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
         statusText: response.statusText,
         headers,
       });
+      });
     },
     async reset() {
+      return runExclusive(async () => {
       // In-place DB reset: drop every local schema object (views,
       // triggers, tables incl. migration/credential bookkeeping),
       // then re-apply migrations + seed. The Miniflare instance stays
@@ -805,13 +842,16 @@ export async function createDev(options: DevOptions): Promise<DevHandle> {
       await dropAllObjects(db, true);
       await applyMigrationsAndSeed(db, options, "reset");
       return { ms: performance.now() - startMs };
+      });
     },
-    exportSql: () => exportSql(db),
-    importSql: (sql) => importSql(db, sql),
+    exportSql: () => runExclusive(() => exportSql(db)),
+    importSql: (sql) => runExclusive(() => importSql(db, sql)),
     async dispose() {
       if (disposed) return;
       disposed = true;
-      await mf?.dispose();
+      await runExclusive(async () => {
+        await mf?.dispose();
+      });
     },
   };
 }

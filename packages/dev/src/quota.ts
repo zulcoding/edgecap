@@ -22,6 +22,17 @@
  * entirely and are recorded host-side as `static_free` with zero Worker
  * quota. Everything here is a local estimate for the future HUD — it is
  * not Cloudflare billing and never talks to Cloudflare.
+ *
+ * Exactness contract: with quota enabled, host dispatch is sequential
+ * and tracked `ctx.waitUntil()` work is awaited before the response is
+ * returned to the host, so background D1/KV/fetch/cache work is counted
+ * in the originating request instead of silently reporting zero. If
+ * global instrumentation cannot be installed/restored transactionally,
+ * or background work rejects, `telemetryPartial` is set explicitly.
+ * Floating promises that bypass `ctx.waitUntil()` cannot be tracked.
+ * Lazy response streams are drained via a clone (up to 8MiB) while
+ * instrumentation is installed; event streams and oversize bodies are
+ * explicit `telemetryPartial` instead of false exact counts.
  */
 
 export interface RouteBudget {
@@ -52,6 +63,14 @@ export interface QuotaCounts {
   externalSubrequests: number;
   /** Most-repeated normalized SQL fingerprint in this request. */
   maxRepeatedSql: number;
+  /** Tracked ctx.waitUntil() tasks registered by this request. */
+  backgroundTasks: number;
+  /**
+   * True when counts may be incomplete: instrumentation install/restore
+   * failed, tracked background work rejected, or quota was disabled.
+   * Never treat a partial record as an exact budget conclusion.
+   */
+  telemetryPartial: boolean;
 }
 
 export function emptyCounts(): QuotaCounts {
@@ -68,6 +87,8 @@ export function emptyCounts(): QuotaCounts {
     internalSubrequests: 0,
     externalSubrequests: 0,
     maxRepeatedSql: 0,
+    backgroundTasks: 0,
+    telemetryPartial: false,
   };
 }
 
@@ -90,7 +111,9 @@ export type QuotaFlag =
   | "kv_writes_over_daily_free"
   | "external_subrequests_over_free"
   | "internal_subrequests_over_free"
-  | "rows_read_partial";
+  | "rows_read_partial"
+  | "telemetry_partial"
+  | "background_work";
 
 export interface BudgetExceeded {
   field: keyof RouteBudget;
@@ -178,8 +201,8 @@ export class QuotaTracker {
     }
     this.#kvWritesSession += counts.kvWrites;
     for (const key of Object.keys(this.#totals) as (keyof QuotaCounts)[]) {
-      if (key === "rowsReadPartial") {
-        this.#totals.rowsReadPartial ||= counts.rowsReadPartial;
+      if (key === "rowsReadPartial" || key === "telemetryPartial") {
+        this.#totals[key] ||= counts[key];
       } else if (key === "maxRepeatedSql") {
         this.#totals.maxRepeatedSql = Math.max(
           this.#totals.maxRepeatedSql,
@@ -215,6 +238,8 @@ export class QuotaTracker {
       flags.push("internal_subrequests_over_free");
     }
     if (counts.rowsReadPartial) flags.push("rows_read_partial");
+    if (counts.telemetryPartial) flags.push("telemetry_partial");
+    if (counts.backgroundTasks > 0) flags.push("background_work");
     const record: RequestQuotaRecord = {
       id: this.#nextId++,
       method: input.method,
@@ -262,9 +287,9 @@ export function parseQuotaHeader(value: string | null): QuotaCounts | null {
     const counts = emptyCounts();
     for (const key of Object.keys(counts) as (keyof QuotaCounts)[]) {
       const v = raw[key];
-      if (key === "rowsReadPartial") {
+      if (key === "rowsReadPartial" || key === "telemetryPartial") {
         if (typeof v !== "boolean") return null;
-        counts.rowsReadPartial = v;
+        counts[key] = v;
       } else {
         if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
           return null;
@@ -284,10 +309,13 @@ export function parseQuotaHeader(value: string | null): QuotaCounts | null {
  * in QUOTA_HEADER. Written as a plain string: it runs inside workerd,
  * not Node, so it cannot import this file.
  *
- * Caveat: global fetch/cache patching is restored in `finally`; truly
- * concurrent overlapping requests could cross-attribute fetch/cache
- * counts. Local preview dispatch is normally sequential, and D1/KV
- * binding counts (the quota-critical ones) are per-request exact.
+ * Global fetch/cache patching is transactional: original property
+ * descriptors are captured before any mutation, a failed install rolls
+ * back every already-installed wrapper to its exact original descriptor
+ * (or deletes the own property when it was inherited/absent), and a
+ * failed restore marks telemetryPartial. Host dispatch serializes
+ * quota-enabled requests and this wrapper awaits tracked waitUntil
+ * work, so wrappers cannot leak across overlapping public requests.
  */
 export const QUOTA_WRAPPER_SOURCE = `
 import user from "./user.js";
@@ -323,7 +351,6 @@ function wrapStatement(stmt, sql, counts, seen) {
       run: async (...args) => { note(); return meta(await s.run(...args)); },
       raw: async (...args) => { note(); counts.rowsReadPartial = true; return s.raw(...args); },
     };
-    // batch() needs the real prepared statement, not our proxy object.
     statementOriginals.set(wrapped, s);
     return wrapped;
   };
@@ -352,9 +379,6 @@ function wrapDb(db, counts, seen) {
       }
       if (prop === "batch") {
         return async (statements) => {
-          // Statements arrive already wrapped via prepare(); batch
-          // itself is one internal subrequest per statement in CF's
-          // model, already counted at execution below via meta.
           const results = await target.batch(
             statements.map((s) => statementOriginals.get(s) ?? s),
           );
@@ -406,6 +430,71 @@ function wrapKv(kv, counts) {
   });
 }
 
+function restoreProperty(target, prop, descriptor) {
+  if (descriptor) {
+    Object.defineProperty(target, prop, descriptor);
+  } else if (!delete target[prop]) {
+    throw new Error("could not restore " + String(prop));
+  }
+}
+
+function installGlobals(counts) {
+  const installed = [];
+  const rollback = () => {
+    let ok = true;
+    for (const item of installed.reverse()) {
+      try {
+        restoreProperty(item.target, item.prop, item.descriptor);
+      } catch {
+        ok = false;
+      }
+    }
+    installed.length = 0;
+    if (!ok) counts.telemetryPartial = true;
+    return ok;
+  };
+  try {
+    const originalFetch = globalThis.fetch;
+    if (typeof originalFetch !== "function") {
+      throw new Error("global fetch unavailable");
+    }
+    const fetchDescriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+    globalThis.fetch = async (...args) => {
+      counts.fetchCalls++;
+      counts.externalSubrequests++;
+      return originalFetch(...args);
+    };
+    installed.push({ target: globalThis, prop: "fetch", descriptor: fetchDescriptor });
+
+    const cache = globalThis.caches && globalThis.caches.default;
+    if (cache) {
+      for (const method of ["match", "put", "delete"]) {
+        if (typeof cache[method] !== "function") continue;
+        const descriptor = Object.getOwnPropertyDescriptor(cache, method);
+        const original = cache[method].bind(cache);
+        cache[method] = async (...args) => {
+          counts.cacheApiCalls++;
+          counts.externalSubrequests += 2;
+          return original(...args);
+        };
+        installed.push({ target: cache, prop: method, descriptor });
+      }
+    }
+  } catch {
+    // Partial installation must not leak: roll back fetch/cache wrappers
+    // already installed, run unwrapped for globals, and say so explicitly.
+    rollback();
+    counts.telemetryPartial = true;
+    return () => {};
+  }
+  let restored = false;
+  return () => {
+    if (restored) return;
+    restored = true;
+    rollback();
+  };
+}
+
 export default {
   async fetch(request, env, ctx) {
     const counts = {
@@ -413,6 +502,7 @@ export default {
       rowsReadPartial: false, kvReads: 0, kvWrites: 0, kvDeletes: 0,
       cacheApiCalls: 0, fetchCalls: 0, internalSubrequests: 0,
       externalSubrequests: 0, maxRepeatedSql: 0,
+      backgroundTasks: 0, telemetryPartial: false,
     };
     const seen = new Map();
     const wrappedEnv = new Proxy(env ?? {}, {
@@ -427,56 +517,91 @@ export default {
         return value;
       },
     });
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (...args) => {
-      counts.fetchCalls++;
-      counts.externalSubrequests++;
-      return originalFetch(...args);
-    };
-    let restoreCache = null;
-    try {
-      const cache = globalThis.caches && globalThis.caches.default;
-      if (cache) {
-        const originals = {};
-        for (const method of ["match", "put", "delete"]) {
-          if (typeof cache[method] !== "function") continue;
-          originals[method] = cache[method].bind(cache);
-          cache[method] = async (...args) => {
-            counts.cacheApiCalls++;
-            counts.externalSubrequests += 2;
-            return originals[method](...args);
+
+    const background = new Set();
+    const wrappedCtx = new Proxy(ctx ?? {}, {
+      get(target, prop) {
+        if (prop === "waitUntil") {
+          return (promise) => {
+            counts.backgroundTasks++;
+            const tracked = Promise.resolve(promise)
+              .catch(() => { counts.telemetryPartial = true; })
+              .finally(() => { background.delete(tracked); });
+            background.add(tracked);
+            try {
+              if (typeof target.waitUntil === "function") {
+                return target.waitUntil(tracked);
+              }
+            } catch {
+              counts.telemetryPartial = true;
+            }
+            return undefined;
           };
         }
-        restoreCache = () => {
-          for (const [method, fn] of Object.entries(originals)) {
-            cache[method] = fn;
-          }
-        };
-      }
-    } catch {
-      restoreCache = null;
-    }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const restoreGlobals = installGlobals(counts);
+    let response;
+    let failure;
     try {
-      const response = await user.fetch(request, wrappedEnv, ctx);
-      const headers = new Headers(response.headers);
-      headers.set("${QUOTA_HEADER}", JSON.stringify(counts));
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
+      response = await user.fetch(request, wrappedEnv, wrappedCtx);
     } catch (error) {
+      failure = error;
+    }
+    if (!failure && response && response.body) {
+      const contentType = response.headers.get("content-type") ?? "";
+      if (contentType.includes("text/event-stream")) {
+        counts.telemetryPartial = true;
+      } else {
+        // A lazy stream producer can call fetch/D1/KV while the host
+        // consumes the body, after a header snapshot would have been
+        // taken. Drain a clone now (bounded) so that work is counted;
+        // the original branch remains readable by the host.
+        try {
+          const reader = response.clone().body.getReader();
+          let bytes = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > 8 * 1024 * 1024) {
+              counts.telemetryPartial = true;
+              await reader.cancel();
+              break;
+            }
+          }
+        } catch {
+          counts.telemetryPartial = true;
+        }
+      }
+    }
+    // Dev exactness over production timing: drain tracked background
+    // work (including nested waitUntil registrations) while global
+    // wrappers are still installed and host dispatch is serialized.
+    while (background.size > 0) {
+      await Promise.allSettled([...background]);
+    }
+    restoreGlobals();
+
+    if (failure) {
       const headers = new Headers({ "content-type": "text/plain" });
       headers.set("${QUOTA_HEADER}", JSON.stringify(counts));
       return new Response(
         "edgecap dev worker error: " +
-          (error instanceof Error ? error.message : String(error)),
+          (failure instanceof Error ? failure.message : String(failure)),
         { status: 500, headers },
       );
-    } finally {
-      globalThis.fetch = originalFetch;
-      if (restoreCache) restoreCache();
     }
+    const headers = new Headers(response.headers);
+    headers.set("${QUOTA_HEADER}", JSON.stringify(counts));
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
   },
 };
 `;

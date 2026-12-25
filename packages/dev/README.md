@@ -105,10 +105,23 @@ cumulatively against 1,000/day, and repeated identical SQL fingerprints
 that `fetch()` strips; `dev.quota()` and `GET /__edgecap/quota` expose
 JSON diagnostics (totals, free limits, last-20 ring buffer, flags,
 per-route `quotaBudgets` exceeded entries) for the future HUD. This is a
-local estimate, not Cloudflare billing. `quota: false` runs the script
-completely unwrapped. Caveat: global fetch/cache patching is restored
-after each request; overlapping concurrent requests could cross-attribute
-fetch/cache counts (D1/KV binding counts stay per-request exact).
+local estimate, not Cloudflare billing.
+
+Exactness contract: quota-enabled `fetch()` dispatch is sequential, so
+overlapping public calls cannot install/restore global fetch/cache
+wrappers in reverse order or leak a stale request context into the next
+call. Tracked `ctx.waitUntil()` work (including nested registrations)
+is awaited before `fetch()` returns and counted in the originating
+request; this intentionally trades production response timing for exact
+local telemetry. Global instrumentation install/restore is transactional
+(exact original descriptors, rollback on partial install). If install or
+restore fails, or tracked background work rejects, the record sets
+`counts.telemetryPartial` and the `telemetry_partial` flag — never treat
+it as an exact budget conclusion. Floating promises that bypass
+`ctx.waitUntil()` cannot be tracked. `quota: false` runs the script
+completely unwrapped and concurrently; its Worker records are
+`telemetryPartial`, and a user-supplied `x-edgecap-quota` header is
+neither trusted nor stripped.
 
 ## Non-goals (this slice)
 

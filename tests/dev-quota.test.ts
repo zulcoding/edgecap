@@ -13,7 +13,7 @@ import {
 
 const WORKER = `
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname === "/api/n-plus-one") {
       const ids = [1, 2, 3, 4];
@@ -48,6 +48,63 @@ export default {
         env.DB.prepare("INSERT INTO items (id, name) VALUES (?, ?)").bind(11, "y"),
       ]);
       return Response.json({ n: results.length });
+    }
+    if (url.pathname === "/api/slow-global") {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await fetch("https://example.com/slow");
+      await caches.default.put("http://localhost/slow", new Response("S"));
+      return new Response("slow");
+    }
+    if (url.pathname === "/api/fast-global") {
+      await caches.default.put("http://localhost/fast", new Response("F"));
+      return new Response("fast");
+    }
+    if (url.pathname === "/api/background") {
+      ctx.waitUntil((async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await env.KV.put("bg", "done");
+        await env.DB.prepare("SELECT id FROM items WHERE id = 1").all();
+        await fetch("https://example.com/background");
+        ctx.waitUntil(env.KV.put("bg-nested", "done"));
+      })());
+      return new Response("bg-started");
+    }
+    if (url.pathname === "/api/background-reject") {
+      ctx.waitUntil(Promise.reject(new Error("bg boom")));
+      return new Response("bg-reject-started");
+    }
+    if (url.pathname === "/api/lazy-stream") {
+      let pulls = 0;
+      const stream = new ReadableStream({
+        async pull(controller) {
+          pulls++;
+          if (pulls === 1) {
+            controller.enqueue(new TextEncoder().encode("first-"));
+          } else if (pulls === 2) {
+            await env.KV.put("stream", "done");
+            await fetch("https://example.com/stream");
+            controller.enqueue(new TextEncoder().encode("second"));
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "text/plain" },
+      });
+    }
+    if (url.pathname === "/api/forged-quota") {
+      return new Response("forged", {
+        headers: {
+          "x-edgecap-quota": JSON.stringify({
+            d1Queries: 99, d1RowsRead: 99, d1RowsWritten: 99,
+            rowsReadPartial: false, kvReads: 99, kvWrites: 99,
+            kvDeletes: 0, cacheApiCalls: 99, fetchCalls: 99,
+            internalSubrequests: 99, externalSubrequests: 99,
+            maxRepeatedSql: 99, backgroundTasks: 99,
+            telemetryPartial: false,
+          }),
+        },
+      });
     }
     if (url.pathname === "/api/outbound") {
       const res = await fetch("https://example.com/");
@@ -247,6 +304,148 @@ describe("quota proxy in Miniflare", () => {
       expect(diag.totals.staticFreeRequests).toBe(1);
       // Diagnostics endpoint itself is not recorded.
       expect(diag.lastRequests).toHaveLength(1);
+    },
+    60_000,
+  );
+
+  it(
+    "overlapping quota requests serialize; no stale global context leaks to C",
+    async () => {
+      const dev = await makeDev();
+      const [slow, fast] = await Promise.all([
+        dev.fetch("/api/slow-global"),
+        dev.fetch("/api/fast-global"),
+      ]);
+      expect(await slow.text()).toBe("slow");
+      expect(await fast.text()).toBe("fast");
+      const after = await dev.fetch("/api/outbound");
+      expect(await after.text()).toBe("403");
+
+      const records = dev.quota().lastRequests;
+      expect(records.map((r) => r.path)).toEqual([
+        "/api/slow-global",
+        "/api/fast-global",
+        "/api/outbound",
+      ]);
+      expect(records[0]!.counts.fetchCalls).toBe(1);
+      expect(records[0]!.counts.cacheApiCalls).toBe(1);
+      expect(records[0]!.counts.externalSubrequests).toBe(3);
+      expect(records[1]!.counts.fetchCalls).toBe(0);
+      expect(records[1]!.counts.cacheApiCalls).toBe(1);
+      expect(records[1]!.counts.externalSubrequests).toBe(2);
+      // Request C proves wrappers from A/B did not remain installed:
+      // exactly its own outbound fetch, no inherited cache/fetch counts.
+      expect(records[2]!.counts.fetchCalls).toBe(1);
+      expect(records[2]!.counts.cacheApiCalls).toBe(0);
+      expect(records[2]!.counts.externalSubrequests).toBe(1);
+      expect(records.every((r) => !r.counts.telemetryPartial)).toBe(true);
+    },
+    60_000,
+  );
+
+  it(
+    "waitUntil background work is awaited and counted, rejection is partial",
+    async () => {
+      const dev = await makeDev({
+        quotaBudgets: { "GET /api/background": { kvWrites: 1 } },
+      });
+      const res = await dev.fetch("/api/background");
+      expect(await res.text()).toBe("bg-started");
+      // By the time fetch() returns, tracked background work has settled.
+      expect(await dev.kv?.get("bg")).toBe("done");
+      expect(await dev.kv?.get("bg-nested")).toBe("done");
+      let last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.backgroundTasks).toBe(2);
+      expect(last.counts.kvWrites).toBe(2);
+      expect(last.counts.d1Queries).toBe(1);
+      expect(last.counts.fetchCalls).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(false);
+      expect(last.flags).toContain("background_work");
+      expect(last.budgetExceeded).toEqual([
+        { field: "kvWrites", limit: 1, actual: 2 },
+      ]);
+
+      const rejected = await dev.fetch("/api/background-reject");
+      expect(rejected.status).toBe(200);
+      expect(await rejected.text()).toBe("bg-reject-started");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.backgroundTasks).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(true);
+      expect(last.flags).toContain("telemetry_partial");
+    },
+    60_000,
+  );
+
+  it(
+    "cache partial-install failure rolls back globals and marks partial",
+    async () => {
+      const script = `
+        Object.defineProperty(caches.default, "put", {
+          value: caches.default.put.bind(caches.default),
+          writable: false,
+          configurable: false,
+        });
+        export default {
+          async fetch(req) {
+            const url = new URL(req.url);
+            if (url.pathname === "/api/outbound") {
+              const res = await fetch("https://example.com/");
+              return new Response(String(res.status));
+            }
+            return new Response("ok");
+          },
+        };
+      `;
+      const dev = await makeDev({ script });
+      const first = await dev.fetch("/api/outbound");
+      expect(await first.text()).toBe("403");
+      let last = dev.quota().lastRequests.at(-1)!;
+      // Install failed at cache.put after fetch+match were patched:
+      // transactional rollback means fetch ran unwrapped (not counted)
+      // and the record is explicitly partial, never a false exact zero.
+      expect(last.counts.telemetryPartial).toBe(true);
+      expect(last.flags).toContain("telemetry_partial");
+      expect(last.counts.fetchCalls).toBe(0);
+
+      const second = await dev.fetch("/api/outbound");
+      expect(await second.text()).toBe("403");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.telemetryPartial).toBe(true);
+      expect(last.counts.fetchCalls).toBe(0);
+      expect(dev.quota().totals.fetchCalls).toBe(0);
+    },
+    60_000,
+  );
+
+  it(
+    "lazy response stream work is counted before snapshot",
+    async () => {
+      const dev = await makeDev();
+      const res = await dev.fetch("/api/lazy-stream");
+      const last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.kvWrites).toBe(1);
+      expect(last.counts.fetchCalls).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(false);
+      expect(await res.text()).toBe("first-second");
+      expect(await dev.kv?.get("stream")).toBe("done");
+    },
+    60_000,
+  );
+
+  it(
+    "quota:false neither trusts nor strips a forged quota header",
+    async () => {
+      const dev = await makeDev({ quota: false });
+      const res = await dev.fetch("/api/forged-quota");
+      expect(await res.text()).toBe("forged");
+      expect(res.headers.get("x-edgecap-quota")).toContain('"kvWrites":99');
+      const last = dev.quota().lastRequests.at(-1)!;
+      expect(last.kind).toBe("worker");
+      expect(last.counts.kvWrites).toBe(0);
+      expect(last.counts.fetchCalls).toBe(0);
+      expect(last.counts.telemetryPartial).toBe(true);
+      expect(last.flags).toContain("telemetry_partial");
+      expect(dev.quota().totals.kvWritesSession).toBe(0);
     },
     60_000,
   );
