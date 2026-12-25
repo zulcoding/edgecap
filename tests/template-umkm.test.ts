@@ -245,7 +245,8 @@ function fakeRepo(overrides: Partial<UmkmRepository> = {}): UmkmRepository {
     putMedia: async (input) => input.id,
     getUserByEmail: async () => null,
     recentLoginFailures: async () => [],
-    recordLoginAttempt: async () => undefined,
+    reserveLoginAttempt: async () => 1,
+    completeLoginAttempt: async () => undefined,
     insertSession: async () => undefined,
     ...overrides,
   };
@@ -270,6 +271,7 @@ describe("app contract + login service", () => {
 
     const enabled = { passwordLoginEnabled: true, acknowledgePasswordCpuCost: true };
     const lockedRepo = fakeRepo({
+      reserveLoginAttempt: async () => null,
       recentLoginFailures: async () => [100, 200, 300, 400, 500],
       getUserByEmail: async () => {
         throw new Error("must not reach user lookup/KDF while locked");
@@ -303,5 +305,179 @@ describe("app contract + login service", () => {
       expect(storedHash).toBe(await hashSessionToken(result.sessionToken));
       expect(storedHash).not.toBe(result.sessionToken);
     }
+  });
+
+  it("whitespace/case email variants share one throttle bucket (Dot/Gemini P2)", async () => {
+    const enabled = { passwordLoginEnabled: true, acknowledgePasswordCpuCost: true };
+    // In-memory repo with the same atomic check-and-insert semantics as
+    // QUERIES.reserveLoginAttempt (synchronous body = no interleave).
+    const attempts = new Map<string, { atMs: number; succeeded: boolean }[]>();
+    let nextId = 1;
+    const byId = new Map<number, { atMs: number; succeeded: boolean }>();
+    let userLookups = 0;
+    const repo = fakeRepo({
+      getUserByEmail: async () => {
+        userLookups++;
+        return null;
+      },
+      reserveLoginAttempt: async ({ identifierHash, atMs, windowStartMs, maxFailures }) => {
+        const rows = attempts.get(identifierHash) ?? [];
+        const inWindow = rows.filter((r) => !r.succeeded && r.atMs > windowStartMs && r.atMs <= atMs);
+        if (inWindow.length >= maxFailures) return null;
+        const row = { atMs, succeeded: false };
+        rows.push(row);
+        attempts.set(identifierHash, rows);
+        byId.set(nextId, row);
+        return nextId++;
+      },
+      completeLoginAttempt: async (id, succeeded) => {
+        const row = byId.get(id);
+        if (row) row.succeeded = succeeded;
+      },
+      recentLoginFailures: async (identifierHash, sinceMs) =>
+        (attempts.get(identifierHash) ?? []).filter((r) => !r.succeeded && r.atMs > sinceMs).map((r) => r.atMs),
+    });
+    const variants = [
+      "owner@shop.id",
+      "owner@shop.id ",
+      " owner@shop.id",
+      "OWNER@SHOP.ID",
+      "\tOwner@Shop.id  ",
+    ];
+    for (const [i, email] of variants.entries()) {
+      await expect(
+        loginWithPassword(repo, enabled, {
+          email,
+          password: "x".repeat(20),
+          nowMs: 100_000 + i * 1000,
+          clientKey: " 1.2.3.4 ",
+        }),
+      ).resolves.toMatchObject({ ok: false, status: 401 });
+    }
+    // Sixth variant: same bucket, locked before user lookup/KDF.
+    await expect(
+      loginWithPassword(repo, enabled, {
+        email: "owner@shop.id   ",
+        password: "x".repeat(20),
+        nowMs: 106_000,
+        clientKey: "1.2.3.4",
+      }),
+    ).resolves.toMatchObject({ ok: false, status: 429, code: "login_locked" });
+    expect(userLookups).toBe(5);
+    expect(attempts.size).toBe(1);
+  });
+
+  it("concurrent attempts cannot all pass the pre-KDF bound", async () => {
+    const enabled = { passwordLoginEnabled: true, acknowledgePasswordCpuCost: true };
+    const passwordHash = await hashPassword("owner-long-password-1");
+    const rows: { atMs: number; succeeded: boolean }[] = [];
+    let nextId = 1;
+    let userLookups = 0;
+    const repo = fakeRepo({
+      getUserByEmail: async () => {
+        userLookups++;
+        return { id: "u1", role: "owner", passwordHash };
+      },
+      // Atomic reservation: check+insert in one synchronous step, like
+      // the single-statement SQL. A read-then-record repo would let
+      // all 20 through to the KDF.
+      reserveLoginAttempt: async ({ atMs, windowStartMs, maxFailures }) => {
+        const inWindow = rows.filter((r) => !r.succeeded && r.atMs > windowStartMs && r.atMs <= atMs);
+        if (inWindow.length >= maxFailures) return null;
+        rows.push({ atMs, succeeded: false });
+        return nextId++;
+      },
+      recentLoginFailures: async (_hash, sinceMs) =>
+        rows.filter((r) => !r.succeeded && r.atMs > sinceMs).map((r) => r.atMs),
+    });
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        loginWithPassword(repo, enabled, {
+          email: i % 2 === 0 ? "owner@shop.id" : "owner@shop.id ",
+          password: "wrong-password-123",
+          nowMs: 200_000,
+          clientKey: "1.2.3.4",
+        }),
+      ),
+    );
+    // At most LOGIN_MAX_FAILURES attempts reach user lookup + KDF.
+    expect(userLookups).toBe(5);
+    expect(results.filter((r) => !r.ok && r.status === 401)).toHaveLength(5);
+    expect(results.filter((r) => !r.ok && r.status === 429)).toHaveLength(15);
+  });
+
+  it("reserveLoginAttempt SQL is atomic: cap, success frees slot, window expiry", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(MIGRATION_0001);
+    const reserve = db.prepare(QUERIES.reserveLoginAttempt);
+    const now = 1_000_000;
+    const window = 15 * 60 * 1000;
+    const ids: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      const row = reserve.get("hash-a", now, now - window, 5) as { id: number } | undefined;
+      if (row) ids.push(row.id);
+    }
+    expect(ids).toHaveLength(5);
+    // A different identifier has its own bucket.
+    expect(reserve.get("hash-b", now, now - window, 5)).toBeDefined();
+    // Completing one as success frees exactly one slot.
+    db.prepare(QUERIES.completeLoginAttempt).run(ids[0] as number, 1);
+    expect(reserve.get("hash-a", now, now - window, 5)).toBeDefined();
+    expect(reserve.get("hash-a", now, now - window, 5)).toBeUndefined();
+    // After the window passes, old failures no longer block.
+    const later = now + window + 1;
+    expect(reserve.get("hash-a", later, later - window, 5)).toBeDefined();
+    db.close();
+  });
+
+  it("spaces-only required text is rejected after normalization, never stored empty", async () => {
+    const inserted: unknown[] = [];
+    const updated: unknown[] = [];
+    const repo = fakeRepo({
+      insertInquiry: async (input) => {
+        inserted.push(input);
+      },
+      updateOwnerProduct: async (_owner, _id, write) => {
+        updated.push(write);
+        return 1;
+      },
+    });
+    const app = createUmkmApp(repo, { now: () => 0, newId: () => "id1" });
+    const handler = (method: string, path: string) =>
+      app.routes.find((r) => r.method === method && r.path === path)?.handler as (
+        ctx: unknown,
+      ) => Promise<unknown>;
+    const inquiry = handler("POST", "/api/inquiries");
+    for (const body of [
+      { name: "   ", contact: "0812", message: "halo" },
+      { name: "Budi", contact: "  ", message: "halo" },
+      { name: "Budi", contact: "08", message: "halo" },
+      { name: "Budi", contact: "0812", message: " \t " },
+    ]) {
+      await expect(inquiry({ user: null, input: { body } })).resolves.toMatchObject({
+        status: 422,
+        body: { code: "invalid_inquiry" },
+      });
+    }
+    expect(inserted).toHaveLength(0);
+    // Padded valid values are stored trimmed.
+    await expect(
+      inquiry({ user: null, input: { body: { name: " Budi ", contact: " 0812 ", message: " halo " } } }),
+    ).resolves.toEqual({ ok: true });
+    expect(inserted[0]).toMatchObject({ name: "Budi", contact: "0812", message: "halo" });
+
+    const update = handler("PUT", "/api/admin/products/:id");
+    const base = { description: "", priceMinor: 1000, stock: 1, status: "draft" };
+    await expect(
+      update({ user: { id: "u1", role: "owner" }, input: { params: { id: "p1" }, body: { ...base, name: "   " } } }),
+    ).resolves.toMatchObject({ status: 422, body: { code: "invalid_product" } });
+    expect(updated).toHaveLength(0);
+    await expect(
+      update({
+        user: { id: "u1", role: "owner" },
+        input: { params: { id: "p1" }, body: { ...base, name: " Kopi ", categoryId: "  ", mediaId: " m1 " } },
+      }),
+    ).resolves.toEqual({ ok: true });
+    expect(updated[0]).toMatchObject({ name: "Kopi", categoryId: null, mediaId: "m1" });
   });
 });

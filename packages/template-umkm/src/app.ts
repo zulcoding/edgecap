@@ -16,7 +16,11 @@ import { defineApp, fail, route, s } from "../../contract/src/index.js";
 import {
   hashIdentifier,
   hashSessionToken,
+  LOGIN_MAX_FAILURES,
+  LOGIN_WINDOW_MS,
+  loginIdentifierKey,
   loginThrottle,
+  normalizeEmail,
   resolveAuthMode,
   SESSION_TTL_SECONDS,
   createSessionToken,
@@ -90,7 +94,22 @@ export interface UmkmRepository {
     readonly passwordHash: string | null;
   } | null>;
   recentLoginFailures(identifierHash: string, sinceMs: number): Promise<readonly number[]>;
-  recordLoginAttempt(identifierHash: string, atMs: number, succeeded: boolean): Promise<void>;
+  /**
+   * Atomically reserve one pre-KDF login attempt (QUERIES.reserveLoginAttempt).
+   * Returns the attempt id, or null when maxFailures failed/reserved
+   * attempts already exist in the window — null means locked and the
+   * caller must not look up the user or run the KDF. Implementations
+   * must make check-and-insert one atomic step; a read-then-insert
+   * implementation reopens the concurrent-attempt bypass.
+   */
+  reserveLoginAttempt(input: {
+    readonly identifierHash: string;
+    readonly atMs: number;
+    readonly windowStartMs: number;
+    readonly maxFailures: number;
+  }): Promise<number | null>;
+  /** Mark a reserved attempt succeeded; failures remain counted. */
+  completeLoginAttempt(attemptId: number, succeeded: boolean): Promise<void>;
   insertSession(input: {
     readonly tokenHash: string;
     readonly userId: string;
@@ -192,16 +211,25 @@ export function createUmkmApp(repo: UmkmRepository, deps: { readonly now: () => 
         },
         output: s.obj({ ok: s.bool() }),
         handler: async (ctx) => {
-          if (ctx.input.body.website !== undefined && ctx.input.body.website.length > 0) {
+          if (ctx.input.body.website !== undefined && ctx.input.body.website.trim().length > 0) {
             // Honeypot filled: pretend success, store nothing, so the
             // bot learns nothing from the response.
             return { ok: true };
           }
+          // Validate the normalized values that will be stored: the
+          // schema bounds raw length, so spaces-only input would
+          // otherwise pass min-length and persist as empty strings.
+          const name = ctx.input.body.name.trim();
+          const contact = ctx.input.body.contact.trim();
+          const message = ctx.input.body.message.trim();
+          if (name.length < 1 || contact.length < 3 || message.length < 1) {
+            return fail(422, "invalid_inquiry");
+          }
           await repo.insertInquiry({
             id: deps.newId(),
-            name: ctx.input.body.name.trim(),
-            contact: ctx.input.body.contact.trim(),
-            message: ctx.input.body.message.trim(),
+            name,
+            contact,
+            message,
             createdAt: deps.now(),
           });
           return { ok: true };
@@ -227,15 +255,21 @@ export function createUmkmApp(repo: UmkmRepository, deps: { readonly now: () => 
         },
         output: s.obj({ ok: s.bool() }),
         handler: async (ctx) => {
+          // Same normalized-value rule as inquiries: spaces-only name
+          // passes the raw min-length schema but must not persist empty.
+          const name = ctx.input.body.name.trim();
+          if (name.length < 1) return fail(422, "invalid_product");
           const changed = await repo.updateOwnerProduct(ctx.user.id, ctx.input.params.id, {
-            name: ctx.input.body.name.trim(),
+            name,
             nameLower: normalizeName(ctx.input.body.name),
             description: ctx.input.body.description,
             priceMinor: ctx.input.body.priceMinor,
             stock: ctx.input.body.stock,
             status: ctx.input.body.status,
-            categoryId: ctx.input.body.categoryId ?? null,
-            mediaId: ctx.input.body.mediaId ?? null,
+            // Optional ids normalize like required text: spaces-only
+            // means absent, never a stored blank foreign key.
+            categoryId: ctx.input.body.categoryId?.trim() || null,
+            mediaId: ctx.input.body.mediaId?.trim() || null,
           });
           // Owner predicate lives in the UPDATE; 0 rows is 404 whether
           // the id is unknown or belongs to someone else.
@@ -316,18 +350,35 @@ export async function loginWithPassword(
 ): Promise<LoginResult> {
   const mode = resolveAuthMode(config);
   if (mode.mode === "disabled") return { ok: false, status: 503, code: "password_login_disabled" };
-  const identifierHash = await hashIdentifier(`${input.email}|${input.clientKey ?? ""}`);
-  const failures = await repo.recentLoginFailures(identifierHash, input.nowMs - 15 * 60 * 1000);
-  const throttle = loginThrottle(failures, input.nowMs);
-  if (!throttle.allowed) {
-    return { ok: false, status: 429, code: "login_locked", retryAfterMs: throttle.retryAfterMs };
+  // One normalization for throttle key and account lookup, composed
+  // unambiguously; whitespace/case variants share one throttle bucket.
+  const email = normalizeEmail(input.email);
+  const identifierHash = await hashIdentifier(loginIdentifierKey(email, input.clientKey));
+  // Reserve atomically BEFORE user lookup/KDF: concurrent attempts
+  // cannot all observe "not locked" — at most LOGIN_MAX_FAILURES
+  // reservations exist in the window, the rest are refused here.
+  const attemptId = await repo.reserveLoginAttempt({
+    identifierHash,
+    atMs: input.nowMs,
+    windowStartMs: input.nowMs - LOGIN_WINDOW_MS,
+    maxFailures: LOGIN_MAX_FAILURES,
+  });
+  if (attemptId === null) {
+    const failures = await repo.recentLoginFailures(identifierHash, input.nowMs - LOGIN_WINDOW_MS);
+    const throttle = loginThrottle(failures, input.nowMs);
+    return {
+      ok: false,
+      status: 429,
+      code: "login_locked",
+      retryAfterMs: throttle.allowed ? LOGIN_WINDOW_MS : throttle.retryAfterMs,
+    };
   }
-  const user = await repo.getUserByEmail(input.email.trim().toLowerCase());
+  const user = await repo.getUserByEmail(email);
   const verified =
     user !== null && user.passwordHash !== null
       ? await verifyPassword(input.password, user.passwordHash)
       : false;
-  await repo.recordLoginAttempt(identifierHash, input.nowMs, verified);
+  await repo.completeLoginAttempt(attemptId, verified);
   if (!verified || user === null) return { ok: false, status: 401, code: "invalid_credentials" };
   const sessionToken = createSessionToken();
   await repo.insertSession({

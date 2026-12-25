@@ -150,8 +150,13 @@ export const LOGIN_LOCK_MS = 15 * 60 * 1000;
  * Pure throttle decision. After LOGIN_MAX_FAILURES failures inside the
  * window the identifier locks for LOGIN_LOCK_MS; the lock is derived
  * from the most recent failure, so no extra state column
- * can drift from the attempts log. Callers must check this BEFORE running
- * the KDF, otherwise lockout does not save the CPU it exists to save.
+ * can drift from the attempts log. Callers must reserve the attempt
+ * atomically BEFORE running the KDF (QUERIES.reserveLoginAttempt: one
+ * INSERT..SELECT guarded by the in-window count), otherwise concurrent
+ * attempts all read "not locked" and all burn KDF CPU; this pure
+ * decision only derives retryAfterMs once a reservation is refused.
+ * A reserved row counts as a failure until completeLoginAttempt flips
+ * it on success, so a crash mid-KDF fails closed.
  */
 export function loginThrottle(
   failureTimestampsMs: readonly number[],
@@ -177,12 +182,31 @@ export async function hashSessionToken(token: string): Promise<string> {
   return toHex(new Uint8Array(digest));
 }
 
-/** Hash a login identifier (email/IP) before logging attempts. */
+/** Canonical account identifier: the one normalization used for lookup AND throttle keying. */
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+/**
+ * Unambiguous throttle key for one account + client. Each component is
+ * normalized BEFORE composing, and JSON array encoding keeps component
+ * boundaries exact — a raw `${email}|${clientKey}` join let trailing
+ * whitespace in the email mint a fresh throttle bucket per attempt
+ * (same account, new bucket) and let `|` inside a component shift the
+ * boundary between account and client.
+ */
+export function loginIdentifierKey(email: string, clientKey?: string): string {
+  return JSON.stringify([normalizeEmail(email), (clientKey ?? "").trim().toLowerCase()]);
+}
+
+/**
+ * Hash a login identifier before logging attempts. Hashes the exact
+ * string given: callers must pass an already-normalized key (see
+ * loginIdentifierKey); normalizing the composed string here cannot fix
+ * whitespace inside a component.
+ */
 export async function hashIdentifier(identifier: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    encoder.encode(identifier.trim().toLowerCase()),
-  );
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(identifier));
   return toHex(new Uint8Array(digest));
 }
 
@@ -219,7 +243,7 @@ export function assertSeedAllowed(environment: string): void {
 
 export function assertNotSeedCredential(email: string, password: string, environment: string): void {
   if (environment === "local" || environment === "dev" || environment === "test") return;
-  if (email.trim().toLowerCase() === LOCAL_SEED_EMAIL || password === LOCAL_SEED_PASSWORD) {
+  if (normalizeEmail(email) === LOCAL_SEED_EMAIL || password === LOCAL_SEED_PASSWORD) {
     throw new Error("local seed credential must never be used outside local dev");
   }
 }

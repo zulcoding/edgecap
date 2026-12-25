@@ -82,9 +82,26 @@ export const QUERIES = Object.freeze({
     LIMIT 1`,
   revokeSession: `
     UPDATE sessions SET revoked_at = ?2 WHERE token_hash = ?1 AND revoked_at IS NULL`,
-  recordLoginAttempt: `
+  /**
+   * Atomic pre-KDF reservation: inserts the attempt (counted as a
+   * failure until completed) only while fewer than ?4 failed/reserved
+   * attempts exist in (?3, ?2]. One statement, so concurrent attempts
+   * cannot all pass a read-then-record check; no RETURNING row means
+   * locked — the caller must not run the KDF. Params: identifier_hash,
+   * attempted_at, window_start_exclusive, max_failures.
+   */
+  reserveLoginAttempt: `
     INSERT INTO login_attempts (identifier_hash, attempted_at, succeeded)
-    VALUES (?1, ?2, ?3)`,
+    SELECT ?1, ?2, 0
+    WHERE (
+      SELECT COUNT(*) FROM login_attempts
+      WHERE identifier_hash = ?1 AND succeeded = 0
+        AND attempted_at > ?3 AND attempted_at <= ?2
+    ) < ?4
+    RETURNING id`,
+  /** Flip a reserved attempt to succeeded=1; failures stay counted. */
+  completeLoginAttempt: `
+    UPDATE login_attempts SET succeeded = ?2 WHERE id = ?1`,
   recentLoginFailures: `
     SELECT attempted_at FROM login_attempts
     WHERE identifier_hash = ?1 AND succeeded = 0 AND attempted_at > ?2
