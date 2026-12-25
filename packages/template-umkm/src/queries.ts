@@ -83,22 +83,29 @@ export const QUERIES = Object.freeze({
   revokeSession: `
     UPDATE sessions SET revoked_at = ?2 WHERE token_hash = ?1 AND revoked_at IS NULL`,
   /**
-   * Atomic pre-KDF reservation: inserts the attempt (counted as a
-   * failure until completed) only while fewer than ?4 failed/reserved
-   * attempts exist in (?3, ?2]. One statement, so concurrent attempts
+   * Atomic pre-KDF reservation with DB-authoritative time: inserts the
+   * attempt (counted as a failure until completed) only while fewer
+   * than ?3 failed/reserved attempts exist after DB-now minus ?2 ms.
+   * The timestamp comes from the database clock, never the caller:
+   * concurrent requests capture nowMs at distinct times and can reach
+   * the DB out of order, so a caller-supplied upper bound would let a
+   * delayed older request exclude newer reservations and exceed the
+   * cap. Counting has no upper bound either — a future-dated row
+   * (skewed writer) counts against the bucket, failing closed, until
+   * it ages out of the window. One statement, so concurrent attempts
    * cannot all pass a read-then-record check; no RETURNING row means
-   * locked — the caller must not run the KDF. Params: identifier_hash,
-   * attempted_at, window_start_exclusive, max_failures.
+   * locked — the caller must not run the KDF. Params:
+   * identifier_hash, window_ms, max_failures. Returns id + DB time.
    */
   reserveLoginAttempt: `
     INSERT INTO login_attempts (identifier_hash, attempted_at, succeeded)
-    SELECT ?1, ?2, 0
+    SELECT ?1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER), 0
     WHERE (
       SELECT COUNT(*) FROM login_attempts
       WHERE identifier_hash = ?1 AND succeeded = 0
-        AND attempted_at > ?3 AND attempted_at <= ?2
-    ) < ?4
-    RETURNING id`,
+        AND attempted_at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - ?2
+    ) < ?3
+    RETURNING id, attempted_at`,
   /** Flip a reserved attempt to succeeded=1; failures stay counted. */
   completeLoginAttempt: `
     UPDATE login_attempts SET succeeded = ?2 WHERE id = ?1`,

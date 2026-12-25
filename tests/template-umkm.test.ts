@@ -245,7 +245,7 @@ function fakeRepo(overrides: Partial<UmkmRepository> = {}): UmkmRepository {
     putMedia: async (input) => input.id,
     getUserByEmail: async () => null,
     recentLoginFailures: async () => [],
-    reserveLoginAttempt: async () => 1,
+    reserveLoginAttempt: async () => ({ id: 1, atMs: 0 }),
     completeLoginAttempt: async () => undefined,
     insertSession: async () => undefined,
     ...overrides,
@@ -315,20 +315,23 @@ describe("app contract + login service", () => {
     let nextId = 1;
     const byId = new Map<number, { atMs: number; succeeded: boolean }>();
     let userLookups = 0;
+    let dbNowMs = 100_000;
     const repo = fakeRepo({
       getUserByEmail: async () => {
         userLookups++;
         return null;
       },
-      reserveLoginAttempt: async ({ identifierHash, atMs, windowStartMs, maxFailures }) => {
+      // DB-authoritative clock: reservation time comes from the repo,
+      // never from the caller's captured nowMs.
+      reserveLoginAttempt: async ({ identifierHash, windowMs, maxFailures }) => {
         const rows = attempts.get(identifierHash) ?? [];
-        const inWindow = rows.filter((r) => !r.succeeded && r.atMs > windowStartMs && r.atMs <= atMs);
+        const inWindow = rows.filter((r) => !r.succeeded && r.atMs > dbNowMs - windowMs);
         if (inWindow.length >= maxFailures) return null;
-        const row = { atMs, succeeded: false };
+        const row = { atMs: dbNowMs, succeeded: false };
         rows.push(row);
         attempts.set(identifierHash, rows);
         byId.set(nextId, row);
-        return nextId++;
+        return { id: nextId++, atMs: dbNowMs };
       },
       completeLoginAttempt: async (id, succeeded) => {
         const row = byId.get(id);
@@ -345,6 +348,7 @@ describe("app contract + login service", () => {
       "\tOwner@Shop.id  ",
     ];
     for (const [i, email] of variants.entries()) {
+      dbNowMs = 100_000 + i * 1000;
       await expect(
         loginWithPassword(repo, enabled, {
           email,
@@ -354,12 +358,15 @@ describe("app contract + login service", () => {
         }),
       ).resolves.toMatchObject({ ok: false, status: 401 });
     }
-    // Sixth variant: same bucket, locked before user lookup/KDF.
+    // Sixth variant: same bucket, locked before user lookup/KDF. Its
+    // captured nowMs is deliberately OLDER than the reservations
+    // (out-of-order arrival) and must not mint an extra attempt.
+    dbNowMs = 106_000;
     await expect(
       loginWithPassword(repo, enabled, {
         email: "owner@shop.id   ",
         password: "x".repeat(20),
-        nowMs: 106_000,
+        nowMs: 99_000,
         clientKey: "1.2.3.4",
       }),
     ).resolves.toMatchObject({ ok: false, status: 429, code: "login_locked" });
@@ -381,11 +388,12 @@ describe("app contract + login service", () => {
       // Atomic reservation: check+insert in one synchronous step, like
       // the single-statement SQL. A read-then-record repo would let
       // all 20 through to the KDF.
-      reserveLoginAttempt: async ({ atMs, windowStartMs, maxFailures }) => {
-        const inWindow = rows.filter((r) => !r.succeeded && r.atMs > windowStartMs && r.atMs <= atMs);
+      reserveLoginAttempt: async ({ windowMs, maxFailures }) => {
+        const dbNowMs = 200_000;
+        const inWindow = rows.filter((r) => !r.succeeded && r.atMs > dbNowMs - windowMs);
         if (inWindow.length >= maxFailures) return null;
-        rows.push({ atMs, succeeded: false });
-        return nextId++;
+        rows.push({ atMs: dbNowMs, succeeded: false });
+        return { id: nextId++, atMs: dbNowMs };
       },
       recentLoginFailures: async (_hash, sinceMs) =>
         rows.filter((r) => !r.succeeded && r.atMs > sinceMs).map((r) => r.atMs),
@@ -395,7 +403,8 @@ describe("app contract + login service", () => {
         loginWithPassword(repo, enabled, {
           email: i % 2 === 0 ? "owner@shop.id" : "owner@shop.id ",
           password: "wrong-password-123",
-          nowMs: 200_000,
+          // Distinct, nonmonotonic caller capture times.
+          nowMs: 200_000 - i * 1000,
           clientKey: "1.2.3.4",
         }),
       ),
@@ -406,27 +415,42 @@ describe("app contract + login service", () => {
     expect(results.filter((r) => !r.ok && r.status === 429)).toHaveLength(15);
   });
 
-  it("reserveLoginAttempt SQL is atomic: cap, success frees slot, window expiry", () => {
+  it("reserveLoginAttempt SQL: DB-time cap, out-of-order/future rows, success frees slot", () => {
     const db = new DatabaseSync(":memory:");
     db.exec(MIGRATION_0001);
     const reserve = db.prepare(QUERIES.reserveLoginAttempt);
-    const now = 1_000_000;
     const window = 15 * 60 * 1000;
+    const dbNow = (
+      db.prepare("SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) AS t").get() as { t: number }
+    ).t;
     const ids: number[] = [];
     for (let i = 0; i < 20; i++) {
-      const row = reserve.get("hash-a", now, now - window, 5) as { id: number } | undefined;
-      if (row) ids.push(row.id);
+      const row = reserve.get("hash-a", window, 5) as { id: number; attempted_at: number } | undefined;
+      if (row) {
+        ids.push(row.id);
+        // Timestamp is DB-authoritative, near real now — not caller input.
+        expect(Math.abs(row.attempted_at - dbNow)).toBeLessThan(60_000);
+      }
     }
     expect(ids).toHaveLength(5);
     // A different identifier has its own bucket.
-    expect(reserve.get("hash-b", now, now - window, 5)).toBeDefined();
+    expect(reserve.get("hash-b", window, 5)).toBeDefined();
     // Completing one as success frees exactly one slot.
     db.prepare(QUERIES.completeLoginAttempt).run(ids[0] as number, 1);
-    expect(reserve.get("hash-a", now, now - window, 5)).toBeDefined();
-    expect(reserve.get("hash-a", now, now - window, 5)).toBeUndefined();
-    // After the window passes, old failures no longer block.
-    const later = now + window + 1;
-    expect(reserve.get("hash-a", later, later - window, 5)).toBeDefined();
+    expect(reserve.get("hash-a", window, 5)).toBeDefined();
+    expect(reserve.get("hash-a", window, 5)).toBeUndefined();
+    // Out-of-order execution (Dot R2): five future-dated reservations
+    // already in the DB (newer-time requests landed first / skewed
+    // writer) still block a later reservation — no caller upper bound
+    // can exclude them.
+    const insert = db.prepare(
+      "INSERT INTO login_attempts (identifier_hash, attempted_at, succeeded) VALUES (?, ?, 0)",
+    );
+    for (let i = 0; i < 5; i++) insert.run("hash-future", dbNow + 60_000 + i * 1000);
+    expect(reserve.get("hash-future", window, 5)).toBeUndefined();
+    // Rows older than the window do not block.
+    for (let i = 0; i < 5; i++) insert.run("hash-old", dbNow - window - 1000 - i);
+    expect(reserve.get("hash-old", window, 5)).toBeDefined();
     db.close();
   });
 

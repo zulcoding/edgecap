@@ -96,18 +96,21 @@ export interface UmkmRepository {
   recentLoginFailures(identifierHash: string, sinceMs: number): Promise<readonly number[]>;
   /**
    * Atomically reserve one pre-KDF login attempt (QUERIES.reserveLoginAttempt).
-   * Returns the attempt id, or null when maxFailures failed/reserved
-   * attempts already exist in the window — null means locked and the
-   * caller must not look up the user or run the KDF. Implementations
-   * must make check-and-insert one atomic step; a read-then-insert
-   * implementation reopens the concurrent-attempt bypass.
+   * Returns the attempt id and the DB-authoritative reservation time,
+   * or null when maxFailures failed/reserved attempts already exist
+   * in the window — null means locked and the caller must not look up
+   * the user or run the KDF. There is deliberately no caller timestamp
+   * parameter: per-request capture times are nonmonotonic under
+   * scheduling/network delay, so implementations must timestamp and
+   * window-count from one authoritative clock (the DB's) in one
+   * atomic check-and-insert step; a read-then-insert or
+   * caller-timestamp implementation reopens the concurrent bypass.
    */
   reserveLoginAttempt(input: {
     readonly identifierHash: string;
-    readonly atMs: number;
-    readonly windowStartMs: number;
+    readonly windowMs: number;
     readonly maxFailures: number;
-  }): Promise<number | null>;
+  }): Promise<{ readonly id: number; readonly atMs: number } | null>;
   /** Mark a reserved attempt succeeded; failures remain counted. */
   completeLoginAttempt(attemptId: number, succeeded: boolean): Promise<void>;
   insertSession(input: {
@@ -357,20 +360,25 @@ export async function loginWithPassword(
   // Reserve atomically BEFORE user lookup/KDF: concurrent attempts
   // cannot all observe "not locked" — at most LOGIN_MAX_FAILURES
   // reservations exist in the window, the rest are refused here.
-  const attemptId = await repo.reserveLoginAttempt({
+  const reservation = await repo.reserveLoginAttempt({
     identifierHash,
-    atMs: input.nowMs,
-    windowStartMs: input.nowMs - LOGIN_WINDOW_MS,
+    windowMs: LOGIN_WINDOW_MS,
     maxFailures: LOGIN_MAX_FAILURES,
   });
-  if (attemptId === null) {
+  if (reservation === null) {
     const failures = await repo.recentLoginFailures(identifierHash, input.nowMs - LOGIN_WINDOW_MS);
-    const throttle = loginThrottle(failures, input.nowMs);
+    // Failures may carry DB times ahead of this request's captured
+    // nowMs (out-of-order arrival); derive retry from the latest
+    // failure so retryAfterMs never understates the lock.
+    const lastFailure = failures.length > 0 ? Math.max(...failures) : input.nowMs;
+    const throttle = loginThrottle(failures, Math.max(input.nowMs, lastFailure));
     return {
       ok: false,
       status: 429,
       code: "login_locked",
-      retryAfterMs: throttle.allowed ? LOGIN_WINDOW_MS : throttle.retryAfterMs,
+      retryAfterMs: throttle.allowed
+        ? Math.max(LOGIN_WINDOW_MS, lastFailure + LOGIN_WINDOW_MS - input.nowMs)
+        : throttle.retryAfterMs + Math.max(0, lastFailure - input.nowMs),
     };
   }
   const user = await repo.getUserByEmail(email);
@@ -378,7 +386,7 @@ export async function loginWithPassword(
     user !== null && user.passwordHash !== null
       ? await verifyPassword(input.password, user.passwordHash)
       : false;
-  await repo.completeLoginAttempt(attemptId, verified);
+  await repo.completeLoginAttempt(reservation.id, verified);
   if (!verified || user === null) return { ok: false, status: 401, code: "invalid_credentials" };
   const sessionToken = createSessionToken();
   await repo.insertSession({
