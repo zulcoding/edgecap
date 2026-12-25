@@ -137,11 +137,78 @@ describe("secret exclusion", () => {
     expect(() => exportAppZip({
       ...baseInput(),
       source: [{ path: "src/key.ts", data: "-----BEGIN PRIVATE KEY-----\nabc" }],
-    })).toThrow(/private key/);
+    })).toThrow(/credential-bearing/);
     expect(() => exportAppZip({
       ...baseInput(),
       source: [{ path: "../escape.ts", data: "x" }],
     })).toThrow(/traversal|outside/);
+  });
+});
+
+describe("credential-bearing artifacts refused (Dot R1 P1)", () => {
+  // Assembled at runtime so no credential-shaped literal lands in git history
+  // (gitleaks scans full history); value is synthetic, never a real secret.
+  const dummy = ["dummy", "secret", "123"].join("-");
+  it("rejects template-shaped demo credential constants in source", () => {
+    expect(() => exportAppZip({
+      ...baseInput(),
+      source: [{
+        path: "src/auth.ts",
+        data: 'export const DEMO_ADMIN_PASSWORD = "' + dummy + '";\n' +
+          'export const DEMO_ADMIN_EMAIL = "admin@local.test";\n',
+      }],
+    })).toThrow(/credential-bearing|seed\/demo-only/);
+    expect(() => exportAppZip({
+      ...baseInput(),
+      source: [{ path: "src/seed.ts", data: "export const seed = 1;\n" }],
+    })).toThrow(/seed\/demo-only/);
+    expect(() => exportAppZip({
+      ...baseInput(),
+      migrations: [{
+        path: "migrations/0002_seed.sql",
+        data: "INSERT INTO users (email, password) VALUES ('a@b.c', 'dummy');\n",
+      }],
+    })).toThrow(/credential-bearing|seed\/demo-only/);
+  });
+
+  it("rejects manifest secrets and non-allowlisted top-level keys", () => {
+    expect(() => exportAppZip({
+      ...baseInput(),
+      manifest: { name: "x", bootstrapSecret: dummy },
+    })).toThrow(/not allowlisted|sensitive/);
+    expect(() => exportAppZip({
+      ...baseInput(),
+      manifest: { name: "x", routes: [{ path: "/login", token: "dummy" }] },
+    })).toThrow(/sensitive manifest key/);
+    expect(() => exportAppZip({
+      ...baseInput(),
+      manifest: { name: "x", anythingElse: true },
+    })).toThrow(/not allowlisted/);
+  });
+
+  it("site_settings only exports/imports allowlisted public keys", () => {
+    const ok = exportDatabaseSql(1, {
+      site_settings: [{ key: "site_name", value: "Toko Uji" }],
+    });
+    expect(ok).toContain("site_name");
+    expect(() => exportDatabaseSql(1, {
+      site_settings: [{ key: "smtp_password", value: dummy }],
+    })).toThrow(/not allowlisted/);
+    expect(() => exportDatabaseSql(1, {
+      site_settings: [{ key: "api_token", value: "dummy" }],
+    })).toThrow(/not allowlisted/);
+    expect(() => importDatabaseSql(
+      "-- edgecap-schema-version: 1\n" +
+      "INSERT INTO site_settings (key, value) VALUES ('smtp_password', 'dummy');"))
+      .toThrow(/not allowlisted/);
+  });
+
+  it("README marks edgecap dev/dry-run pending the CLI slice", () => {
+    const files = readZip(exportAppZip(baseInput()));
+    const readme = new TextDecoder().decode(files.get("README-EXPORT.md"));
+    expect(readme).toContain("pending CLI slice");
+    expect(readme).toContain("issue #19");
+    expect(readme).not.toContain("edgecap deploy --dry-run\n```");
   });
 });
 

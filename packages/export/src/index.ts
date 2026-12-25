@@ -47,6 +47,30 @@ export const FORBIDDEN_TABLES = [
 const SENSITIVE_COLUMN =
   /(password|passwd|pwd|hash|salt|token|secret|credential|session|bootstrap|private[_-]?key|api[_-]?key)/i;
 
+/**
+ * site_settings is generic key/value, so column-name filtering is not
+ * enough: only these public display keys may be exported/imported.
+ */
+export const EXPORTABLE_SETTING_KEYS = [
+  "site_name", "tagline", "description", "logo_path", "theme", "locale",
+  "currency", "address", "opening_hours", "contact_email", "whatsapp_number",
+] as const;
+
+/**
+ * Credential-bearing content markers. This is a fail-closed rejection net
+ * for seed/demo/credential artifacts, NOT a proof that arbitrary text holds
+ * no secrets: callers must not pass credential-bearing files at all, and
+ * seed-only files are refused by path below.
+ */
+const CREDENTIAL_CONTENT: readonly RegExp[] = [
+  /PRIVATE KEY-----/,
+  /\b(?:DEMO|SEED|BOOTSTRAP|DEFAULT)_[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|CREDENTIAL)[A-Z0-9_]*\s*[:=]/,
+  /\b(?:password|passwd|secret|token|api[_-]?key|bootstrap[_-]?secret|credential)\s*[:=]\s*["'`][^"'`]{3,}["'`]/i,
+  /admin@local\.test/i,
+  /\bseed(?:ed)?[_-]?(?:admin|user|password|credential)/i,
+];
+const SEED_ONLY_PATH = /(^|\/)(seed|seeds|demo|fixtures?)([._/-]|$)|seed\.[a-z]+$/i;
+
 export const LIMITS = {
   maxEntries: 10_000,
   maxEntryBytes: 32 * 1024 * 1024,
@@ -189,6 +213,15 @@ export function exportDatabaseSql(
       }
       return out;
     });
+    if (table === "site_settings") {
+      for (const row of cleaned) {
+        const key = row["key"];
+        if (typeof key !== "string" ||
+            !(EXPORTABLE_SETTING_KEYS as readonly string[]).includes(key))
+          fail("E_SETTING_KEY",
+            `site_settings key not allowlisted for export: ${JSON.stringify(key)}`);
+      }
+    }
     const columns = [...new Set(cleaned.flatMap((r) => Object.keys(r)))].sort();
     if (columns.length === 0) continue;
     const rendered = cleaned
@@ -327,6 +360,13 @@ export function importDatabaseSql(
       fail("E_SQL_PARSE", "column/value count mismatch");
     const row: Record<string, SqlValue> = {};
     columns.forEach((c, idx) => { row[c] = values[idx]!; });
+    if (table === "site_settings") {
+      const key = row["key"];
+      if (typeof key !== "string" ||
+          !(EXPORTABLE_SETTING_KEYS as readonly string[]).includes(key))
+        fail("E_SETTING_KEY",
+          `site_settings key not allowlisted for import: ${JSON.stringify(key)}`);
+    }
     (tables[table as ExportableTable] ??= []).push(row);
   }
   return { schemaVersion, tables };
@@ -519,13 +559,13 @@ Users, sessions, password hashes, tokens, bootstrap secrets, login attempts
 and seed/demo credentials are intentionally NOT included. Recreate the admin
 account after import; never reuse exported data as credentials.
 
-## Run it again with edgecap
+## Run it again with edgecap (pending CLI slice)
 
-\`\`\`sh
-unzip ${appName}.zip -d ${appName} && cd ${appName}
-edgecap dev            # local dev, no Cloudflare account needed
-edgecap deploy --dry-run
-\`\`\`
+The unified \`edgecap\` CLI (dev + deploy --dry-run from an unzipped export)
+is not shipped yet; it lands in the CLI slice (issue #19). Until then this
+archive is verified at the ZIP/SQL level only, and the supported runnable
+path is the plain Hono + Wrangler escape hatch below. Do not treat
+\`edgecap dev\` as available from this export alone.
 
 ## Escape hatch: plain Hono + Wrangler (no edgecap)
 
@@ -563,12 +603,54 @@ function collectFiles(
     if (SECRET_PATH.test(file.path))
       fail("E_SECRET_PATH", `secret-like path refused in export: ${file.path}`);
     const data = toBytes(file.data);
-    if (Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-      .includes("PRIVATE KEY-----"))
-      fail("E_SECRET_PATH", `private key material refused in export: ${file.path}`);
+    if (SEED_ONLY_PATH.test(file.path))
+      fail("E_SECRET_PATH", `seed/demo-only file refused in export: ${file.path}`);
+    const text = new TextDecoder("utf8", { fatal: false }).decode(data);
+    for (const pattern of CREDENTIAL_CONTENT) {
+      if (pattern.test(text))
+        fail("E_SECRET_CONTENT",
+          `credential-bearing content refused in export: ${file.path} (exclude seed/demo/credential files from the export input)`);
+    }
     if (into.has(file.path)) fail("E_DUPLICATE", `duplicate path: ${file.path}`);
     into.set(file.path, data);
   }
+}
+
+const MANIFEST_TOP_LEVEL_KEYS = new Set([
+  "name", "version", "schemaVersion", "routes", "tables", "bindings",
+  "assets", "cache", "budgets", "auth", "template", "locale",
+]);
+
+/**
+ * Explicit safe manifest schema: allowlisted top-level keys only, no
+ * sensitive key names at any depth, no credential-bearing string values.
+ * An arbitrary manifest object must not smuggle secrets into the archive.
+ */
+export function assertSafeManifest(value: unknown): void {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    fail("E_MANIFEST", "manifest must be a JSON object");
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (!MANIFEST_TOP_LEVEL_KEYS.has(key))
+      fail("E_MANIFEST", `manifest top-level key not allowlisted: ${key}`);
+  }
+  const walk = (v: unknown, path: string): void => {
+    if (typeof v === "string") {
+      for (const pattern of CREDENTIAL_CONTENT) {
+        if (pattern.test(v))
+          fail("E_MANIFEST", `credential-bearing manifest value at ${path}`);
+      }
+      return;
+    }
+    if (Array.isArray(v)) { v.forEach((item, i) => walk(item, `${path}[${i}]`)); return; }
+    if (v && typeof v === "object") {
+      for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
+        if (SENSITIVE_COLUMN.test(k) || /^(seed|demo)$/i.test(k))
+          fail("E_MANIFEST", `sensitive manifest key at ${path}.${k}`);
+        walk(child, `${path}.${k}`);
+      }
+    }
+  };
+  walk(value, "manifest");
 }
 
 /** Build a deterministic, sanitized app export ZIP. */
@@ -580,16 +662,18 @@ export function exportAppZip(input: AppExportInput): Uint8Array {
   collectFiles("migration", input.migrations, /^migrations\/\d{4}_[a-z0-9_]+\.sql$/, files);
   collectFiles("asset", input.assets ?? [], /^(assets|public)\/.+/, files);
   if (input.source.length === 0) fail("E_EMPTY", "export needs at least one source file");
-  let manifestJson: string;
+  let manifestValue: unknown;
   if (typeof input.manifest === "string") {
     try {
-      manifestJson = canonicalJson(JSON.parse(input.manifest) as unknown);
+      manifestValue = JSON.parse(input.manifest) as unknown;
     } catch {
       fail("E_MANIFEST", "manifest string is not valid JSON");
     }
   } else {
-    manifestJson = canonicalJson(input.manifest);
+    manifestValue = input.manifest;
   }
+  assertSafeManifest(manifestValue);
+  const manifestJson = canonicalJson(manifestValue);
   files.set("edgecap.manifest.json", toBytes(manifestJson + "\n"));
   let schemaVersion: number | null = null;
   if (input.database) {
