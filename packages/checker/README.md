@@ -1,6 +1,6 @@
 # @edgecap/checker
 
-Pre-alpha. Pure, offline snapshot/evidence rules (issues #3 and #5).
+Pre-alpha. Pure, offline snapshot/evidence/source rules (issues #3, #4, #5).
 Input is an already-parsed config snapshot, caller-declared account
 usage, or caller-collected EXPLAIN QUERY PLAN rows plus D1 meta; the
 checker never reads files, executes config/SQL, or calls Cloudflare.
@@ -18,7 +18,35 @@ checker never reads files, executes config/SQL, or calls Cloudflare.
 
 `run_worker_first` modeling is a supported subset: exact paths or one trailing `/*` prefix, max 100 patterns. Other Cloudflare glob syntax (e.g. `/api*`, negative patterns) fails closed with EC108. A bare exact route `/api` needs an exact pattern; `/api/*` does not cover it.
 
-AST/source rules (EC101-EC103, EC106, EC109-EC111, EC201-EC204) are a
-later slice (#4); extracting queries from TypeScript source will feed
-this EXPLAIN analyzer, which is usable standalone on Hono/raw projects
-that can print a query plan. EC207 route collision stays with the compiler.
+AST/source rules (#4, `checkSourceFiles`): EC101 auth/mutating + public
+cache (error, nonsuppressible), EC102 raw unbounded body, EC103 SQL
+interpolation, EC106 N+1 I/O in loop/map incl. 2-hop helper, EC109 KV
+session/GET/auth writes, EC110 safe-mode reject (`any`, suppressions,
+dynamic import/eval, unsupplied transitive imports, unapproved packages,
+raw env/cache/Response/fetch bypass in edgecap handlers, non-literal
+route policy), EC111 body >64KiB / upload >512KiB caps; warnings EC201
+public GET no cache, EC202 external fetch unproven vs 50 subrequests,
+EC203 KV write vs 1,000/day, EC204 declared budget over Free limits.
+Diagnostics carry file:line:column + concrete fix. Static AST cannot
+prove arbitrary TypeScript safe, so safe mode fails closed on unproven
+constructs; Hono/raw fixtures catch the same quota traps standalone.
+Route qualification is inline-only: `route(config)` with a named config
+object, an aliased `route`, or a named/imported handler (edgecap or
+Hono) is EC110, never silently unassessed, and an inline handler
+delegating to an imported helper, a local helper touching raw
+env/caches/Response/fetch, or an unproven member call
+(`service.load()`, namespace/imported/aliased/element-access/call-result
+methods) is likewise rejected; only approved contract/schema receivers,
+bounded pure receivers/data methods, and local object/class methods with
+raw-capability-free bodies are proven delegation. Barrel `export ... from` re-exports are checked like
+imports against the exact canonical resolved supplied path (or its
+`/index`): a same-named file in another directory does not satisfy an
+import, root-escaping imports and duplicate canonical supplied paths
+are EC110, and directory `/index` resolution applies only to
+extensionless specifiers (an explicit `./helper.js` is not satisfied
+by a supplied `helper/index.ts`). Iteration callbacks follow the same proof rule: inline
+callbacks are checked as loop bodies, a named local callback is proven
+from its body (I/O body = EC106, pure body passes), and an
+imported/member/unresolved callback or per-item imported helper call
+is EC110.
+EC207 route collision stays with the compiler.

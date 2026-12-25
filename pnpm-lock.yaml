@@ -18,7 +18,11 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.8)
 
-  packages/checker: {}
+  packages/checker:
+    dependencies:
+      typescript:
+        specifier: ^5.7.2
+        version: 5.9.3
 
   packages/cli: {}
 

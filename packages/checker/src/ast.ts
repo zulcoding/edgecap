@@ -1,0 +1,1330 @@
+/**
+ * @edgecap/checker — TypeScript AST/source rules (issue #4):
+ * EC101-EC103, EC106, EC109-EC111, EC201-EC204. (EC104/EC105 are the
+ * EXPLAIN gate in ./explain.ts; EC107/EC108 are wrangler snapshot rules.)
+ *
+ * Pure, offline, deterministic: callers pass already-read source files;
+ * this module parses them with the TypeScript compiler API, never
+ * executes them, never reads disk, and never calls Cloudflare.
+ *
+ * Honest boundary (Dot R4): static AST cannot prove arbitrary TypeScript
+ * safe. Safe mode (default) therefore defines a supported subset and
+ * fails closed: non-literal route policy, transitive imports that were
+ * not supplied for checking, dynamic import/eval/Function, `any`,
+ * suppressions, and raw env/SQL/fetch/cache/Response bypass inside
+ * edgecap route handlers are EC110 errors, not presumed safe. Hono/raw
+ * mode is advisory for the quota traps (N+1, SQL interpolation, raw
+ * unbounded body, KV session writes) but the same fail-closed rules
+ * apply to constructs the checker cannot model. EC101
+ * (auth + public cache) is nonsuppressible: suppression comments are
+ * themselves EC110 and never silence EC101.
+ *
+ * Route qualification is inline-only (Dot PR26 R1): route() config and
+ * handler must be an object literal / inline function in the call itself.
+ * A named config object, aliased route(), or named/imported handler is
+ * EC110, never silently unassessed — otherwise EC101/EC110 could be
+ * bypassed by moving the policy or raw capability use one identifier
+ * away. The same applies to Hono handlers, barrel `export ... from`
+ * re-exports (checked like imports, exact canonical resolved path, no
+ * same-suffix guessing, no root escape), and iteration callbacks: a
+ * named local callback is proven from its body (I/O body = EC106),
+ * an imported/member/unresolved callback is EC110. Member delegation
+ * from a handler (service.load(), ns.load(), helper["load"]()) is
+ * likewise proven only for approved contract/schema receivers, bounded
+ * pure receivers/data methods, and local object/class methods whose
+ * bodies touch no raw capability.
+ */
+import ts from "typescript";
+import type { CheckResult, Diagnostic, DiagnosticCode } from "./index.js";
+
+export interface SourceFileInput {
+  path: string;
+  source: string;
+}
+
+export interface SourceCheckInput {
+  files: readonly SourceFileInput[];
+  framework?: "edgecap" | "hono" | "raw";
+  /** Default true. Safe mode rejects unproven constructs (EC110). */
+  safeMode?: boolean;
+}
+
+/** JSON body cap on Free: streaming maxBytes must stay <= 64KiB. */
+export const MAX_JSON_BODY_BYTES = 64 * 1024;
+/** Upload cap v1: file schema max must stay <= 512KiB (template images <=256KiB). */
+export const MAX_UPLOAD_BYTES = 512 * 1024;
+/** Cloudflare Free external subrequests per invocation. */
+export const FREE_EXTERNAL_SUBREQUESTS = 50;
+/** Cloudflare Free internal (D1/KV/R2) subrequests per invocation. */
+export const FREE_INTERNAL_SUBREQUESTS = 1000;
+
+const ALLOWED_PACKAGES = new Set(["hono", "@edgecap/contract", "@edgecap/checker"]);
+const DB_METHODS = new Set(["prepare", "exec", "query", "run", "all", "first", "batch"]);
+const BODY_METHODS = new Set(["json", "text", "arrayBuffer", "formData", "blob"]);
+const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options", "all"]);
+const ROUTE_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
+const ITERATION_METHODS = new Set([
+  "forEach", "map", "flatMap", "filter", "find", "findIndex", "findLast",
+  "findLastIndex", "some", "every", "reduce", "reduceRight", "sort",
+]);
+/** Receivers whose methods are bounded/pure (no capability access). */
+const PURE_RECEIVERS = new Set([
+  "Math", "JSON", "Object", "Array", "String", "Number", "Boolean",
+  "BigInt", "Date", "Promise",
+]);
+/**
+ * Bounded pure data methods. Only consulted after provenance checks:
+ * a local/imported service object method with one of these names is
+ * still proven from its body (or rejected), never trusted by name.
+ */
+const PURE_METHODS = new Set([
+  ...ITERATION_METHODS,
+  "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase",
+  "toLocaleLowerCase", "toLocaleUpperCase", "startsWith", "endsWith",
+  "includes", "indexOf", "lastIndexOf", "join", "slice", "substring",
+  "split", "replace", "replaceAll", "padStart", "padEnd", "repeat",
+  "concat", "flat", "at", "keys", "values", "entries", "toString",
+  "valueOf", "toFixed", "toPrecision", "toExponential", "toISOString",
+  "getTime", "charAt", "charCodeAt", "codePointAt", "normalize",
+  "match", "matchAll", "search", "reverse",
+]);
+/** Identifier callees/callbacks with no capability access, proven pure. */
+const PURE_GLOBALS = new Set([
+  "String", "Number", "Boolean", "BigInt", "Array", "Object",
+  "parseInt", "parseFloat", "isNaN", "isFinite",
+  "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI",
+  "structuredClone", "atob", "btoa",
+]);
+
+interface RouteCtx {
+  method: string | undefined;
+  auth: string | undefined; // "public" | "session" | "role" | undefined=unknown
+  cacheNone: boolean | undefined;
+  budgetExternal: number | undefined;
+  handler: ts.Node | undefined;
+  /** Inline handler parameter names (ctx): no callable methods in contract. */
+  handlerParams?: Set<string>;
+  node: ts.Node;
+  framework: "edgecap" | "hono";
+}
+
+function diag(
+  sf: ts.SourceFile,
+  node: ts.Node,
+  code: DiagnosticCode,
+  severity: "error" | "warning",
+  message: string,
+  fix: string,
+): Diagnostic {
+  const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+  const file = sf.fileName;
+  return {
+    code,
+    severity,
+    path: `${file}:${pos.line + 1}:${pos.character + 1}`,
+    file,
+    line: pos.line + 1,
+    column: pos.character + 1,
+    message,
+    fix,
+  };
+}
+
+function propName(node: ts.PropertyAssignment | ts.ShorthandPropertyAssignment): string | undefined {
+  return node.name && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
+    ? node.name.text
+    : undefined;
+}
+
+function objectProps(node: ts.Node | undefined): Map<string, ts.Expression> | undefined {
+  if (!node || !ts.isObjectLiteralExpression(node)) return undefined;
+  const out = new Map<string, ts.Expression>();
+  for (const p of node.properties) {
+    if (ts.isPropertyAssignment(p)) {
+      const n = propName(p);
+      if (n) out.set(n, p.initializer);
+    } else if (ts.isShorthandPropertyAssignment(p)) {
+      out.set(p.name.text, p.name);
+    } else {
+      return undefined; // spread/computed: unproven shape
+    }
+  }
+  return out;
+}
+
+function literalString(node: ts.Expression | undefined): string | undefined {
+  return node && ts.isStringLiteral(node) ? node.text : undefined;
+}
+
+function literalNumber(node: ts.Expression | undefined): number | undefined {
+  if (!node) return undefined;
+  if (ts.isNumericLiteral(node)) return Number(node.text);
+  if (ts.isBinaryExpression(node)) {
+    const l = literalNumber(node.left);
+    const r = literalNumber(node.right);
+    if (l === undefined || r === undefined) return undefined;
+    if (node.operatorToken.kind === ts.SyntaxKind.AsteriskToken) return l * r;
+    if (node.operatorToken.kind === ts.SyntaxKind.PlusToken) return l + r;
+  }
+  if (ts.isParenthesizedExpression(node)) return literalNumber(node.expression);
+  return undefined;
+}
+
+function calleeName(node: ts.CallExpression): string | undefined {
+  const e = node.expression;
+  if (ts.isIdentifier(e)) return e.text;
+  if (ts.isPropertyAccessExpression(e)) return e.name.text;
+  return undefined;
+}
+
+function receiverText(sf: ts.SourceFile, node: ts.CallExpression): string {
+  return ts.isPropertyAccessExpression(node.expression)
+    ? node.expression.expression.getText(sf)
+    : "";
+}
+
+function isDbCall(sf: ts.SourceFile, node: ts.CallExpression): boolean {
+  const name = calleeName(node);
+  if (!name || !DB_METHODS.has(name)) return false;
+  const recv = receiverText(sf, node);
+  return /\b(db|DB|d1|D1|database|env\.\w+|ctx\.db)\b/.test(recv) || name === "prepare" || name === "batch";
+}
+
+function isKvWrite(sf: ts.SourceFile, node: ts.CallExpression): "session" | "kv" | undefined {
+  const name = calleeName(node);
+  if (name !== "put" && name !== "delete") return undefined;
+  const recv = receiverText(sf, node);
+  if (/session/i.test(recv)) return "session";
+  if (/\b(kv|KV|env\.[A-Z_]*KV|cache_kv)\b/.test(recv) || /\.KV\b/.test(recv)) return "kv";
+  return undefined;
+}
+
+function isFetchCall(node: ts.CallExpression): boolean {
+  if (ts.isIdentifier(node.expression)) return node.expression.text === "fetch";
+  // globalThis.fetch / window.fetch / self.fetch are the same capability.
+  return ts.isPropertyAccessExpression(node.expression) &&
+    node.expression.name.text === "fetch" &&
+    ts.isIdentifier(node.expression.expression) &&
+    ["globalThis", "window", "self"].includes(node.expression.expression.text);
+}
+
+function isIoCall(sf: ts.SourceFile, node: ts.CallExpression): boolean {
+  return isDbCall(sf, node) || isKvWrite(sf, node) !== undefined || isFetchCall(node) ||
+    (calleeName(node) === "get" && /\b(kv|KV|session)/i.test(receiverText(sf, node)));
+}
+
+export function checkSourceFiles(input: SourceCheckInput): CheckResult {
+  const diagnostics: Diagnostic[] = [];
+  const safeMode = input.safeMode !== false;
+  const files = Array.isArray(input?.files) ? input.files : [];
+  if (files.length === 0) {
+    return {
+      ok: false,
+      diagnostics: [{
+        code: "EC110", severity: "error", path: "files",
+        message: "No source files supplied: AST rules cannot verify anything (UNVERIFIED, not presumed safe).",
+        fix: "Pass { files: [{ path, source }] } including every transitive local import.",
+      }],
+    };
+  }
+  // Exact canonical supplied paths only: no same-suffix guessing, and a
+  // path that escapes the supplied root or duplicates another supplied
+  // file after canonicalization is ambiguous/unproven (EC110 below).
+  const knownPaths = new Set<string>();
+  const duplicatePaths = new Set<string>();
+  for (const f of files) {
+    const c = canonicalPath(f.path);
+    if (c !== undefined) {
+      if (knownPaths.has(c)) duplicatePaths.add(c);
+      knownPaths.add(c);
+    }
+  }
+  const seenPaths = new Set<string>();
+
+  for (const file of files) {
+    const sf = ts.createSourceFile(file.path, file.source, ts.ScriptTarget.Latest, true);
+    const routes: RouteCtx[] = [];
+    const canon = canonicalPath(file.path);
+    if (safeMode && canon === undefined) {
+      diagnostics.push(diag(sf, sf, "EC110", "error",
+        `Supplied path ${JSON.stringify(file.path)} escapes the checked root: its identity is UNPROVEN.`,
+        "Supply files with root-relative paths like \"src/app.ts\" and include every transitive local file."));
+    }
+    if (safeMode && canon !== undefined && duplicatePaths.has(canon) && seenPaths.has(canon)) {
+      diagnostics.push(diag(sf, sf, "EC110", "error",
+        `Supplied path ${JSON.stringify(file.path)} duplicates another supplied file after canonicalization (${canon}): which source an import resolves to is ambiguous.`,
+        "Supply each canonical file exactly once (one of .ts/.js, no ./ or ../ aliases of the same file)."));
+    }
+    if (canon !== undefined) seenPaths.add(canon);
+    const imports = collectImports(sf);
+    const delegates = collectLocalDelegates(sf);
+    const localFunctions = delegates.functions;
+    // Local functions whose body performs (or delegates to) I/O (N+1).
+    const ioFunctions = new Set<string>();
+    collectIoFunctions(sf, delegates, imports.unproven, ioFunctions);
+
+    const visit = (node: ts.Node, route: RouteCtx | undefined, inLoop: boolean): void => {
+      // --- comments: suppressions are EC110 and never honored ---
+      // (handled once per file below)
+
+      // --- imports / barrel re-exports: transitive restriction ---
+      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+        checkImport(sf, node, node.moduleSpecifier.text, knownPaths, safeMode, diagnostics);
+      }
+      if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        // Barrel `export ... from` pulls in the same transitive code as an
+        // import; it must not bypass the supplied-source contract.
+        checkImport(sf, node, node.moduleSpecifier.text, knownPaths, safeMode, diagnostics);
+      }
+      if (ts.isImportEqualsDeclaration(node) && safeMode) {
+        diagnostics.push(diag(sf, node, "EC110", "error",
+          "import-equals / require-style binding is outside the supported subset and cannot be statically proven.",
+          "Use a static ES import of a supplied local file or an allowed package."));
+      }
+      // Aliasing a capability/route constructor one identifier away must
+      // not move it outside the rules that name it (route/fetch/eval/...).
+      if (safeMode && ts.isVariableDeclaration(node) && node.initializer) {
+        const init = node.initializer;
+        const aliased =
+          (ts.isIdentifier(init) &&
+            (imports.routeNames.has(init.text) ||
+              ["fetch", "eval", "Function", "Response"].includes(init.text)) &&
+            !(ts.isIdentifier(node.name) && node.name.text === init.text)) ||
+          ((ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) &&
+            accessedName(init) === "route") ||
+          (ts.isObjectBindingPattern(node.name) &&
+            node.name.elements.some((el) =>
+              (el.propertyName && (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName))
+                ? el.propertyName.text
+                : ts.isIdentifier(el.name) ? el.name.text : undefined) === "route"));
+        if (aliased) {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            "Aliasing route/fetch/eval/Function/Response to another name is outside the supported subset: the alias would escape the rules that qualify the original.",
+            "Call route({...}) inline with a literal config and inline handler; use approved capabilities directly, never through an alias."));
+        }
+      }
+      if (safeMode && ts.isBinaryExpression(node) &&
+          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(node.right) &&
+          (imports.routeNames.has(node.right.text) ||
+            ["fetch", "eval", "Function", "Response"].includes(node.right.text)) &&
+          !(ts.isIdentifier(node.left) && node.left.text === node.right.text)) {
+        diagnostics.push(diag(sf, node, "EC110", "error",
+          "Assigning route/fetch/eval/Function/Response to another name is outside the supported subset: the alias would escape the rules that qualify the original.",
+          "Call route({...}) inline with a literal config and inline handler; use approved capabilities directly, never through an alias."));
+      }
+      // contract["route"](...) / globalThis["fetch"] style element access
+      if (safeMode && ts.isElementAccessExpression(node)) {
+        const accessed = accessedName(node);
+        const globalRecv = ts.isIdentifier(node.expression) &&
+          ["globalThis", "window", "self"].includes(node.expression.text);
+        if (accessed !== undefined &&
+            (["route", "eval", "Function", "fetch"].includes(accessed) ||
+              (globalRecv && ["env", "caches", "Response"].includes(accessed)))) {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            `Element-access ${JSON.stringify(accessed)} is outside the supported subset: it reaches a qualified capability without naming it statically.`,
+            "Use the direct named form (route({...}) inline, approved capabilities) so the checker can qualify it."));
+        }
+      }
+      if (safeMode && ts.isNewExpression(node)) {
+        const ctor = ts.isIdentifier(node.expression) ? node.expression.text
+          : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : undefined;
+        if (ctor !== undefined && (imports.routeNames.has(ctor) || ctor === "Proxy")) {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            `new ${ctor}(...) is outside the supported subset and cannot be statically qualified.`,
+            "Call route({...}) inline with a literal config and inline handler; do not wrap capabilities in a Proxy."));
+        }
+      }
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        if (safeMode) diagnostics.push(diag(sf, node, "EC110", "error",
+          "Dynamic import() is outside the supported subset: the checker cannot prove what code loads at runtime.",
+          "Use a static import of a supplied local file or an allowed package (hono, @edgecap/contract)."));
+      }
+      if (ts.isCallExpression(node) && calleeName(node) === "require") {
+        if (safeMode) diagnostics.push(diag(sf, node, "EC110", "error",
+          "require() is outside the supported subset and cannot be statically proven.",
+          "Use a static ES import of a supplied local file or an allowed package."));
+      }
+      if ((ts.isCallExpression(node) && calleeName(node) === "eval") ||
+          (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Function")) {
+        diagnostics.push(diag(sf, node, "EC110", "error",
+          "eval/Function executes unproven code and bypasses every static rule.",
+          "Remove dynamic code execution; write the logic as checked static code."));
+      }
+      // any / as any
+      if (node.kind === ts.SyntaxKind.AnyKeyword) {
+        diagnostics.push(diag(sf, node, "EC110", "error",
+          "`any` disables the type proof the checker and compiler rely on (safe-mode reject).",
+          "Use a bounded schema (s.*) or a concrete type; unknown input goes through route input validation."));
+      }
+
+      let childRoute = route;
+      let childLoop = inLoop;
+
+      if (ts.isCallExpression(node)) {
+        const name = calleeName(node);
+        const recv = receiverText(sf, node);
+        // Indirect route invocation: route.call/apply/bind(null, config)
+        if (safeMode && name && ["call", "apply", "bind"].includes(name) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.expression) &&
+            imports.routeNames.has(node.expression.expression.text)) {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            `route.${name}(...) invokes the route constructor indirectly: auth/cache/budget policy is UNPROVEN.`,
+            "Call route({ method, path, auth, cache, budget, input, output, handler }) directly with a literal config and inline handler."));
+        }
+        if (safeMode && ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.expression) &&
+            node.expression.expression.text === "Reflect") {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            "Reflect.* is outside the supported subset: it can reach qualified capabilities without naming them statically.",
+            "Use direct named calls (route({...}) inline, approved capabilities) so the checker can qualify them."));
+        }
+        // --- edgecap route(...) — EVERY argument shape is assessed ---
+        // Requiring an object literal before calling checkEdgecapRoute let
+        // route(config) skip EC101/EC110 entirely (Dot PR26 P1). A named,
+        // computed, or missing config is now EC110 inside the check.
+        const isRouteCall =
+          (ts.isIdentifier(node.expression) && imports.routeNames.has(node.expression.text)) ||
+          (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "route" &&
+            // app.route("/sub", subApp) is a Hono mount, not edgecap route();
+            // the sub-app's own registrations are checked where defined.
+            !(node.arguments[0] && ts.isStringLiteral(node.arguments[0])));
+        if (isRouteCall) {
+          childRoute = checkEdgecapRoute(sf, node, diagnostics, safeMode);
+          routes.push(childRoute);
+        }
+        // --- Hono app.get/post/...("/path", handler) ---
+        if (name && HTTP_METHODS.has(name) && ts.isPropertyAccessExpression(node.expression) &&
+            node.arguments[0] && ts.isStringLiteral(node.arguments[0]) &&
+            node.arguments[0].text.startsWith("/")) {
+          const handler = node.arguments[node.arguments.length - 1];
+          childRoute = {
+            method: name.toUpperCase(), auth: undefined, cacheNone: undefined,
+            budgetExternal: undefined, handler, node, framework: "hono",
+          };
+          routes.push(childRoute);
+          // Named/imported handler or middleware references are never
+          // visited with this route context, so raw body/KV/cache use in
+          // their declarations would pass unassessed. Inline only.
+          if (safeMode && (node.arguments.length < 2 ||
+              node.arguments.slice(1).some((a) =>
+                !ts.isArrowFunction(a) && !ts.isFunctionExpression(a)))) {
+            diagnostics.push(diag(sf, node, "EC110", "error",
+              "Hono route handler/middleware must be an inline function in safe mode; a named or imported reference is never visited with route context (raw body, KV writes, and cache policy would be UNPROVEN).",
+              "Inline the handler: app.get(\"/path\", async (c) => { ... }) so every rule sees it with its route."));
+          }
+          if (name === "get" && handler &&
+              (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) &&
+              !handlerTextHasCache(sf, handler)) {
+            diagnostics.push(diag(sf, node, "EC201", "warning",
+              "Public Hono GET route declares no cache policy: every hit runs the Worker and burns the 100k/day Free quota.",
+              "Add an explicit Cache-Control policy for anonymous GET (browser cache saves quota), or document cache:'none' intent in edgecap route config."));
+          }
+        }
+        // Hono middleware / app.on(method, path, handler): handlers run on
+        // read paths too, so qualify them with a GET route context and
+        // require inline functions like app.get handlers.
+        if ((name === "use" || name === "on") &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            /(^|\.)(app|router|server)$/.test(recv)) {
+          const fnArgs = node.arguments.filter((a) => !ts.isStringLiteral(a));
+          if (safeMode && (fnArgs.length === 0 ||
+              fnArgs.some((a) => !ts.isArrowFunction(a) && !ts.isFunctionExpression(a)))) {
+            diagnostics.push(diag(sf, node, "EC110", "error",
+              `Hono ${recv}.${name}(...) handler/middleware must be an inline function in safe mode; a named or imported reference is never visited with route context (raw body, KV writes, and cache policy would be UNPROVEN).`,
+              `Inline the handler: ${recv}.${name}(async (c, next) => { ... }) so every rule sees it with its route.`));
+          }
+          childRoute = {
+            method: name === "on" && node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+              ? node.arguments[0].text.toUpperCase() : "GET",
+            auth: undefined, cacheNone: undefined, budgetExternal: undefined,
+            handler: fnArgs[fnArgs.length - 1], node, framework: "hono",
+          };
+          routes.push(childRoute);
+        } else if (safeMode && name && HTTP_METHODS.has(name) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            /(^|\.)(app|router|server)$/.test(recv) && node.arguments.length >= 2 &&
+            !(node.arguments[0] && ts.isStringLiteral(node.arguments[0]) &&
+              node.arguments[0].text.startsWith("/"))) {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            `Route registration ${recv}.${name}(...) with a non-literal path is UNPROVEN: the handler cannot be qualified with a route context.`,
+            "Register routes with a literal path and inline handler: app.get(\"/path\", async (c) => { ... })."));
+        }
+        // Iteration callbacks: inline bodies are visited as loop bodies; a
+        // named local callback is proven from its body (I/O body = EC106,
+        // pure body = ok); imported/member/unresolved callbacks cannot be
+        // proven per-item and are EC110 in safe mode.
+        if (name && ITERATION_METHODS.has(name) && node.arguments[0]) {
+          if (safeMode && route?.framework === "edgecap" &&
+              !isProvenMemberCall(node, delegates, imports, route.handlerParams, new Set())) {
+            diagnostics.push(diag(sf, node, "EC110", "error",
+              `Edgecap handler delegates to an unproven member call .${name}(...): a local/imported service method is not qualified by this route's auth/cache/budget policy.`,
+              "Iterate plain data in the handler, define a proven pure local helper, or use approved contract capabilities (ctx, sql tag, fail)."));
+          }
+          const cb = node.arguments[0];
+          if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+            visit(node.expression, route, inLoop);
+            visit(cb, route, true);
+            for (const a of node.arguments.slice(1)) visit(a, route, inLoop);
+            return;
+          }
+          if (ts.isIdentifier(cb) && ioFunctions.has(cb.text)) {
+            diagnostics.push(diag(sf, node, "EC106", "error",
+              `I/O callback ${cb.text} passed to .${name}(...) runs once per item (N+1): one subrequest/row-scan per item burns D1 rows-read and subrequest quota on Free.`,
+              "Batch it: one query with IN (...) / db.batch([...]), or a JOIN; then map results in memory."));
+            visit(node.expression, route, inLoop);
+            for (const a of node.arguments.slice(1)) visit(a, route, inLoop);
+            return;
+          }
+          if (ts.isIdentifier(cb) && (localFunctions.has(cb.text) || PURE_GLOBALS.has(cb.text))) {
+            // Proven: local body collected above has no I/O/imported call,
+            // or a pure global conversion. Body already visited standalone.
+            visit(node.expression, route, inLoop);
+            for (const a of node.arguments.slice(1)) visit(a, route, inLoop);
+            return;
+          }
+          if (safeMode) {
+            diagnostics.push(diag(sf, node, "EC110", "error",
+              `Callback passed to .${name}(...) is not an inline function or a proven local function: whether it performs I/O once per item (N+1) is UNPROVEN.`,
+              "Inline the callback, define it locally in this file so its body can be proven, or batch the I/O outside the iteration."));
+            visit(node.expression, route, inLoop);
+            visit(cb, route, inLoop);
+            for (const a of node.arguments.slice(1)) visit(a, route, inLoop);
+            return;
+          }
+        }
+
+        checkCall(sf, node, route, inLoop, ioFunctions, delegates, imports, safeMode, diagnostics);
+      }
+
+      if (ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node) ||
+          ts.isWhileStatement(node) || ts.isDoStatement(node)) {
+        childLoop = true;
+      }
+
+      // Raw bypass inside edgecap route handler
+      if (route?.framework === "edgecap" && safeMode) {
+        if (((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+              ts.isIdentifier(node.expression) &&
+              (node.expression.text === "env" || node.expression.text === "caches")) ||
+            (ts.isVariableDeclaration(node) && node.initializer &&
+              ts.isIdentifier(node.initializer) &&
+              (node.initializer.text === "env" || node.initializer.text === "caches"))) {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            "Raw env/caches access (including aliasing or destructuring the binding) inside an edgecap route handler bypasses contract capabilities (auth/cache/budget proof).",
+            "Use ctx.input/ctx.user and approved capabilities (sql tag, generated client); raw bindings belong in locked template code, not generated routes."));
+        }
+        if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Response") {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            "new Response inside an edgecap route handler bypasses output schema, cache policy, and error envelope.",
+            "Return the typed output value or fail(...) and let the compiler emit the Response."));
+        }
+        if (ts.isTaggedTemplateExpression(node) &&
+            !(ts.isIdentifier(node.tag) && imports.allowed.has(node.tag.text))) {
+          diagnostics.push(diag(sf, node, "EC110", "error",
+            "Tagged template with an unproven tag inside an edgecap route handler delegates to code this route's auth/cache/budget policy cannot qualify (only the approved sql tag is proven).",
+            "Use the sql`` tagged template from @edgecap/contract, or plain string building with bounded pure methods."));
+        }
+      }
+
+      ts.forEachChild(node, (child) => visit(child, childRoute, childLoop));
+    };
+    visit(sf, undefined, false);
+    checkSuppressions(sf, file, diagnostics);
+    void routes;
+  }
+
+  diagnostics.sort((a, b) => a.path.localeCompare(b.path) || a.code.localeCompare(b.code));
+  return { ok: diagnostics.every((d) => d.severity !== "error"), diagnostics };
+}
+
+/**
+ * Canonical root-relative path: "." segments dropped, ".." resolved,
+ * source extension stripped. Returns undefined when the path escapes the
+ * root — such a path can never be satisfied by a supplied file.
+ */
+function canonicalPath(p: string): string | undefined {
+  const parts: string[] = [];
+  for (const seg of p.replace(/\\/g, "/").split("/")) {
+    if (seg === "." || seg === "") continue;
+    if (seg === "..") {
+      if (parts.length === 0) return undefined;
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.join("/").replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/, "");
+}
+
+function accessedName(
+  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+): string | undefined {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  return ts.isStringLiteral(node.argumentExpression)
+    ? node.argumentExpression.text
+    : undefined;
+}
+
+interface ImportBindings {
+  /** Local names imported from non-approved sources (relative/unapproved). */
+  unproven: Set<string>;
+  /** Local names imported from approved packages (hono/@edgecap/*). */
+  allowed: Set<string>;
+  /** Local names that invoke the edgecap route constructor. */
+  routeNames: Set<string>;
+}
+
+function collectImports(sf: ts.SourceFile): ImportBindings {
+  const out: ImportBindings = {
+    unproven: new Set(), allowed: new Set(), routeNames: new Set(["route"]),
+  };
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const pkg = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0] ?? spec;
+    const approved = ALLOWED_PACKAGES.has(pkg);
+    const clause = stmt.importClause;
+    if (!clause) continue;
+    const bind = (local: string, original: string): void => {
+      (approved ? out.allowed : out.unproven).add(local);
+      if (original === "route") out.routeNames.add(local);
+    };
+    if (clause.name) bind(clause.name.text, "default");
+    const bindings = clause.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) {
+      bind(bindings.name.text, "*");
+    } else if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        bind(el.name.text, el.propertyName ? el.propertyName.text : el.name.text);
+      }
+    }
+  }
+  return out;
+}
+
+function collectLocalFunctions(sf: ts.SourceFile): Map<string, ts.Node> {
+  const out = new Map<string, ts.Node>();
+  const walk = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name && node.body) {
+      out.set(node.name.text, node.body);
+    }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) {
+      out.set(node.name.text, node.initializer.body);
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(sf);
+  return out;
+}
+
+/**
+ * Everything an inline handler could delegate to by member call, with the
+ * bodies needed to prove (or reject) that delegation: local object
+ * methods (incl. nested objects, getters, shorthand, later assignment),
+ * class methods + instances, and plain aliases. Imported/namespace
+ * receivers have no local body and are therefore unproven.
+ */
+interface LocalDelegates {
+  functions: Map<string, ts.Node>;
+  /** "service.load" / "service.inner.load" -> method body */
+  objectMethods: Map<string, ts.Node>;
+  objectNames: Set<string>;
+  /** "Service.load" -> method body */
+  classMethods: Map<string, ts.Node>;
+  /** variable -> class name for `const svc = new Service()` */
+  instanceClass: Map<string, string>;
+  /** variable -> aliased identifier `const svc = service` */
+  aliases: Map<string, string>;
+}
+
+function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
+  const out: LocalDelegates = {
+    functions: collectLocalFunctions(sf),
+    objectMethods: new Map(), objectNames: new Set(),
+    classMethods: new Map(), instanceClass: new Map(), aliases: new Map(),
+  };
+  const collectObject = (prefix: string, obj: ts.ObjectLiteralExpression): void => {
+    out.objectNames.add(prefix.split(".")[0]!);
+    for (const prop of obj.properties) {
+      const key = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+        ? `${prefix}.${prop.name.text}` : undefined;
+      if (key === undefined) continue;
+      if ((ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) && prop.body) {
+        out.objectMethods.set(key, prop.body);
+      } else if (ts.isPropertyAssignment(prop)) {
+        const init = prop.initializer;
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          out.objectMethods.set(key, init.body);
+        } else if (ts.isObjectLiteralExpression(init)) {
+          collectObject(key, init);
+        } else if (ts.isIdentifier(init) && out.functions.has(init.text)) {
+          out.objectMethods.set(key, out.functions.get(init.text)!);
+        }
+      } else if (ts.isShorthandPropertyAssignment(prop) && out.functions.has(prop.name.text)) {
+        out.objectMethods.set(key, out.functions.get(prop.name.text)!);
+      }
+    }
+  };
+  const collectClass = (className: string, members: readonly ts.ClassElement[]): void => {
+    for (const member of members) {
+      if ((ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member)) &&
+          member.body && member.name &&
+          (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) {
+        out.classMethods.set(`${className}.${member.name.text}`, member.body);
+      }
+      // Arrow-function class fields: load = async () => { ... }
+      if (ts.isPropertyDeclaration(member) && member.initializer &&
+          (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer)) &&
+          member.name && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) {
+        out.classMethods.set(`${className}.${member.name.text}`, member.initializer.body);
+      }
+    }
+  };
+  const walk = (node: ts.Node): void => {
+    if (ts.isClassDeclaration(node) && node.name) collectClass(node.name.text, node.members);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const name = node.name.text;
+      const init = node.initializer;
+      if (ts.isObjectLiteralExpression(init)) collectObject(name, init);
+      else if (ts.isIdentifier(init)) out.aliases.set(name, init.text);
+      else if (ts.isNewExpression(init) && ts.isIdentifier(init.expression)) {
+        out.instanceClass.set(name, init.expression.text);
+      } else if (ts.isClassExpression(init)) collectClass(name, init.members);
+    }
+    // service.load = async () => { ... } after declaration
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) && ts.isIdentifier(node.left.expression) &&
+        (ts.isArrowFunction(node.right) || ts.isFunctionExpression(node.right))) {
+      out.objectNames.add(node.left.expression.text);
+      out.objectMethods.set(
+        `${node.left.expression.text}.${node.left.name.text}`, node.right.body);
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(sf);
+  return out;
+}
+
+function resolveAlias(name: string, delegates: LocalDelegates): string {
+  const seen = new Set<string>();
+  let current = name;
+  while (delegates.aliases.has(current) && !seen.has(current)) {
+    seen.add(current);
+    current = delegates.aliases.get(current)!;
+  }
+  return current;
+}
+
+function checkImport(
+  sf: ts.SourceFile, node: ts.Node, spec: string,
+  knownPaths: Set<string>, safeMode: boolean, out: Diagnostic[],
+): void {
+  if (!safeMode) return;
+  if (spec.startsWith("node:") || ["fs", "child_process", "net", "http", "https", "os", "path"].includes(spec)) {
+    out.push(diag(sf, node, "EC110", "error",
+      `Import of ${JSON.stringify(spec)} is outside the Workers supported subset and cannot run/prove on Cloudflare Free.`,
+      "Remove Node built-ins; use Workers APIs through approved capabilities."));
+    return;
+  }
+  if (spec.startsWith("/") || spec.startsWith("\\") || spec.includes("\\")) {
+    out.push(diag(sf, node, "EC110", "error",
+      `Import ${JSON.stringify(spec)} is not a root-relative or approved package specifier: its target is UNPROVEN.`,
+      "Use a relative import of a supplied local file (\"./helper.js\") or an allowed package (hono, @edgecap/contract)."));
+    return;
+  }
+  if (spec.startsWith(".")) {
+    // Resolve relative to the importing file's directory and require an
+    // EXACT canonical supplied path (or its /index). A same-named file in
+    // another directory never satisfies the import, and escaping the
+    // supplied root is rejected rather than clamped.
+    const importer = canonicalPath(sf.fileName);
+    const dir = importer === undefined ? [] : importer.split("/").slice(0, -1);
+    const parts = [...dir];
+    let escapes = importer === undefined;
+    for (const seg of spec.split("/")) {
+      if (seg === "." || seg === "") continue;
+      else if (seg === "..") {
+        if (parts.length === 0) escapes = true;
+        else parts.pop();
+      } else parts.push(seg);
+    }
+    const resolved = escapes ? undefined : canonicalPath(parts.join("/"));
+    // Directory-index resolution only for extensionless specifiers: an
+    // explicit "./helper.js" names that file, and a supplied
+    // helper/index.ts is a different module that must not satisfy it.
+    const explicitExtension =
+      /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|json)$/.test(spec.split("/").pop() ?? "");
+    if (resolved === undefined ||
+        (!knownPaths.has(resolved) &&
+          (explicitExtension || !knownPaths.has(`${resolved}/index`)))) {
+      out.push(diag(sf, node, "EC110", "error",
+        escapes
+          ? `Transitive import ${JSON.stringify(spec)} escapes the supplied root: its code is UNPROVEN and cannot be satisfied by a same-named supplied file.`
+          : `Transitive import ${JSON.stringify(spec)} was not supplied to the checker at its exact resolved path: its code is UNPROVEN (it could read private data or bypass cache/auth).`,
+        "Include every transitive local file in checkSourceFiles({ files }) at its exact root-relative path so the whole route graph is checked."));
+    }
+    return;
+  }
+  const pkg = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0] ?? spec;
+  if (!ALLOWED_PACKAGES.has(pkg)) {
+    out.push(diag(sf, node, "EC110", "error",
+      `Package import ${JSON.stringify(spec)} is not in the approved capability set (hono, @edgecap/contract): unproven transitive code in safe mode.`,
+      "Remove the dependency, vendor it as supplied checked source, or get it approved into the capability set with review."));
+  }
+}
+
+function handlerTextHasCache(sf: ts.SourceFile, handler: ts.Node | undefined): boolean {
+  if (!handler) return false;
+  const text = handler.getText(sf);
+  return /Cache-Control|cache\s*\(|caches\.|header\(['"]cache/i.test(text);
+}
+
+function checkEdgecapRoute(
+  sf: ts.SourceFile, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
+): RouteCtx {
+  const props = objectProps(node.arguments[0]);
+  const ctx: RouteCtx = {
+    method: undefined, auth: undefined, cacheNone: undefined,
+    budgetExternal: undefined, handler: undefined, node, framework: "edgecap",
+  };
+  if (!props) {
+    if (safeMode) out.push(diag(sf, node, "EC110", "error",
+      "route() config is not an inline static object literal (named config object, spread, computed, or missing): auth/cache/budget policy is UNPROVEN and EC101 cannot be assessed.",
+      "Write route({ method, path, auth, cache, budget, input, output, handler }) inline with literal policy fields and an inline handler; do not pass a named config object."));
+    return ctx;
+  }
+  const method = literalString(props.get("method"));
+  ctx.method = method !== undefined && ROUTE_METHODS.has(method) ? method : undefined;
+  const path = literalString(props.get("path"));
+  const authNode = props.get("auth");
+  const authLiteral = literalString(authNode);
+  if (authLiteral === "public" || authLiteral === "session") {
+    ctx.auth = authLiteral;
+  } else {
+    const authProps = objectProps(authNode);
+    const role = authProps && authProps.size === 1
+      ? literalString(authProps.get("role")) : undefined;
+    ctx.auth = role !== undefined && role.length > 0 ? "role" : undefined;
+  }
+  const cacheNode = props.get("cache");
+  if (literalString(cacheNode) === "none") {
+    ctx.cacheNone = true;
+  } else {
+    const cacheProps = objectProps(cacheNode);
+    const browser = cacheProps ? literalNumber(cacheProps.get("browser")) : undefined;
+    const swr = cacheProps?.has("swr") ? literalNumber(cacheProps.get("swr")) : 0;
+    const edgeApi = cacheProps?.get("edgeApi");
+    const shapeOk = cacheProps !== undefined &&
+      [...cacheProps.keys()].every((k) => ["browser", "swr", "edgeApi"].includes(k)) &&
+      browser !== undefined && browser >= 0 &&
+      swr !== undefined && swr >= 0 &&
+      (edgeApi === undefined ||
+        edgeApi.kind === ts.SyntaxKind.TrueKeyword ||
+        edgeApi.kind === ts.SyntaxKind.FalseKeyword);
+    ctx.cacheNone = shapeOk ? false : undefined;
+  }
+  ctx.handler = props.get("handler");
+
+  if (safeMode && (ctx.method === undefined || path === undefined || !path.startsWith("/") ||
+      ctx.auth === undefined || ctx.cacheNone === undefined ||
+      !props.has("input") || !props.has("output"))) {
+    out.push(diag(sf, node, "EC110", "error",
+      "route() method/path/auth/cache/input/output must be static literals in safe mode (method GET|HEAD|POST|PUT|PATCH|DELETE, path \"/...\", auth \"public\"|\"session\"|{role:\"admin\"}, cache \"none\"|{browser:<seconds>}); a computed or malformed policy cannot be proven (unknown = reject).",
+      "Use literal method:\"GET\", path:\"/api/...\", auth:\"public\"|\"session\"|{role:\"admin\"}, cache:\"none\"|{browser:60}, with input/output schemas present."));
+  }
+  // Named/imported/member handler references are never visited with this
+  // route context: raw env/caches/Response/fetch in their declaration
+  // would otherwise receive a green result (Dot PR26 P1).
+  if (ctx.handler && (ts.isArrowFunction(ctx.handler) || ts.isFunctionExpression(ctx.handler))) {
+    ctx.handlerParams = new Set();
+    for (const param of ctx.handler.parameters) {
+      if (ts.isIdentifier(param.name)) ctx.handlerParams.add(param.name.text);
+      else for (const el of param.name.elements) {
+        if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+          ctx.handlerParams.add(el.name.text);
+        }
+      }
+    }
+  }
+  if (safeMode && !(ctx.handler &&
+      (ts.isArrowFunction(ctx.handler) || ts.isFunctionExpression(ctx.handler)))) {
+    out.push(diag(sf, ctx.handler ?? node, "EC110", "error",
+      "route() handler must be an inline function in safe mode; a named, imported, shorthand, or computed handler reference is never visited with route context, so raw capability use in its declaration is UNPROVEN.",
+      "Inline the handler: handler: async (ctx) => { ... } inside the route({...}) literal."));
+  }
+  // EC101 nonsuppressible
+  if (ctx.auth !== undefined && ctx.auth !== "public" && ctx.cacheNone === false) {
+    out.push(diag(sf, cacheNode ?? node, "EC101", "error",
+      `Authenticated route (auth=${ctx.auth}) declares a public cache policy: a shared/browser cache can serve one user's private response to another. Nonsuppressible.`,
+      "Set cache:\"none\" on every session/role route; cache only anonymous public GET responses."));
+  }
+  if (ctx.method !== undefined && ctx.method !== "GET" && ctx.method !== "HEAD" && ctx.cacheNone === false) {
+    out.push(diag(sf, cacheNode ?? node, "EC101", "error",
+      `Mutating route (${ctx.method}) declares a cache policy: non-GET responses must never be publicly cached. Nonsuppressible.`,
+      "Set cache:\"none\" on every non-GET/HEAD route."));
+  }
+  // EC201 public GET no cache
+  if (ctx.method === "GET" && ctx.auth === "public" && ctx.cacheNone === true) {
+    out.push(diag(sf, cacheNode ?? node, "EC201", "warning",
+      "Public GET route uses cache:\"none\": every anonymous hit runs the Worker against the 100k/day Free quota.",
+      "If the response is anonymous and stable, use cache:{browser:60}; browser cache is the quota-saving layer (Cache API still invokes the Worker)."));
+  }
+  // Budget EC111/EC204
+  const budget = objectProps(props.get("budget"));
+  if (budget) {
+    const maxBytes = literalNumber(budget.get("maxBytes"));
+    const external = literalNumber(budget.get("external"));
+    const internal = literalNumber(budget.get("internal"));
+    ctx.budgetExternal = external;
+    if (maxBytes !== undefined && maxBytes > MAX_JSON_BODY_BYTES) {
+      out.push(diag(sf, budget.get("maxBytes") ?? node, "EC111", "error",
+        `budget.maxBytes=${maxBytes} exceeds the ${MAX_JSON_BODY_BYTES}-byte (64KiB) JSON body cap: oversized bodies burn the 10ms CPU/128MB isolate budget on Free.`,
+        `Cap JSON bodies at <=${MAX_JSON_BODY_BYTES} bytes with streaming enforcement; uploads go through the bounded file schema (<=${MAX_UPLOAD_BYTES} bytes).`));
+    }
+    if (external !== undefined && external > FREE_EXTERNAL_SUBREQUESTS) {
+      out.push(diag(sf, budget.get("external") ?? node, "EC204", "warning",
+        `budget.external=${external} exceeds the Cloudflare Free limit of ${FREE_EXTERNAL_SUBREQUESTS} external subrequests per invocation (Cache API calls count too, +2 per edge-cache use).`,
+        `Reduce external calls to <=${FREE_EXTERNAL_SUBREQUESTS} (batch/cache); the platform will fail requests past the limit.`));
+    }
+    if (internal !== undefined && internal > FREE_INTERNAL_SUBREQUESTS) {
+      out.push(diag(sf, budget.get("internal") ?? node, "EC204", "warning",
+        `budget.internal=${internal} exceeds the Cloudflare Free limit of ${FREE_INTERNAL_SUBREQUESTS} internal (D1/KV/R2) subrequests per invocation.`,
+        `Batch D1 work (db.batch/IN lists) so internal subrequests stay <=${FREE_INTERNAL_SUBREQUESTS}.`));
+    }
+    if (safeMode && (maxBytes === undefined || external === undefined || internal === undefined)) {
+      out.push(diag(sf, props.get("budget") ?? node, "EC110", "error",
+        "budget.internal/external/maxBytes must be numeric literals in safe mode; a computed budget is UNPROVEN.",
+        "Write budget:{ internal: 2, external: 0, maxBytes: 16384 } with literal numbers."));
+    }
+  } else if (safeMode) {
+    out.push(diag(sf, node, "EC110", "error",
+      "route() budget is missing or not a static object literal: quota budget is UNPROVEN.",
+      "Add budget:{ internal, external, maxBytes } literals to every route."));
+  }
+  return ctx;
+}
+
+/**
+ * Local functions whose body performs I/O, delegates to another such
+ * local function (transitive, fixed point), or calls an imported
+ * (unproven) helper — calling any of them once per item is an N+1 shape.
+ * A local function absent from this set is proven I/O-free within this
+ * file, which is what licenses it as a named iteration callback.
+ */
+function collectIoFunctions(
+  sf: ts.SourceFile, delegates: LocalDelegates,
+  unprovenImports: Set<string>, out: Set<string>,
+): void {
+  const localFunctions = delegates.functions;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, body] of localFunctions) {
+      if (out.has(name)) continue;
+      let hasIo = false;
+      const inner = (n: ts.Node): void => {
+        if (ts.isCallExpression(n)) {
+          if (isIoCall(sf, n)) hasIo = true;
+          if (ts.isIdentifier(n.expression) &&
+              (out.has(n.expression.text) || unprovenImports.has(n.expression.text))) {
+            hasIo = true;
+          }
+          if (ts.isPropertyAccessExpression(n.expression) &&
+              ts.isIdentifier(n.expression.expression)) {
+            const root = resolveAlias(n.expression.expression.text, delegates);
+            if (unprovenImports.has(root) ||
+                ((delegates.objectNames.has(root) || delegates.instanceClass.has(root)) &&
+                  !PURE_METHODS.has(n.expression.name.text))) {
+              hasIo = true;
+            }
+          }
+        }
+        ts.forEachChild(n, inner);
+      };
+      inner(body);
+      if (hasIo) { out.add(name); changed = true; }
+    }
+  }
+}
+
+/**
+ * Is a member call (service.load(), ns.load(), helper["load"](), ...)
+ * proven safe to delegate to from an edgecap handler? Allowlist only:
+ * approved contract/schema receivers, bounded pure receivers, pure data
+ * methods on data-shaped receivers, and local object/class methods whose
+ * bodies transitively touch no raw capability. Imported/namespace,
+ * aliased-to-imported, call-result, ctx-method, and unresolved member
+ * delegation is unproven (Dot PR26 R2 P1).
+ */
+function isProvenMemberCall(
+  node: ts.CallExpression, delegates: LocalDelegates,
+  imports: ImportBindings, handlerParams: Set<string> | undefined,
+  seen: Set<string>,
+): boolean {
+  const expr = node.expression;
+  if (!ts.isPropertyAccessExpression(expr) && !ts.isElementAccessExpression(expr)) {
+    return true; // not a member call; identifier delegation handled elsewhere
+  }
+  const method = accessedName(expr);
+  if (method === undefined) return false; // computed member name
+  let receiver: ts.Expression = expr.expression;
+  while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+
+  const provenBody = (key: string, body: ts.Node | undefined): boolean =>
+    body !== undefined && !seen.has(key) &&
+    !bodyTouchesRawCapability(body, delegates, imports, new Set([...seen, key]));
+
+  if (ts.isIdentifier(receiver)) {
+    const root = resolveAlias(receiver.text, delegates);
+    if (imports.allowed.has(root)) return true;
+    if (handlerParams?.has(receiver.text)) return false; // ctx has no methods
+    if (imports.unproven.has(root)) return false;
+    // Local provenance before the pure-receiver name: a local object,
+    // class, or instance named JSON/Math/Object shadows the global and
+    // must be proven from its body, never trusted by name.
+    if (delegates.objectNames.has(root) || delegates.objectMethods.has(`${root}.${method}`)) {
+      return provenBody(`${root}.${method}`, delegates.objectMethods.get(`${root}.${method}`));
+    }
+    const className = delegates.instanceClass.get(root);
+    if (className !== undefined) {
+      return provenBody(`${className}.${method}`, delegates.classMethods.get(`${className}.${method}`));
+    }
+    if (delegates.classMethods.has(`${root}.${method}`)) {
+      return provenBody(`${root}.${method}`, delegates.classMethods.get(`${root}.${method}`));
+    }
+    if (PURE_RECEIVERS.has(root)) {
+      // Provenance-mutating Object methods would invalidate body proofs.
+      return !(root === "Object" &&
+        ["assign", "defineProperty", "defineProperties", "setPrototypeOf"].includes(method));
+    }
+    if (delegates.functions.has(root)) return false; // helper.call/apply/custom
+    // Plain local data variable: bounded pure methods only.
+    return PURE_METHODS.has(method);
+  }
+
+  if (ts.isPropertyAccessExpression(receiver) || ts.isElementAccessExpression(receiver)) {
+    // Receiver chain a.b.c: rebuild dotted path + root provenance.
+    const segments: string[] = [];
+    let cursor: ts.Expression = receiver;
+    while (ts.isPropertyAccessExpression(cursor) || ts.isElementAccessExpression(cursor)) {
+      const seg = accessedName(cursor);
+      if (seg === undefined) return false;
+      segments.unshift(seg);
+      cursor = cursor.expression;
+      while (ts.isParenthesizedExpression(cursor)) cursor = cursor.expression;
+    }
+    if (!ts.isIdentifier(cursor)) return PURE_METHODS.has(method);
+    const root = resolveAlias(cursor.text, delegates);
+    if (imports.allowed.has(root)) return true; // ns.s.obj(...), contract.s.*
+    if (imports.unproven.has(root)) return false;
+    if (handlerParams?.has(cursor.text)) return PURE_METHODS.has(method); // ctx.input.body.name.trim()
+    if (delegates.objectNames.has(root)) {
+      // Shadowed pure-receiver name (local JSON/Math object): prove body.
+      const key = [root, ...segments, method].join(".");
+      return provenBody(key, delegates.objectMethods.get(key));
+    }
+    if (PURE_RECEIVERS.has(root)) return PURE_METHODS.has(method); // Math.PI.toFixed()
+    if (delegates.instanceClass.has(root) || delegates.functions.has(root)) return false;
+    return PURE_METHODS.has(method); // plain data chain: user.profile.name.trim()
+  }
+
+  if (ts.isCallExpression(receiver)) {
+    if (["then", "catch", "finally"].includes(method)) return true;
+    const inner = receiver.expression;
+    // String(x).trim(), Array.from(x).join(): pure-global result + pure method
+    if (ts.isIdentifier(inner) && (PURE_GLOBALS.has(inner.text) || imports.allowed.has(inner.text))) {
+      return PURE_METHODS.has(method);
+    }
+    // s.str({...}).optional(): approved schema builder chain
+    if ((ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) &&
+        isProvenMemberCall(receiver, delegates, imports, handlerParams, seen)) {
+      let root: ts.Expression = inner.expression;
+      while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+        root = root.expression;
+      }
+      if (ts.isIdentifier(root) && imports.allowed.has(resolveAlias(root.text, delegates))) {
+        return true;
+      }
+      return PURE_METHODS.has(method); // ctx.input.name.trim().toUpperCase(), items.map(..).join()
+    }
+    return false; // getService().load() and other call-result delegation
+  }
+
+  if (ts.isObjectLiteralExpression(receiver)) {
+    // ({ load: async () => fetch(...) }).load(): prove from inline body,
+    // never from the method name.
+    for (const prop of receiver.properties) {
+      const propName = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+        ? prop.name.text : undefined;
+      if (propName !== method) continue;
+      if ((ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) && prop.body) {
+        return !bodyTouchesRawCapability(prop.body, delegates, imports, seen);
+      }
+      if (ts.isPropertyAssignment(prop) &&
+          (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) {
+        return !bodyTouchesRawCapability(prop.initializer.body, delegates, imports, seen);
+      }
+      return false;
+    }
+    return PURE_METHODS.has(method); // ({}).toString()
+  }
+
+  if (ts.isAwaitExpression(receiver)) {
+    return ["then", "catch", "finally"].includes(method) || PURE_METHODS.has(method);
+  }
+  if (ts.isNewExpression(receiver)) {
+    // new Date().toISOString(); new Map().get() stays unproven (get not pure)
+    return ts.isIdentifier(receiver.expression) &&
+      ["Date", "String", "Number", "Boolean", "Array"].includes(receiver.expression.text) &&
+      PURE_METHODS.has(method);
+  }
+  if (ts.isStringLiteral(receiver) || ts.isTemplateExpression(receiver) ||
+      ts.isNoSubstitutionTemplateLiteral(receiver) || ts.isArrayLiteralExpression(receiver) ||
+      ts.isBinaryExpression(receiver) || ts.isPrefixUnaryExpression(receiver)) {
+    return PURE_METHODS.has(method);
+  }
+  return false; // conditional/other receiver shapes: unproven delegation
+}
+
+/**
+ * Does a local function/method body (transitively through local and
+ * member calls) touch raw capabilities that are only qualified inside an
+ * edgecap route handler? Used when an inline handler delegates: the
+ * helper declaration itself is visited without route context.
+ */
+function bodyTouchesRawCapability(
+  body: ts.Node, delegates: LocalDelegates,
+  imports: ImportBindings, seen: Set<string>,
+): boolean {
+  const localFunctions = delegates.functions;
+  let found = false;
+  const inner = (n: ts.Node): void => {
+    if (found) return;
+    if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) &&
+        ts.isIdentifier(n.expression) &&
+        (n.expression.text === "env" || n.expression.text === "caches")) found = true;
+    if (ts.isVariableDeclaration(n) && n.initializer && ts.isIdentifier(n.initializer) &&
+        (n.initializer.text === "env" || n.initializer.text === "caches")) found = true;
+    if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) &&
+        n.expression.text === "Response") found = true;
+    if (ts.isCallExpression(n)) {
+      if (isFetchCall(n)) found = true;
+      const callee = calleeName(n);
+      if (callee === "eval" || callee === "require") found = true;
+      if (ts.isIdentifier(n.expression)) {
+        const target = n.expression.text;
+        if (imports.unproven.has(target)) found = true;
+        else if (localFunctions.has(target) && !seen.has(target)) {
+          seen.add(target);
+          if (bodyTouchesRawCapability(localFunctions.get(target)!, delegates, imports, seen)) {
+            found = true;
+          }
+        } else if (!localFunctions.has(target) && !imports.allowed.has(target) &&
+            !imports.routeNames.has(target) && !PURE_GLOBALS.has(target)) {
+          found = true; // unresolved identifier delegation inside helper
+        }
+      } else if (!isProvenMemberCall(n, delegates, imports, undefined, seen)) {
+        found = true; // unproven member delegation inside helper
+      }
+    }
+    ts.forEachChild(n, inner);
+  };
+  inner(body);
+  return found;
+}
+
+function checkCall(
+  sf: ts.SourceFile, node: ts.CallExpression, route: RouteCtx | undefined,
+  inLoop: boolean, ioFunctions: Set<string>, delegates: LocalDelegates,
+  imports: ImportBindings, safeMode: boolean, out: Diagnostic[],
+): void {
+  const localFunctions = delegates.functions;
+  const name = calleeName(node);
+  const recv = receiverText(sf, node);
+
+  // EC102 raw unbounded body
+  if (name && BODY_METHODS.has(name) && /\b(req|request|c\.req|ctx\.req)\b/.test(recv)) {
+    out.push(diag(sf, node, "EC102", "error",
+      `Raw unbounded body read ${recv}.${name}(): no streaming byte cap, so a large body can exhaust the 128MB isolate / 10ms CPU on Free before validation.`,
+      "Declare route input schema + budget.maxBytes and read ctx.input (compiler emits streaming cap), or a bounded readBody(request, maxBytes) helper."));
+  }
+  if (name === "text" && /body/.test(recv)) {
+    out.push(diag(sf, node, "EC102", "error",
+      "Raw request body read without a streaming byte cap.",
+      "Use route input schema + budget.maxBytes (streaming cap) instead of reading the raw body."));
+  }
+
+  // EC103 SQL interpolation into DB prepare/exec/query
+  if (name && DB_METHODS.has(name) && node.arguments[0]) {
+    const arg = node.arguments[0];
+    const interpolated =
+      ts.isTemplateExpression(arg) ||
+      (ts.isBinaryExpression(arg) && arg.operatorToken.kind === ts.SyntaxKind.PlusToken);
+    if (interpolated) {
+      out.push(diag(sf, arg, "EC103", "error",
+        "SQL built by string interpolation/concatenation: injection risk and unprovable query shape (EXPLAIN gate cannot verify it).",
+        "Use the sql`` tagged template or prepare(\"... WHERE id = ?\").bind(id) with bound parameters only."));
+    }
+  }
+  // sql tag is the approved form; a plain call sql(`...${}`) is not.
+  if (name === "sql" && node.arguments[0] && ts.isTemplateExpression(node.arguments[0])) {
+    out.push(diag(sf, node, "EC103", "error",
+      "sql() called with an interpolated template string instead of the sql`` tagged template: parameters are not bound.",
+      "Write sql`SELECT ... WHERE id = ${id}` as a tagged template so values become bound parameters."));
+  }
+
+  // EC106 N+1: I/O (or transitive local I/O helper) inside loop/map/forEach
+  const provenIo = isIoCall(sf, node) || (name !== undefined && ioFunctions.has(name));
+  if (inLoop && provenIo) {
+    out.push(diag(sf, node, "EC106", "error",
+      `I/O call ${name ?? "fetch"} inside a loop/map (N+1${name && ioFunctions.has(name) ? ", via local helper" : ""}): one subrequest/row-scan per item burns D1 rows-read and subrequest quota on Free.`,
+      "Batch it: one query with IN (...) / db.batch([...]), or a JOIN; then map results in memory."));
+  }
+  // Per-item call to an imported/unresolved function: whether it performs
+  // I/O once per item is UNPROVEN (imported I/O helper seam, Dot PR26).
+  // Proven local functions and pure globals are exempt.
+  if (safeMode && inLoop && !provenIo && ts.isIdentifier(node.expression)) {
+    const callee = node.expression.text;
+    if (!localFunctions.has(callee) && !imports.allowed.has(callee) &&
+        !imports.routeNames.has(callee) && !PURE_GLOBALS.has(callee)) {
+      out.push(diag(sf, node, "EC110", "error",
+        `Call to ${callee}(...) inside a loop/iteration callback is UNPROVEN: an imported or unresolved helper may perform I/O once per item (N+1).`,
+        "Batch the I/O outside the loop (IN (...) / db.batch / JOIN), or define the helper locally in this file so its body can be proven I/O-free."));
+    }
+  }
+  // Per-item member delegation in a loop (any framework): unresolved
+  // service/imported method once per item is UNPROVEN N+1, the member
+  // form of the identifier seam above. Proven pure data methods and
+  // proven local object/class methods pass; edgecap handlers are
+  // already covered by the member-delegation rule below.
+  if (safeMode && inLoop && !provenIo && route?.framework !== "edgecap" &&
+      (ts.isPropertyAccessExpression(node.expression) ||
+        ts.isElementAccessExpression(node.expression)) &&
+      !(name !== undefined && ITERATION_METHODS.has(name)) &&
+      !isFetchCall(node) && isKvWrite(sf, node) === undefined &&
+      !isProvenMemberCall(node, delegates, imports, route?.handlerParams, new Set())) {
+    out.push(diag(sf, node, "EC110", "error",
+      `Member call .${name ?? "computed"}(...) inside a loop/iteration callback is UNPROVEN: an unresolved service/imported method may perform I/O once per item (N+1).`,
+      "Batch the I/O outside the loop (IN (...) / db.batch / JOIN), define the method locally with a raw-capability-free body, or use bounded pure data methods inside the iteration."));
+  }
+  // Inline edgecap handler delegating to a helper: the helper declaration
+  // is visited without route context, so delegation is only proven when
+  // the local body transitively touches no raw capability. Imported or
+  // unresolved delegation is EC110; approved contract calls (fail/sql/s)
+  // and pure globals are exempt.
+  if (safeMode && route?.framework === "edgecap" && ts.isIdentifier(node.expression)) {
+    const callee = node.expression.text;
+    if (!imports.allowed.has(callee) && !imports.routeNames.has(callee) &&
+        !PURE_GLOBALS.has(callee)) {
+      const body = localFunctions.get(callee);
+      if (body === undefined) {
+        out.push(diag(sf, node, "EC110", "error",
+          `Edgecap handler delegates to ${callee}(...), which is imported or unresolved: raw env/caches/Response/fetch use inside it is UNPROVEN under this route's auth/cache/budget policy.`,
+          "Inline the logic in the handler, define a local helper in this file with no raw capability use, or use approved contract capabilities (ctx, sql tag, fail)."));
+      } else if (bodyTouchesRawCapability(body, delegates, imports, new Set([callee]))) {
+        out.push(diag(sf, node, "EC110", "error",
+          `Edgecap handler delegates to local helper ${callee}(...), whose body touches raw env/caches/Response/fetch or an imported helper: that use is not qualified by this route's auth/cache/budget policy.`,
+          "Move the raw capability use out of the handler path; use ctx.input/ctx.user and approved capabilities (sql tag, fail) in the handler itself."));
+      }
+    }
+  }
+  // Same delegation seam through a member call: service.load(),
+  // ns.load(), helper["load"](), getService().load(). The method body is
+  // declared outside route context, so only proven member calls pass
+  // (approved contract/schema, pure receivers/data methods, local
+  // object/class methods with raw-capability-free bodies). Direct
+  // DB/KV/fetch calls keep their specific diagnostics instead.
+  if (safeMode && route?.framework === "edgecap" &&
+      (ts.isPropertyAccessExpression(node.expression) ||
+        ts.isElementAccessExpression(node.expression)) &&
+      !provenIo && !isFetchCall(node) && isKvWrite(sf, node) === undefined &&
+      !isProvenMemberCall(node, delegates, imports, route.handlerParams, new Set())) {
+    out.push(diag(sf, node, "EC110", "error",
+      "Edgecap handler delegates to an unproven member call: a local/imported service method declared outside the route may use raw env/caches/Response/fetch, which is not qualified by this route's auth/cache/budget policy.",
+      "Inline the logic in the handler, define a local object/class method in this file with no raw capability use, or use approved contract capabilities (ctx, sql tag, fail) and bounded pure data methods."));
+  }
+
+  // EC109 / EC203 KV writes
+  const kv = isKvWrite(sf, node);
+  if (kv === "session") {
+    out.push(diag(sf, node, "EC109", "error",
+      "KV session write: KV Free allows only 1,000 writes/day, so sessions in KV break under real login traffic.",
+      "Store sessions in D1 (indexed, 100k row writes/day) with a signed cookie; never KV for sessions."));
+  } else if (kv === "kv") {
+    const inGet = route?.method === "GET" || route?.method === "HEAD";
+    const authed = route?.auth !== undefined && route.auth !== "public";
+    if (inGet || authed) {
+      out.push(diag(sf, node, "EC109", "error",
+        `KV write inside a ${inGet ? "GET/HEAD" : "authenticated"} route: KV Free writes are 1,000/day and read paths must not write.`,
+        "Move the write to D1 or a mutating route with a budget; KV is for rarely-changing config/cache only."));
+    } else {
+      out.push(diag(sf, node, "EC203", "warning",
+        "KV write: Cloudflare Free allows only 1,000 KV writes/deletes/list per day (reads 100k).",
+        "Confirm this write is rare (config/feature flag); per-request or per-user writes belong in D1."));
+    }
+  }
+
+  // EC202 external fetch unbudgeted / redirect
+  if (isFetchCall(node)) {
+    const url = node.arguments[0];
+    const urlText = url ? url.getText(sf) : "";
+    const external = /^["'`]https?:\/\//.test(urlText) || !/^["'`]\//.test(urlText);
+    if (route?.framework === "edgecap" && safeMode) {
+      out.push(diag(sf, node, "EC110", "error",
+        "Raw fetch() inside an edgecap route handler bypasses budget.external proof.",
+        "Declare budget.external and use the approved fetch capability, or move the call to locked template code."));
+    } else if (external) {
+      const opts = node.arguments[1]?.getText(sf) ?? "";
+      const manual = /redirect\s*:\s*["']manual["']/.test(opts);
+      out.push(diag(sf, node, "EC202", "warning",
+        `External fetch is UNPROVEN against the ${FREE_EXTERNAL_SUBREQUESTS} external subrequest Free limit${manual ? "" : " and follows redirects by default (each redirect hop is another subrequest)"}.`,
+        "Budget it explicitly (route budget.external), set redirect:\"manual\" and handle 3xx, cache bounded public responses, and count Cache API calls (+2) in the same budget."));
+    }
+  }
+
+  // EC111 file schema max
+  if (name === "file" && node.arguments[0]) {
+    const props = objectProps(node.arguments[0]);
+    const max = props ? literalNumber(props.get("max")) : undefined;
+    if (max !== undefined && max > MAX_UPLOAD_BYTES) {
+      out.push(diag(sf, node, "EC111", "error",
+        `s.file max=${max} exceeds the ${MAX_UPLOAD_BYTES}-byte (512KiB) v1 upload cap; large blobs in D1 burn rows/storage and CPU on Free.`,
+        `Cap uploads at <=${MAX_UPLOAD_BYTES} bytes (template images <=262144); larger files stay on the Hostinger stack until R2 is approved.`));
+    }
+    if (safeMode && props && max === undefined) {
+      out.push(diag(sf, node, "EC110", "error",
+        "s.file({max}) must be a numeric literal in safe mode; an unbounded/computed upload cap is UNPROVEN.",
+        "Write s.file({ max: 262144 }) with a literal byte cap."));
+    }
+  }
+
+  // caches.default in authed/non-GET route = EC101 family
+  if (name === "put" && /caches\./.test(recv) && route &&
+      ((route.auth !== undefined && route.auth !== "public") ||
+       (route.method !== undefined && route.method !== "GET" && route.method !== "HEAD"))) {
+    out.push(diag(sf, node, "EC101", "error",
+      "Cache API put inside an authenticated or mutating route: private responses must never enter a shared cache. Nonsuppressible.",
+      "Cache only anonymous public GET responses with a canonical allowlisted query key; authenticated responses are no-store."));
+  }
+}
+
+function checkSuppressions(sf: ts.SourceFile, file: SourceFileInput, out: Diagnostic[]): void {
+  const lines = file.source.split("\n");
+  lines.forEach((line, i) => {
+    if (/edgecap-disable|@ts-ignore|@ts-expect-error|eslint-disable/.test(line)) {
+      const pos = sf.getLineAndCharacterOfPosition(
+        lines.slice(0, i).join("\n").length + (i > 0 ? 1 : 0),
+      );
+      out.push({
+        code: "EC110", severity: "error",
+        path: `${file.path}:${pos.line + 1}:1`, file: file.path,
+        line: pos.line + 1, column: 1,
+        message: "Suppression comment (edgecap-disable/@ts-ignore/@ts-expect-error/eslint-disable) is not honored in safe mode; EC101 is nonsuppressible and other rules must be fixed, not silenced.",
+        fix: "Remove the suppression and fix the diagnostic; if the rule is wrong, change the checker with a reviewed fixture.",
+      });
+    }
+  });
+}
