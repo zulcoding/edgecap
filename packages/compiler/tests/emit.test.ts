@@ -49,6 +49,8 @@ const MANIFEST: Manifest = {
     route({ method: "GET", path: "/items/new", handler: { file: "src/handlers.ts", name: "ping" } }),
     route({ method: "GET", path: "/dual", handler: { file: "src/handlers.ts", name: "ping" } }),
     route({ method: "HEAD", path: "/dual", auth: "session", handler: { file: "src/handlers.ts", name: "ping" } }),
+    route({ method: "GET", path: "/dualcache", cache: { browser: 60, edgeApi: true }, handler: { file: "src/handlers.ts", name: "ping" } }),
+    route({ method: "HEAD", path: "/dualcache", cache: { browser: 60, edgeApi: true }, handler: { file: "src/handlers.ts", name: "headGone" } }),
     route({ method: "GET", path: "/boom", handler: { file: "src/handlers.ts", name: "boom" } }),
     route({ method: "GET", path: "/wait", handler: { file: "src/handlers.ts", name: "waiter" } }),
     route({
@@ -80,6 +82,9 @@ export function updateItem(ctx) {
 export function inquiry(ctx) { return { ok: true, name: ctx.input.body.name }; }
 export function me(ctx) { return { id: ctx.user.id, role: ctx.user.role }; }
 export function ping() { return { ok: true }; }
+export function headGone() {
+  return { kind: "problem", status: 404, body: { type: "about:blank", title: "Not Found", status: 404, code: "gone_head" } };
+}
 export function boom() { throw new Error("secret-db-password-hunter2"); }
 export function waiter(ctx) {
   let accepted = 0;
@@ -400,6 +405,11 @@ describe("generated worker cache and validators", () => {
       // Param routes cache per actual path, never per template.
       expect(await (await worker.fetch(req("/items/1"), env)).json()).toEqual({ id: "1" });
       expect(await (await worker.fetch(req("/items/2"), env)).json()).toEqual({ id: "2" });
+      // Explicit HEAD never answered from warmed GET cache entry.
+      expect((await worker.fetch(req("/dualcache"), env)).status).toBe(200);
+      const explicitHead = await worker.fetch(req("/dualcache", { method: "HEAD" }), env);
+      expect(explicitHead.status).toBe(404);
+      expect(explicitHead.headers.get("cache-control")).toBe("no-store");
       // Static segment beats param segment.
       expect(await (await worker.fetch(req("/items/new"), env)).json()).toEqual({ ok: true });
     } finally {

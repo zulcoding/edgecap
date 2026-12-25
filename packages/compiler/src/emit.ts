@@ -704,9 +704,12 @@ async function dispatch(request: Request, env: Env, exec: ExecCtx | undefined): 
   if (method !== "GET" && method !== "HEAD") checkCsrf(request, url, viaCookie);
   const query = parseQuery(url, route);
 
+  // An explicit HEAD route bypasses the GET edge cache entirely: its
+  // handler/status semantics are its own and must never be answered
+  // from a warmed GET entry. Only GET-fallback HEAD shares the key.
   const edgeCacheable =
     route.cache !== "none" && route.cache.edgeApi === true && route.auth === "public" &&
-    (method === "GET" || method === "HEAD") &&
+    (method === "GET" || (method === "HEAD" && route.method === "GET")) &&
     !request.headers.has("cookie") && !request.headers.has("authorization");
   const cacheStore = edgeCacheable
     ? (globalThis as { caches?: { default?: Cache } }).caches?.default
