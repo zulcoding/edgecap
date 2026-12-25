@@ -62,6 +62,29 @@ describe("s schema descriptors", () => {
       (name as { max: number }).max = 999_999;
     }).toThrow(TypeError);
     expect(name.max).toBe(80);
+    // Spread clone copies enumerable props but is not the registered
+    // descriptor: it stays mutable, so it must reject everywhere.
+    const mutable = { ...s.str({ max: 32 }) };
+    expect(() => s.arr(mutable, { max: 4 })).toThrow(TypeError);
+    expect(() =>
+      route({
+        method: "GET",
+        path: "/clone",
+        auth: "public",
+        cache: "none",
+        budget,
+        input: {},
+        output: mutable,
+        handler: (() => "x") as never,
+      }),
+    ).toThrow(TypeError);
+    // Genuine descriptor reuse is accepted.
+    const genuine = s.str({ max: 32 });
+    expect(s.arr(genuine, { max: 4 }).item).toBe(genuine);
+    expect(s.obj({ a: genuine, b: genuine }).shape?.a).toBe(genuine);
+    // Numeric value bounds may be negative; length bounds may not.
+    expect(s.int({ min: -10, max: 10 })).toMatchObject({ kind: "int", min: -10, max: 10 });
+    expect(s.num({ min: -90, max: 90 })).toMatchObject({ kind: "num", min: -90 });
     const shape = s.obj({ id: s.int() });
     expect(() => {
       (shape.shape as Record<string, unknown>).evil = raw;
@@ -148,6 +171,10 @@ describe("route / defineApp descriptors", () => {
       // @ts-expect-error forged structural route descriptor rejected.
       defineApp({ routes: [{ kind: "route", method: "GET", path: "/x" }] }),
     ).toThrow(TypeError);
+    // Spread clone of a genuine route is not the registered descriptor.
+    expect(() => defineApp({ routes: [{ ...list }] })).toThrow(TypeError);
+    // Genuine route reuse across apps is accepted.
+    expect(defineApp({ routes: [list] }).routes[0]).toBe(list);
   });
 });
 

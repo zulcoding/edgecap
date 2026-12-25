@@ -5,12 +5,14 @@
  * the bounds the compiler/checker need. They deliberately contain no
  * validator or dispatch logic: generated code owns runtime validation.
  *
- * Descriptors are branded with a module-private symbol and validated
- * recursively wherever they are consumed, so a structurally forged object
- * such as `{ kind: "str" }` (no `max`) is rejected at compile time and at
- * runtime instead of silently becoming an unbounded schema. Deliberate
- * forgery via casts or symbol extraction is a checker safe-mode concern,
- * like any other unsafe cast.
+ * Descriptors are branded with a module-private non-enumerable symbol,
+ * registered by identity in a module-private WeakSet, and validated
+ * recursively wherever they are consumed. A structurally forged object
+ * such as `{ kind: "str" }` (no `max`) and a spread clone of a genuine
+ * descriptor (`{ ...s.str({ max: 32 }) }`, which copies enumerable
+ * properties but is not the registered object) are both rejected, so a
+ * mutable clone cannot lose its `max` after construction. Deliberate
+ * forgery via casts is a checker safe-mode concern, like any unsafe cast.
  */
 
 const schemaBrand: unique symbol = Symbol("edgecap.schema");
@@ -84,6 +86,9 @@ export type InferShape<Sh extends Shape> = Flatten<
   { [K in OptionalKeys<Sh>]?: Exclude<Infer<Sh[K]>, undefined> }
 >;
 
+/** Identity registry of descriptors actually created by `s.*`. */
+const createdSchemas = new WeakSet<object>();
+
 const IMAGE_MIME_TYPES: ReadonlySet<string> = new Set<ImageMimeType>([
   "image/avif",
   "image/gif",
@@ -92,15 +97,23 @@ const IMAGE_MIME_TYPES: ReadonlySet<string> = new Set<ImageMimeType>([
   "image/webp",
 ]);
 
-function assertBound(name: string, value: number, integer: boolean): void {
-  if (!Number.isFinite(value) || value < 0 || (integer && !Number.isInteger(value))) {
-    throw new RangeError(`s.${name} bound must be a non-negative ${integer ? "integer" : "finite number"}, got ${value}`);
+function assertBound(name: string, value: number, integer: boolean, nonNegative: boolean): void {
+  if (!Number.isFinite(value) || (nonNegative && value < 0) || (integer && !Number.isInteger(value))) {
+    throw new RangeError(
+      `s.${name} bound must be a ${nonNegative ? "non-negative " : ""}${integer ? "integer" : "finite number"}, got ${value}`,
+    );
   }
 }
 
-function assertMinMax(name: string, min: number | undefined, max: number | undefined, integer: boolean): void {
-  if (min !== undefined) assertBound(name, min, integer);
-  if (max !== undefined) assertBound(name, max, integer);
+function assertMinMax(
+  name: string,
+  min: number | undefined,
+  max: number | undefined,
+  integer: boolean,
+  nonNegative: boolean,
+): void {
+  if (min !== undefined) assertBound(name, min, integer, nonNegative);
+  if (max !== undefined) assertBound(name, max, integer, nonNegative);
   if (min !== undefined && max !== undefined && min > max) {
     throw new RangeError(`s.${name} min (${min}) must not exceed max (${max})`);
   }
@@ -118,8 +131,10 @@ export function assertValidSchema(value: unknown, path = "schema"): asserts valu
     throw new TypeError(`${path} must be a schema descriptor built with s.*`);
   }
   const schema = value as Partial<AnySchema> & Record<symbol, unknown>;
-  if (schema[schemaBrand] !== true) {
-    throw new TypeError(`${path} must be a schema descriptor built with s.* (unbranded/forged descriptor rejected)`);
+  if (schema[schemaBrand] !== true || !createdSchemas.has(value)) {
+    throw new TypeError(
+      `${path} must be a schema descriptor built with s.* (forged or spread-cloned descriptor rejected)`,
+    );
   }
   switch (schema.kind) {
     case "str":
@@ -127,15 +142,15 @@ export function assertValidSchema(value: unknown, path = "schema"): asserts valu
       if (schema.max === undefined) {
         throw new TypeError(`${path} s.${schema.kind} descriptor is missing required max`);
       }
-      assertMinMax(schema.kind, schema.min, schema.max, true);
+      assertMinMax(schema.kind, schema.min, schema.max, true, true);
       if (schema.kind === "arr") assertValidSchema(schema.item, `${path}.item`);
       return;
     }
     case "int":
-      assertMinMax("int", schema.min, schema.max, true);
+      assertMinMax("int", schema.min, schema.max, true, false);
       return;
     case "num":
-      assertMinMax("num", schema.min, schema.max, false);
+      assertMinMax("num", schema.min, schema.max, false, false);
       return;
     case "bool":
       return;
@@ -171,7 +186,7 @@ export function assertValidSchema(value: unknown, path = "schema"): asserts valu
       if (schema.max === undefined) {
         throw new TypeError(`${path} s.file descriptor is missing required max`);
       }
-      assertBound("file", schema.max, true);
+      assertBound("file", schema.max, true, true);
       if (schema.max === 0 || schema.max > MAX_FILE_BYTES) {
         throw new RangeError(`${path} s.file max must be between 1 and ${MAX_FILE_BYTES} bytes (256 KiB v1 media cap), got ${schema.max}`);
       }
@@ -194,7 +209,10 @@ export function assertValidSchema(value: unknown, path = "schema"): asserts valu
 function descriptor<T, Optional extends boolean = false, Kind extends SchemaKind = SchemaKind>(
   fields: Omit<Schema<T, Optional, Kind>, "_type" | "_optional" | typeof schemaBrand>,
 ): Schema<T, Optional, Kind> {
-  return Object.freeze({ ...fields, [schemaBrand]: true }) as Schema<T, Optional, Kind>;
+  const created = { ...fields };
+  Object.defineProperty(created, schemaBrand, { value: true, enumerable: false });
+  createdSchemas.add(created);
+  return Object.freeze(created) as Schema<T, Optional, Kind>;
 }
 
 /**
@@ -203,7 +221,7 @@ function descriptor<T, Optional extends boolean = false, Kind extends SchemaKind
  */
 export const s = {
   str(options: { readonly max: number; readonly min?: number }): Schema<string, false, "str"> {
-    assertMinMax("str", options.min, options.max, true);
+    assertMinMax("str", options.min, options.max, true, true);
     return descriptor<string, false, "str">({
       kind: "str",
       max: options.max,
@@ -212,7 +230,7 @@ export const s = {
   },
 
   int(options: { readonly min?: number; readonly max?: number } = {}): Schema<number, false, "int"> {
-    assertMinMax("int", options.min, options.max, true);
+    assertMinMax("int", options.min, options.max, true, false);
     return descriptor<number, false, "int">({
       kind: "int",
       ...(options.min === undefined ? {} : { min: options.min }),
@@ -221,7 +239,7 @@ export const s = {
   },
 
   num(options: { readonly min?: number; readonly max?: number } = {}): Schema<number, false, "num"> {
-    assertMinMax("num", options.min, options.max, false);
+    assertMinMax("num", options.min, options.max, false, false);
     return descriptor<number, false, "num">({
       kind: "num",
       ...(options.min === undefined ? {} : { min: options.min }),
@@ -253,7 +271,7 @@ export const s = {
     options: { readonly max: number; readonly min?: number },
   ): Schema<readonly Infer<Item>[], false, "arr"> {
     assertValidSchema(item, "s.arr item");
-    assertMinMax("arr", options.min, options.max, true);
+    assertMinMax("arr", options.min, options.max, true, true);
     return descriptor<readonly Infer<Item>[], false, "arr">({
       kind: "arr",
       item,
@@ -285,7 +303,7 @@ export const s = {
   file<const Types extends readonly ImageMimeType[] = readonly ImageMimeType[]>(
     options: { readonly max: number; readonly types?: Types },
   ): Schema<FileInput<Types[number]>, false, "file"> {
-    assertBound("file", options.max, true);
+    assertBound("file", options.max, true, true);
     if (options.max === 0 || options.max > MAX_FILE_BYTES) {
       throw new RangeError(
         `s.file max must be between 1 and ${MAX_FILE_BYTES} bytes (256 KiB v1 media cap), got ${options.max}`,

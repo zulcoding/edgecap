@@ -60,10 +60,7 @@ export function fail<const Status extends ProblemStatus, const Code extends stri
     code,
     ...(detail === undefined ? {} : { detail }),
   };
-  return Object.freeze({
-    [failBrand]: true,
-    kind: "problem",
-    status,
-    body: Object.freeze(body),
-  }) as FailResult<Status, Code>;
+  const created = { kind: "problem" as const, status, body: Object.freeze(body) };
+  Object.defineProperty(created, failBrand, { value: true, enumerable: false });
+  return Object.freeze(created) as FailResult<Status, Code>;
 }

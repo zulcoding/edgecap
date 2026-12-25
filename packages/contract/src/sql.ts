@@ -60,10 +60,11 @@ export function sql(strings: TemplateStringsArray, ...params: readonly SqlParam[
     throw new TypeError("sql must be used as a tagged template: sql`SELECT ... WHERE id = ${id}`");
   }
   params.forEach(assertParam);
-  return Object.freeze({
-    [sqlBrand]: true,
-    kind: "sql",
+  const created = {
+    kind: "sql" as const,
     query: strings.join("?"),
     params: Object.freeze([...params]),
-  }) as SqlQuery;
+  };
+  Object.defineProperty(created, sqlBrand, { value: true, enumerable: false });
+  return Object.freeze(created) as SqlQuery;
 }

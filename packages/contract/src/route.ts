@@ -17,6 +17,9 @@ import { assertValidSchema, type AnySchema, type Infer, type Schema } from "./sc
 const routeBrand: unique symbol = Symbol("edgecap.route");
 const appBrand: unique symbol = Symbol("edgecap.app");
 
+/** Identity registry: spread clones of genuine routes reject in defineApp. */
+const createdRoutes = new WeakSet<object>();
+
 export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export type AuthPolicy = "public" | "session" | { readonly role: string };
@@ -194,10 +197,9 @@ export function route<
   assertCache(config.cache, config.auth, config.method);
   assertInput(config.input);
   assertValidSchema(config.output, "route output");
-  return Object.freeze({
+  const created = {
     ...config,
-    [routeBrand]: true,
-    kind: "route",
+    kind: "route" as const,
     budget: Object.freeze({ ...config.budget }),
     cache:
       config.cache === "none"
@@ -208,7 +210,10 @@ export function route<
       typeof config.auth === "object"
         ? Object.freeze({ ...(config.auth as { readonly role: string }) })
         : config.auth,
-  }) as RouteDescriptor<Method, Path, Auth, Input, Output>;
+  };
+  Object.defineProperty(created, routeBrand, { value: true, enumerable: false });
+  createdRoutes.add(created);
+  return Object.freeze(created) as RouteDescriptor<Method, Path, Auth, Input, Output>;
 }
 
 export function defineApp<const Routes extends readonly RouteDescriptor[]>(
@@ -223,9 +228,10 @@ export function defineApp<const Routes extends readonly RouteDescriptor[]>(
       typeof entry !== "object" ||
       entry === null ||
       (entry as unknown as Record<symbol, unknown>)[routeBrand] !== true ||
+      !createdRoutes.has(entry) ||
       entry.kind !== "route"
     ) {
-      throw new TypeError("defineApp routes must be built with route(...) (unbranded/forged descriptor rejected)");
+      throw new TypeError("defineApp routes must be built with route(...) (forged or spread-cloned descriptor rejected)");
     }
     const key = `${entry.method} ${entry.path}`;
     if (seen.has(key)) {
@@ -233,9 +239,10 @@ export function defineApp<const Routes extends readonly RouteDescriptor[]>(
     }
     seen.add(key);
   }
-  return Object.freeze({
-    [appBrand]: true,
-    kind: "app",
+  const created = {
+    kind: "app" as const,
     routes: Object.freeze([...config.routes]) as Routes,
-  }) as AppDescriptor<Routes>;
+  };
+  Object.defineProperty(created, appBrand, { value: true, enumerable: false });
+  return Object.freeze(created) as AppDescriptor<Routes>;
 }
