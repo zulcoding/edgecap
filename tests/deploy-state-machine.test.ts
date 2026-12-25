@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   acquireLease,
+  classifyWorkerIdentity,
   CfApiError,
   createDeployManifest,
   createDeployment,
@@ -21,6 +22,7 @@ import {
   type CloudflareDeployClient,
   type DeployManifest,
   type DeploymentRecord,
+  type WorkerDeploymentIdentity,
 } from "../packages/deploy/src/index.js";
 
 const NOW = 1_767_000_000_000;
@@ -59,7 +61,7 @@ interface MockState {
   plan: string;
   databases: { id: string; name: string }[];
   appliedMigrations: string[];
-  worker: { versionId: string; bundleSha256: string } | null;
+  worker: WorkerDeploymentIdentity | null;
   versionsCreated: number;
   calls: string[];
   idempotencyKeys: Record<string, string[]>;
@@ -139,10 +141,19 @@ function mockClient(overrides: Partial<MockState> = {}): { client: CloudflareDep
       state.calls.push("uploadWorker");
       const replay = recordKey("upload_worker", req.idempotencyKey);
       fault("uploadWorker");
-      if (replay && state.worker) return { versionId: state.worker.versionId };
+      if (replay && state.worker) {
+        return { versionId: state.worker.versionId, manifestDigest: state.worker.manifestDigest };
+      }
       state.versionsCreated += 1;
-      state.worker = { versionId: `ver-${state.versionsCreated}`, bundleSha256: req.bundleSha256 };
-      return { versionId: state.worker.versionId };
+      state.worker = {
+        versionId: `ver-${state.versionsCreated}`,
+        bundleSha256: req.bundleSha256,
+        ...(req.assetsSha256 !== undefined ? { assetsSha256: req.assetsSha256 } : {}),
+        compatibilityDate: req.compatibilityDate,
+        bindings: req.bindings,
+        manifestDigest: req.manifestDigest,
+      };
+      return { versionId: state.worker.versionId, manifestDigest: req.manifestDigest };
     },
     async rollbackWorker(_name, versionId, key) {
       state.calls.push("rollbackWorker");
@@ -771,5 +782,221 @@ describe("log scrubbing (issue #15)", () => {
     expect(result.error?.message).not.toContain(secret);
     expect(result.record.failure?.message).not.toContain(secret);
     expect(workerNameFor("toko-budi")).toBe("bpai-toko-budi");
+  });
+});
+
+describe("Dot PR30 regressions (76/100 HOLD, 2 P1)", () => {
+  it("P1-1 classify: exact identity applied, wrong-binding not_applied, bundle-only unknown", () => {
+    const m = manifest();
+    const exact: WorkerDeploymentIdentity = {
+      versionId: "ver-9",
+      bundleSha256: m.bundleSha256,
+      ...(m.assetsSha256 !== undefined ? { assetsSha256: m.assetsSha256 } : {}),
+      compatibilityDate: m.compatibilityDate,
+      bindings: m.bindings,
+      manifestDigest: m.digest,
+    };
+    expect(classifyWorkerIdentity(exact, m)).toBe("applied");
+    expect(classifyWorkerIdentity(null, m)).toBe("not_applied");
+    // Same bundle bytes, old bindings + old digest: a DIFFERENT deployment.
+    expect(
+      classifyWorkerIdentity(
+        {
+          ...exact,
+          bindings: [{ binding: "DB", kind: "d1", databaseName: "bpai-toko-budi-db" }],
+          manifestDigest: sha256Hex("old-manifest"),
+        },
+        m,
+      ),
+    ).toBe("not_applied");
+    // Bundle hash alone proves nothing about bindings/config: HOLD.
+    expect(
+      classifyWorkerIdentity(
+        { versionId: "ver-9", bundleSha256: m.bundleSha256 } as WorkerDeploymentIdentity,
+        m,
+      ),
+    ).toBe("unknown");
+  });
+
+  it("P1-1 same-bundle wrong-binding old worker is never marked live; proven not-applied redoes", async () => {
+    const m = manifest();
+    const { client, state } = mockClient({
+      worker: {
+        versionId: "ver-old",
+        bundleSha256: m.bundleSha256, // identical code bytes
+        ...(m.assetsSha256 !== undefined ? { assetsSha256: m.assetsSha256 } : {}),
+        compatibilityDate: m.compatibilityDate,
+        bindings: [{ binding: "DB", kind: "d1", databaseName: "bpai-toko-budi-db" }],
+        manifestDigest: sha256Hex("old-manifest"),
+      },
+    });
+    // First upload never arrived (unknown outcome before any write), so
+    // the idempotency key was never recorded server-side either.
+    const originalUpload = client.uploadWorker.bind(client);
+    let attempts = 0;
+    client.uploadWorker = async (req) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new CfApiError(0, "NETWORK", "request never arrived", true);
+      }
+      return originalUpload(req);
+    };
+    const result = await runDeploy(connectedRecord(m), m, client, opts());
+    expect(result.status).toBe("live");
+    // Live version is the redo, not the same-bundle wrong-binding old one.
+    expect(result.record.resources.workerVersionId).not.toBe("ver-old");
+    expect(state.worker?.manifestDigest).toBe(m.digest);
+    expect(state.worker?.bindings).toEqual(m.bindings);
+    expect(attempts).toBe(2);
+  });
+
+  it("P1-1 incomplete worker identity HOLDs reconciling; resume with complete identity decides", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const { client, state } = mockClient({
+      faults: {
+        uploadWorker: () => new CfApiError(0, "NETWORK", "response lost", true),
+      },
+    });
+    // Adapter can only read bundle hash back: identity incomplete.
+    const originalGet = client.getWorker.bind(client);
+    client.getWorker = async () =>
+      ({ versionId: "ver-?", bundleSha256: m.bundleSha256 }) as WorkerDeploymentIdentity;
+    const first = await runDeploy(connectedRecord(m), m, client, opts(store));
+    expect(first.status).toBe("reconciling");
+    expect(first.record.state).toBe("reconciling");
+    expect(first.record.pendingStep).toBe("upload_worker");
+    expect(first.record.failure).toBeNull();
+    expect(state.calls.filter((c) => c === "uploadWorker")).toHaveLength(1);
+
+    // Complete identity read now proves no worker applied: resume redoes.
+    client.getWorker = originalGet;
+    const persisted = await store.load("dep-1");
+    const resumed = await runDeploy(persisted as DeploymentRecord, m, client, opts(store));
+    expect(resumed.status).toBe("live");
+    expect(state.versionsCreated).toBe(1);
+    expect(state.worker?.manifestDigest).toBe(m.digest);
+  });
+
+  it("P1-2 unknown-on-redo persists reconciling+marker; resume proves applied, no duplicate write", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const { client, state } = mockClient();
+    const original = client.uploadWorker.bind(client);
+    let calls = 0;
+    client.uploadWorker = async (req) => {
+      calls += 1;
+      if (calls === 1) {
+        // Never arrived: reconcile proves not-applied, redo is allowed.
+        throw new CfApiError(0, "NETWORK", "request never arrived", true);
+      }
+      // Redo actually applies remotely, then the reply is lost.
+      await original(req);
+      throw new CfApiError(0, "NETWORK", "response lost after apply", true);
+    };
+    const first = await runDeploy(connectedRecord(m), m, client, opts(store));
+    expect(first.status).toBe("reconciling");
+    expect(first.record.state).toBe("reconciling");
+    expect(first.record.pendingStep).toBe("upload_worker");
+    expect(first.record.failure).toBeNull(); // never failed/retryable
+    expect(state.versionsCreated).toBe(1);
+
+    const persisted = await store.load("dep-1");
+    expect(persisted?.state).toBe("reconciling");
+    expect(persisted?.pendingStep).toBe("upload_worker");
+    const resumed = await runDeploy(persisted as DeploymentRecord, m, client, opts(store));
+    expect(resumed.status).toBe("live");
+    expect(resumed.record.resources.workerVersionId).toBe("ver-1");
+    // No third upload: resume reconciled exact identity of the redo.
+    expect(calls).toBe(2);
+    expect(state.versionsCreated).toBe(1);
+  });
+
+  it("crash after successful upload (health crash) resumes from receipt+marker, no re-upload", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const { client, state } = mockClient();
+    const originalHealth = client.healthCheck.bind(client);
+    let crashed = false;
+    client.healthCheck = async (name) => {
+      if (!crashed) {
+        crashed = true;
+        throw new Error("process killed during health");
+      }
+      return originalHealth(name);
+    };
+    await expect(runDeploy(connectedRecord(m), m, client, opts(store))).rejects.toThrowError(
+      "process killed during health",
+    );
+    const persisted = await store.load("dep-1");
+    // Marker was NOT cleared on bare upload success; receipt persisted.
+    expect(persisted?.pendingStep).toBe("upload_worker");
+    expect(persisted?.resources.uploadedWorkerVersionId).toBe("ver-1");
+    const resumed = await runDeploy(persisted as DeploymentRecord, m, client, {
+      holder: "deployer-2",
+      store,
+      now: () => NOW + 10 * 60_000,
+    });
+    expect(resumed.status).toBe("live");
+    expect(state.calls.filter((c) => c === "uploadWorker")).toHaveLength(1);
+    expect(state.versionsCreated).toBe(1);
+    expect(resumed.record.resources.uploadedWorkerVersionId).toBeUndefined();
+  });
+
+  it("health failure retry proves upload receipt by exact identity, no re-upload", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const { client, state } = mockClient({ healthOk: false });
+    const first = await runDeploy(connectedRecord(m), m, client, opts(store));
+    expect(first.status).toBe("failed");
+    expect(first.record.resources.uploadedWorkerVersionId).toBe("ver-1");
+    state.healthOk = true;
+    const persisted = await store.load("dep-1");
+    const resumed = await runDeploy(persisted as DeploymentRecord, m, client, opts(store));
+    expect(resumed.status).toBe("live");
+    expect(state.calls.filter((c) => c === "uploadWorker")).toHaveLength(1);
+    expect(state.versionsCreated).toBe(1);
+  });
+
+  it("upload receipt digest mismatch HOLDs reconciling; resume exact identity goes live once", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const { client, state } = mockClient();
+    const original = client.uploadWorker.bind(client);
+    client.uploadWorker = async (req) => {
+      const receipt = await original(req);
+      return { versionId: receipt.versionId, manifestDigest: sha256Hex("other-manifest") };
+    };
+    const first = await runDeploy(connectedRecord(m), m, client, opts(store));
+    expect(first.status).toBe("reconciling");
+    expect(first.record.pendingStep).toBe("upload_worker");
+    const persisted = await store.load("dep-1");
+    const resumed = await runDeploy(persisted as DeploymentRecord, m, client, opts(store));
+    expect(resumed.status).toBe("live");
+    expect(state.calls.filter((c) => c === "uploadWorker")).toHaveLength(1);
+    expect(state.versionsCreated).toBe(1);
+  });
+
+  it("rollback resume already at target reads identity and skips duplicate write", async () => {
+    const m = manifest();
+    const store = new InMemoryDeployStore();
+    const { client, state } = mockClient();
+    const first = await runDeploy(connectedRecord(m), m, client, opts(store));
+    let r = transition(first.record, { type: "REDEPLOY", manifestDigest: m.digest }, NOW);
+    await store.save(r, first.record.revision);
+    const deploying = r;
+    r = transition(r, { type: "DEPLOYED_LIVE", accountId: ACCOUNT, workerVersionId: "ver-2" }, NOW);
+    await store.save(r, deploying.revision);
+    // Crash/unknown after rollback applied: state rolling_back, live
+    // version already the target ver-1.
+    const rolling = transition(r, { type: "START_ROLLBACK" }, NOW);
+    await store.save(rolling, r.revision);
+    if (state.worker) state.worker = { ...state.worker, versionId: "ver-1" };
+    const callsBefore = state.calls.length;
+    const result = await runRollback(rolling, m, client, opts(store));
+    expect(result.status).toBe("rolled_back");
+    expect(result.record.resources.workerVersionId).toBe("ver-1");
+    expect(state.calls.slice(callsBefore)).not.toContain("rollbackWorker");
+    expect(state.calls.slice(callsBefore)).toContain("getWorker");
   });
 });

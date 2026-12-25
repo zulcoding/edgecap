@@ -19,7 +19,15 @@
  * - Unknown outcome: a non-idempotent step whose result is unknown is
  *   reconciled by reading actual state before any retry. Blind retry of a
  *   possibly-applied write never happens; a redo reuses the same
- *   idempotency key.
+ *   idempotency key and happens only on proof of non-application. For the
+ *   worker upload, proof means the exact desired deployment identity
+ *   (manifest digest + bundle + compatibility date + bindings + assets),
+ *   never the bundle hash alone: a same-bundle worker with old bindings is
+ *   a different deployment. An identity read that cannot prove either way
+ *   HOLDs in `reconciling` with the pending-step crash marker retained —
+ *   including when the redo itself ends unknown. The marker is cleared
+ *   only after the step result is persisted (DEPLOYED_LIVE / D1_READY),
+ *   never on bare client success.
  * - AUTH_EXPIRED (401) parks the deployment in `auth_expired` with its
  *   resume state; re-auth resumes without orphaning resources.
  * - Rollback is Worker-version rollback ONLY, on top of forward-compatible
@@ -272,8 +280,17 @@ export interface DeployLease {
 
 export interface DeployResources {
   d1DatabaseId?: string;
+  /** Version proven live by DEPLOYED_LIVE. */
   workerVersionId?: string;
   previousWorkerVersionId?: string;
+  /**
+   * Durable upload receipt: version returned/proven for the pinned
+   * manifest before health/live. Kept separate from workerVersionId so
+   * DEPLOYED_LIVE can still derive the rollback target, and so a retry
+   * after health failure can prove exact identity instead of re-uploading.
+   * Cleared by DEPLOYED_LIVE / ROLLBACK_DONE.
+   */
+  uploadedWorkerVersionId?: string;
   subdomain?: string;
 }
 
@@ -488,6 +505,7 @@ export function transition(
         next.resources.previousWorkerVersionId = prior;
       }
       next.resources.workerVersionId = event.workerVersionId;
+      delete next.resources.uploadedWorkerVersionId;
       if (event.subdomain !== undefined) next.resources.subdomain = event.subdomain;
       next.pendingStep = null;
       next.failure = null;
@@ -543,6 +561,7 @@ export function transition(
     case "ROLLBACK_DONE": {
       const current = record.resources.workerVersionId;
       next.resources.workerVersionId = event.workerVersionId;
+      delete next.resources.uploadedWorkerVersionId;
       if (current !== undefined && current !== event.workerVersionId) {
         next.resources.previousWorkerVersionId = current;
       }
@@ -719,6 +738,70 @@ export function scrubSecrets(text: string, secretValues: readonly string[] = [])
 /* ------------------------------------------------------------------ */
 
 /**
+ * Exact deployment identity of the live worker version, as read back from
+ * the platform. `manifestDigest` is the receipt stamped at upload time;
+ * bundle/compatibility/bindings/assets are the live config. Bindings carry
+ * names only, exactly like the manifest — never secret values. Every field
+ * is required for proof: an adapter that cannot supply the full identity
+ * must still return what it has, and reconciliation HOLDs as unknown
+ * rather than guessing from the bundle hash alone (Dot PR30 P1-1).
+ */
+export interface WorkerDeploymentIdentity {
+  versionId: string;
+  bundleSha256: string;
+  assetsSha256?: string;
+  compatibilityDate: string;
+  bindings: readonly ManifestBinding[];
+  manifestDigest: string;
+}
+
+export type WorkerIdentityVerdict = "applied" | "not_applied" | "unknown";
+
+/**
+ * Classify a getWorker read against the desired manifest:
+ * - "applied": complete identity, every field exactly the desired one.
+ * - "not_applied": no worker, or a complete identity that differs — proof
+ *   the desired deployment is not live, so a redo cannot duplicate it.
+ * - "unknown": a worker exists but its identity is incomplete/malformed
+ *   (e.g. bundle hash only), so neither conclusion is provable. HOLD.
+ */
+export function classifyWorkerIdentity(
+  worker: WorkerDeploymentIdentity | null,
+  manifest: DeployManifest,
+): WorkerIdentityVerdict {
+  if (worker === null) return "not_applied";
+  const w = worker as Partial<WorkerDeploymentIdentity>;
+  if (
+    typeof w.versionId !== "string" || w.versionId.length === 0 ||
+    typeof w.bundleSha256 !== "string" || !SHA256_RE.test(w.bundleSha256) ||
+    typeof w.compatibilityDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(w.compatibilityDate) ||
+    typeof w.manifestDigest !== "string" || !SHA256_RE.test(w.manifestDigest) ||
+    !Array.isArray(w.bindings) ||
+    w.bindings.some(
+      (b) =>
+        b === null || typeof b !== "object" ||
+        typeof (b as ManifestBinding).binding !== "string" ||
+        typeof (b as ManifestBinding).kind !== "string" ||
+        Object.keys(b).some((k) => !["binding", "databaseName", "kind", "name"].includes(k)),
+    ) ||
+    (w.assetsSha256 !== undefined &&
+      (typeof w.assetsSha256 !== "string" || !SHA256_RE.test(w.assetsSha256)))
+  ) {
+    return "unknown";
+  }
+  const sortedBindings = (bindings: readonly ManifestBinding[]): string =>
+    canonicalJson(bindings.map((b) => canonicalJson(b)).sort());
+  const exact =
+    w.manifestDigest === manifest.digest &&
+    w.bundleSha256 === manifest.bundleSha256 &&
+    w.compatibilityDate === manifest.compatibilityDate &&
+    w.assetsSha256 === manifest.assetsSha256 &&
+    sortedBindings(w.bindings as readonly ManifestBinding[]) ===
+      sortedBindings(manifest.bindings);
+  return exact ? "applied" : "not_applied";
+}
+
+/**
  * The complete write surface the deployer may use. Note what is absent:
  * no database restore/delete, no remote data push, no resource deletion,
  * no billing/plan change. Rollback safety is enforced by this shape.
@@ -733,14 +816,21 @@ export interface CloudflareDeployClient {
     migrations: readonly ManifestMigration[],
     idempotencyKey: string,
   ): Promise<{ appliedIds: readonly string[] }>;
-  getWorker(name: string): Promise<{ versionId: string; bundleSha256: string } | null>;
+  getWorker(name: string): Promise<WorkerDeploymentIdentity | null>;
   uploadWorker(request: {
     name: string;
     bundleSha256: string;
+    assetsSha256?: string;
     compatibilityDate: string;
     bindings: readonly ManifestBinding[];
+    /**
+     * Pinned manifest digest. The adapter stamps it on the uploaded worker
+     * version (annotation/tag) so a later getWorker can prove WHICH
+     * deployment is live, and echoes it back as the operation receipt.
+     */
+    manifestDigest: string;
     idempotencyKey: string;
-  }): Promise<{ versionId: string }>;
+  }): Promise<{ versionId: string; manifestDigest: string }>;
   rollbackWorker(
     name: string,
     versionId: string,
@@ -762,6 +852,16 @@ export interface DeployRunOptions {
   secretValues?: readonly string[];
   log?: (line: string) => void;
 }
+
+/**
+ * Tri-state reconciliation verdict. "unknown" is a first-class outcome:
+ * the read could not prove application or non-application, so the run
+ * HOLDs in reconciling instead of redoing or concluding.
+ */
+export type ReconcileVerdict<T> =
+  | { kind: "applied"; value: T }
+  | { kind: "not_applied" }
+  | { kind: "unknown" };
 
 export interface DeployRunResult {
   status: "live" | "auth_expired" | "failed" | "reconciling" | "rolled_back";
@@ -839,21 +939,34 @@ class Runner {
 
   /**
    * Run one client step with the full failure taxonomy:
-   * 401 -> auth_expired park; unknown outcome -> reconcile by reading
-   * actual state, redo once with the same idempotency key only on proof
-   * of non-application; other API errors -> failed (retryable by status).
-   * Non-CfApiError throws propagate untouched: that is the crash path, and
-   * the persisted pendingStep marker drives resume reconciliation.
+   * 401 -> auth_expired park (pending marker retained for resume);
+   * unknown outcome -> reconcile by reading actual state, redo once with
+   * the same idempotency key ONLY on proof of non-application; a reconcile
+   * read that proves neither way HOLDs in reconciling; a redo that itself
+   * ends unknown re-enters reconciling with the marker persisted, never
+   * failed/retryable (Dot PR30 P1-2). Other API errors -> failed
+   * (retryable by status). Non-CfApiError throws propagate untouched:
+   * that is the crash path, and the persisted pendingStep marker drives
+   * resume reconciliation.
+   *
+   * The pending marker is NOT cleared on bare client success: the caller
+   * persists the step result first (D1_READY, upload receipt, ultimately
+   * DEPLOYED_LIVE), and only that persisted record may clear it. A crash
+   * between client success and caller persist therefore resumes into
+   * reconciliation instead of a blind duplicate write. Read-only steps
+   * (health_check) pass trackPending:false so they never overwrite the
+   * upload marker they are verifying.
    */
   private async step<T>(
     step: DeployStep,
     call: () => Promise<T>,
-    reconcile: () => Promise<T | null>,
+    reconcile: () => Promise<ReconcileVerdict<T>>,
+    opts: { trackPending?: boolean } = {},
   ): Promise<{ ok: true; value: T } | { ok: false; result: DeployRunResult }> {
-    await this.beginStep(step);
+    const track = opts.trackPending !== false;
+    if (track) await this.beginStep(step);
     try {
       const value = await call();
-      await this.endStep();
       return { ok: true, value };
     } catch (err) {
       if (!(err instanceof CfApiError)) throw err; // crash: marker stays persisted
@@ -865,11 +978,11 @@ class Runner {
           result: this.result("auth_expired", { code: "AUTH_EXPIRED", message: err.message }),
         };
       }
-      if (err.outcomeUnknown) {
+      if (err.outcomeUnknown && track) {
         await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step });
-        let reconciled: T | null;
+        let verdict: ReconcileVerdict<T>;
         try {
-          reconciled = await reconcile();
+          verdict = await reconcile();
         } catch (reconcileErr) {
           if (reconcileErr instanceof CfApiError && reconcileErr.isAuthExpired) {
             // Stay in reconciling; the pending step must not be lost.
@@ -886,13 +999,24 @@ class Runner {
             }),
           };
         }
-        if (reconciled !== null) {
+        if (verdict.kind === "applied") {
           await this.apply({ type: "RECONCILED", applied: true });
-          await this.endStep();
           this.log(
             `deploy ${this.record.deploymentId} ${step} reconciled: already applied, no duplicate write`,
           );
-          return { ok: true, value: reconciled };
+          return { ok: true, value: verdict.value };
+        }
+        if (verdict.kind === "unknown") {
+          // Identity read proves neither application nor non-application
+          // (e.g. bundle hash without bindings/digest): HOLD reconciling
+          // with the marker retained; never guess, never redo blind.
+          return {
+            ok: false,
+            result: this.result("reconciling", {
+              code: "UNKNOWN_OUTCOME",
+              message: `outcome of ${step} unknown and remote identity is incomplete; holding for exact-identity proof`,
+            }),
+          };
         }
         await this.apply({ type: "RECONCILED", applied: false });
         // Proven not applied: exactly one redo, same idempotency key (the
@@ -900,7 +1024,6 @@ class Runner {
         await this.beginStep(step);
         try {
           const value = await call();
-          await this.endStep();
           return { ok: true, value };
         } catch (redoErr) {
           if (!(redoErr instanceof CfApiError)) throw redoErr;
@@ -911,6 +1034,20 @@ class Runner {
               result: this.result("auth_expired", { code: "AUTH_EXPIRED", message: redoErr.message }),
             };
           }
+          if (redoErr.outcomeUnknown) {
+            // The redo may have applied remotely with the reply lost.
+            // Persist unknown + marker and HOLD reconciling; resume must
+            // reconcile exact identity before any further write. Marking
+            // this failed/retryable would blind-retry on the next run.
+            await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step });
+            return {
+              ok: false,
+              result: this.result("reconciling", {
+                code: "UNKNOWN_OUTCOME",
+                message: `redo of ${step} ended unknown; holding reconciling until exact-identity proof`,
+              }),
+            };
+          }
           return { ok: false, result: await this.failStep(step, redoErr) };
         }
       }
@@ -918,8 +1055,29 @@ class Runner {
     }
   }
 
-  private async failStep(step: string, err: CfApiError): Promise<DeployRunResult> {
-    const retryable = err.status === 429 || err.status >= 500;
+  private async failStep(
+    step: string,
+    err: CfApiError,
+    opts: { retryable?: boolean } = {},
+  ): Promise<DeployRunResult> {
+    const deploySteps: readonly string[] = [
+      "ensure_d1", "apply_migrations", "upload_worker", "health_check",
+    ];
+    if (
+      err.outcomeUnknown &&
+      deploySteps.includes(step) &&
+      (this.record.state === "provisioning" || this.record.state === "deploying")
+    ) {
+      // Defence in depth: an unknown-outcome error must never become a
+      // retryable failure with the crash marker cleared, whatever path
+      // produced it. Persist reconciling + pending step instead.
+      await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step: step as DeployStep });
+      return this.result("reconciling", {
+        code: "UNKNOWN_OUTCOME",
+        message: `outcome of ${step} unknown; holding reconciling until exact-identity proof`,
+      });
+    }
+    const retryable = opts.retryable ?? (err.status === 429 || err.status >= 500 || err.outcomeUnknown);
     await this.apply({
       type: "STEP_FAILED",
       code: err.cfCode,
@@ -999,6 +1157,7 @@ class Runner {
     }
     const { client, manifest } = this;
     let applied = false;
+    let identityUnknown = false;
     try {
       if (step === "ensure_d1") {
         const databases = await client.listD1Databases();
@@ -1013,8 +1172,16 @@ class Runner {
         }
       } else if (step === "upload_worker") {
         const worker = await client.getWorker(manifest.workerName);
-        applied = worker !== null && worker.bundleSha256 === manifest.bundleSha256;
-        if (applied && worker !== null) this.reconciledUploadVersionId = worker.versionId;
+        const verdict = classifyWorkerIdentity(worker, manifest);
+        if (verdict === "unknown") {
+          identityUnknown = true;
+        } else if (verdict === "applied" && worker !== null) {
+          applied = true;
+          this.reconciledUploadVersionId = worker.versionId;
+        }
+        // "not_applied" (absent, or complete identity of a DIFFERENT
+        // deployment — e.g. same bundle, old bindings/digest) is proof
+        // the desired upload is not live; the flow below redoes it once.
       } else {
         applied = false; // health_check is read-only; safe to redo
       }
@@ -1033,16 +1200,51 @@ class Runner {
         message: `resume reconciliation read for ${step} failed; not retrying blind`,
       });
     }
+    if (identityUnknown) {
+      // A worker exists but its identity cannot prove which deployment is
+      // live (bundle-only read). HOLD reconciling, marker retained; a
+      // later resume with a complete identity read decides. Never mark
+      // live, never redo blind over a possibly-applied upload.
+      if (this.record.state !== "reconciling") {
+        await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step });
+      }
+      return this.result("reconciling", {
+        code: "UNKNOWN_OUTCOME",
+        message: `resume: live worker identity incomplete for ${step}; holding for exact-identity proof`,
+      });
+    }
     if (this.record.state === "reconciling") {
       await this.apply({ type: "RECONCILED", applied });
     }
-    await this.endStep();
+    if (applied && step === "upload_worker" && this.reconciledUploadVersionId !== null) {
+      // Persist the upload receipt BEFORE any marker clearing; the marker
+      // itself stays until DEPLOYED_LIVE, so a crash before health/live
+      // resumes into this same exact-identity proof, not a re-upload.
+      await this.persistUploadReceipt(this.reconciledUploadVersionId);
+    } else if (applied && step === "apply_migrations") {
+      // Keep the marker until upload beginStep overwrites it; the
+      // migrations pre-check in runLeased also proves applied ids, so a
+      // crash anywhere here cannot re-apply blind.
+    } else {
+      await this.endStep();
+    }
     if (applied) {
       this.log(
         `deploy ${this.record.deploymentId} resume: ${step} already applied remotely, skipping duplicate write`,
       );
     }
     return null;
+  }
+
+  /** Persist worker version receipt; pending marker intentionally retained. */
+  private async persistUploadReceipt(versionId: string): Promise<void> {
+    if (this.record.resources.uploadedWorkerVersionId === versionId) return;
+    await this.persist({
+      ...this.record,
+      resources: { ...this.record.resources, uploadedWorkerVersionId: versionId },
+      revision: this.record.revision + 1,
+      updatedAt: this.opts.now(),
+    });
   }
 
   private async runLeased(): Promise<DeployRunResult> {
@@ -1141,7 +1343,7 @@ class Runner {
           });
           this.log(`deploy ${this.record.deploymentId} adopted existing D1 ${existing.id}`);
         } else {
-          const created = await this.step(
+          const created = await this.step<{ id: string; name: string }>(
             "ensure_d1",
             () =>
               client.createD1Database(
@@ -1150,7 +1352,10 @@ class Runner {
               ),
             async () => {
               const after = await client.listD1Databases();
-              return after.find((db) => db.name === manifest.databaseName) ?? null;
+              const found = after.find((db) => db.name === manifest.databaseName);
+              return found
+                ? { kind: "applied" as const, value: found }
+                : { kind: "not_applied" as const };
             },
           );
           if (!created.ok) return created.result;
@@ -1160,6 +1365,8 @@ class Runner {
             d1DatabaseId: created.value.id,
             databaseName: created.value.name,
           });
+          // Result persisted above; only now may the crash marker clear.
+          await this.endStep();
         }
       } else if (existing !== undefined && existing.id !== this.record.resources.d1DatabaseId) {
         return this.failGuard(
@@ -1173,50 +1380,135 @@ class Runner {
     /* Deploying: expand migrations, worker upload, health check. */
     const databaseId = this.record.resources.d1DatabaseId as string;
     if (manifest.migrations.length > 0 && !this.skipMigrations) {
-      const migrated = await this.step(
-        "apply_migrations",
-        () =>
-          client.applyMigrations(
-            databaseId,
-            manifest.migrations,
-            stepIdempotencyKey(this.record, "apply_migrations"),
-          ),
-        async () => {
-          const applied = new Set(await client.listAppliedMigrations(databaseId));
-          return manifest.migrations.every((m) => applied.has(m.id))
-            ? { appliedIds: manifest.migrations.map((m) => m.id) }
-            : null;
-        },
-      );
-      if (!migrated.ok) return migrated.result;
+      // Read-before-write proof on every run: a previous run may have
+      // applied migrations and crashed after the marker moved on to
+      // upload; never re-apply blind when the ids already prove applied.
+      let already: Set<string>;
+      try {
+        already = new Set(await client.listAppliedMigrations(databaseId));
+      } catch (err) {
+        if (!(err instanceof CfApiError)) throw err;
+        if (err.isAuthExpired) return this.parkAuthExpired(err);
+        return this.failStep("apply_migrations", err, { retryable: true });
+      }
+      if (manifest.migrations.every((m) => already.has(m.id))) {
+        this.skipMigrations = true;
+      } else {
+        const migrated = await this.step<{ appliedIds: readonly string[] }>(
+          "apply_migrations",
+          () =>
+            client.applyMigrations(
+              databaseId,
+              manifest.migrations,
+              stepIdempotencyKey(this.record, "apply_migrations"),
+            ),
+          async () => {
+            const applied = new Set(await client.listAppliedMigrations(databaseId));
+            return manifest.migrations.every((m) => applied.has(m.id))
+              ? {
+                  kind: "applied" as const,
+                  value: { appliedIds: manifest.migrations.map((m) => m.id) },
+                }
+              : { kind: "not_applied" as const };
+          },
+        );
+        if (!migrated.ok) return migrated.result;
+      }
+    }
+
+    /* Upload receipt proof: a previous run may have uploaded the exact
+       desired deployment and then failed health / crashed before live.
+       Prove exact identity by read before any new upload write; an
+       incomplete identity HOLDs reconciling instead of guessing. */
+    if (
+      this.reconciledUploadVersionId === null &&
+      this.record.resources.uploadedWorkerVersionId !== undefined
+    ) {
+      let worker: WorkerDeploymentIdentity | null;
+      try {
+        worker = await client.getWorker(manifest.workerName);
+      } catch (err) {
+        if (!(err instanceof CfApiError)) throw err;
+        if (err.isAuthExpired) return this.parkAuthExpired(err);
+        await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step: "upload_worker" });
+        return this.result("reconciling", {
+          code: "UNKNOWN_OUTCOME",
+          message: "upload receipt exists but identity read failed; not re-uploading blind",
+        });
+      }
+      const verdict = classifyWorkerIdentity(worker, manifest);
+      if (verdict === "applied" && worker !== null) {
+        this.reconciledUploadVersionId = worker.versionId;
+        await this.beginStep("upload_worker");
+        await this.persistUploadReceipt(worker.versionId);
+      } else if (verdict === "unknown") {
+        await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step: "upload_worker" });
+        return this.result("reconciling", {
+          code: "UNKNOWN_OUTCOME",
+          message: "upload receipt exists but live worker identity is incomplete; holding for exact-identity proof",
+        });
+      }
+      // not_applied: complete identity of a different deployment (or no
+      // worker) proves the desired upload is not live; upload below.
     }
 
     const uploaded =
       this.reconciledUploadVersionId !== null
-        ? { ok: true as const, value: { versionId: this.reconciledUploadVersionId } }
-        : await this.step(
+        ? {
+            ok: true as const,
+            value: {
+              versionId: this.reconciledUploadVersionId,
+              manifestDigest: manifest.digest,
+            },
+          }
+        : await this.step<{ versionId: string; manifestDigest: string }>(
             "upload_worker",
-      () =>
-        client.uploadWorker({
-          name: manifest.workerName,
-          bundleSha256: manifest.bundleSha256,
-          compatibilityDate: manifest.compatibilityDate,
-          bindings: manifest.bindings,
-          idempotencyKey: stepIdempotencyKey(this.record, "upload_worker"),
-        }),
-      async () => {
-        const worker = await client.getWorker(manifest.workerName);
-        return worker !== null && worker.bundleSha256 === manifest.bundleSha256
-          ? { versionId: worker.versionId }
-          : null;
-      },
-    );
+            () =>
+              client.uploadWorker({
+                name: manifest.workerName,
+                bundleSha256: manifest.bundleSha256,
+                ...(manifest.assetsSha256 !== undefined
+                  ? { assetsSha256: manifest.assetsSha256 }
+                  : {}),
+                compatibilityDate: manifest.compatibilityDate,
+                bindings: manifest.bindings,
+                manifestDigest: manifest.digest,
+                idempotencyKey: stepIdempotencyKey(this.record, "upload_worker"),
+              }),
+            async () => {
+              const worker = await client.getWorker(manifest.workerName);
+              const verdict = classifyWorkerIdentity(worker, manifest);
+              if (verdict === "applied" && worker !== null) {
+                return {
+                  kind: "applied" as const,
+                  value: { versionId: worker.versionId, manifestDigest: manifest.digest },
+                };
+              }
+              return verdict === "unknown"
+                ? { kind: "unknown" as const }
+                : { kind: "not_applied" as const };
+            },
+          );
     if (!uploaded.ok) return uploaded.result;
+    if (uploaded.value.manifestDigest !== manifest.digest) {
+      // Receipt does not prove the pinned deployment was uploaded. HOLD
+      // reconciling with the marker retained; resume decides by exact
+      // identity read. Never health-check/mark live on a wrong receipt.
+      await this.apply({ type: "STEP_UNKNOWN_OUTCOME", step: "upload_worker" });
+      return this.result("reconciling", {
+        code: "UNKNOWN_OUTCOME",
+        message: "upload receipt manifest digest mismatch; holding for exact-identity proof",
+      });
+    }
+    // Persist receipt before health; marker stays until DEPLOYED_LIVE.
+    await this.persistUploadReceipt(uploaded.value.versionId);
 
-    const health = await this.step(
+    const health = await this.step<{ ok: boolean; status: number }>(
       "health_check",
       () => client.healthCheck(manifest.workerName),
-      async () => client.healthCheck(manifest.workerName),
+      async () => ({ kind: "applied" as const, value: await client.healthCheck(manifest.workerName) }),
+      // Read-only: must not overwrite the upload crash marker it verifies.
+      { trackPending: false },
     );
     if (!health.ok) return health.result;
     if (!health.value.ok) {
@@ -1299,8 +1591,31 @@ class Runner {
       if (target === undefined) {
         throw new DeployError("NO_ROLLBACK_TARGET", "no previous worker version recorded");
       }
-      if (this.record.state !== "rolling_back") {
+      const resumingRollback = this.record.state === "rolling_back";
+      if (!resumingRollback) {
         await this.apply({ type: "START_ROLLBACK" });
+      } else {
+        // Resume after a crash/unknown rollback: read actual version
+        // before any repeat write. Already at target = applied, skip the
+        // duplicate rollback write; unreadable = HOLD rolling_back.
+        let current: WorkerDeploymentIdentity | null;
+        try {
+          current = await this.client.getWorker(workerNameFor(this.record.appSlug));
+        } catch (err) {
+          if (!(err instanceof CfApiError)) throw err;
+          if (err.isAuthExpired) return this.parkAuthExpired(err);
+          return this.result("reconciling", {
+            code: "UNKNOWN_OUTCOME",
+            message: "rollback resume identity read failed; not repeating rollback blind",
+          });
+        }
+        if (current !== null && current.versionId === target) {
+          await this.apply({ type: "ROLLBACK_DONE", workerVersionId: target });
+          this.log(
+            `deploy ${this.record.deploymentId} rollback resume: already at version ${target}, no duplicate write`,
+          );
+          return this.result("rolled_back");
+        }
       }
       // Worker-version rollback only. Expand migrations stay in place; the
       // previous worker version reads the expanded schema by design. No
@@ -1318,11 +1633,26 @@ class Runner {
         }
         if (err instanceof CfApiError && err.outcomeUnknown) {
           // Reconcile by reading actual worker version before concluding.
-          const worker = await this.client.getWorker(workerNameFor(this.record.appSlug));
+          let worker: WorkerDeploymentIdentity | null;
+          try {
+            worker = await this.client.getWorker(workerNameFor(this.record.appSlug));
+          } catch (readErr) {
+            if (!(readErr instanceof CfApiError)) throw readErr;
+            if (readErr.isAuthExpired) return this.parkAuthExpired(readErr);
+            // Stay rolling_back; resume pre-read decides. Never conclude
+            // failed/retryable from an unknown rollback outcome.
+            return this.result("reconciling", {
+              code: "UNKNOWN_OUTCOME",
+              message: "rollback outcome unknown and identity read failed; holding rolling_back",
+            });
+          }
           if (worker !== null && worker.versionId === target) {
             rolled = { versionId: target };
           } else {
-            return this.failStep("rollback", err);
+            // Complete read proves target not live: retryable failure is
+            // now proof-based, and START_ROLLBACK from failed re-reads
+            // only after a fresh tenant-fence check.
+            return this.failStep("rollback", err, { retryable: true });
           }
         } else if (err instanceof CfApiError) {
           return this.failStep("rollback", err);
