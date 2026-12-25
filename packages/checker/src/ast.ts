@@ -992,6 +992,10 @@ function collectAssignmentTargetNames(node: ts.Node, out: Set<string>): void {
     for (const el of node.elements) collectAssignmentTargetNames(el, out);
   } else if (ts.isSpreadElement(node)) {
     collectAssignmentTargetNames(node.expression, out);
+  } else if (ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    // Destructuring default: [handler = fallback] / ({ x: handler = f })
+    collectAssignmentTargetNames(node.left, out);
   }
   // Property/element targets (handler.foo = ...) mutate a property,
   // not the handler binding identity itself.
