@@ -148,6 +148,17 @@ export default {
       const res = await fetch("https://example.com/own-b");
       return new Response(String(res.status));
     }
+    if (url.pathname === "/api/background-nested-late") {
+      ctx.waitUntil((async () => {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        // Nested registration AFTER A's 2s deadline, then parent settles.
+        ctx.waitUntil((async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          await fetch("https://example.com/late-nested");
+        })());
+      })());
+      return new Response("nested-late-started");
+    }
     if (url.pathname === "/api/forged-quota") {
       return new Response("forged", {
         headers: {
@@ -597,6 +608,35 @@ describe("quota proxy in Miniflare", () => {
       expect(last.flags).toContain("telemetry_partial");
 
       // After A's late work settles, exact counting resumes.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const d = await dev.fetch("/api/outbound");
+      expect(await d.text()).toBe("403");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.fetchCalls).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(false);
+    },
+    60_000,
+  );
+
+  it(
+    "nested waitUntil registered after deadline still marks next partial",
+    async () => {
+      const dev = await makeDev();
+      const a = await dev.fetch("/api/background-nested-late");
+      expect(await a.text()).toBe("nested-late-started");
+      let last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.telemetryPartial).toBe(true);
+      // Parent wakes at 3s (A returned at 2s deadline), registers the
+      // nested task and settles; nested fetch lands at 4.5s. Start B
+      // after parent settlement, overlapping the nested delay.
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      const b = await dev.fetch("/api/slow-own");
+      expect(await b.text()).toBe("403");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.path).toBe("/api/slow-own");
+      expect(last.counts.fetchCalls).toBeGreaterThanOrEqual(1);
+      expect(last.counts.telemetryPartial).toBe(true);
+
       await new Promise((resolve) => setTimeout(resolve, 500));
       const d = await dev.fetch("/api/outbound");
       expect(await d.text()).toBe("403");

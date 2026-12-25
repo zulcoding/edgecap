@@ -560,6 +560,13 @@ export default {
     });
 
     const background = new Set();
+    // Once this request is abandoned (deadline expiry / undrained
+    // stream / response returned), any further ctx.waitUntil
+    // registration — including nested registration from late work
+    // after the parent promise settles — is late work immediately,
+    // so it cannot escape the registry by registering after the
+    // deadline snapshot.
+    let abandoned = false;
     const wrappedCtx = new Proxy(ctx ?? {}, {
       get(target, prop) {
         if (prop === "waitUntil") {
@@ -569,6 +576,7 @@ export default {
               .catch(() => { counts.telemetryPartial = true; })
               .finally(() => { background.delete(tracked); });
             background.add(tracked);
+            if (abandoned) registerLateWork(tracked);
             try {
               if (typeof target.waitUntil === "function") {
                 return target.waitUntil(tracked);
@@ -603,6 +611,7 @@ export default {
       if (contentType.includes("text/event-stream")) {
         counts.telemetryPartial = true;
         streamLate = true;
+        abandoned = true;
       } else {
         // A lazy stream producer can call fetch/D1/KV while the host
         // consumes the body, after a header snapshot would have been
@@ -619,6 +628,7 @@ export default {
           const abandon = () => {
             counts.telemetryPartial = true;
             streamLate = true;
+            abandoned = true;
             try {
               const cancelled = reader.cancel();
               if (cancelled && typeof cancelled.catch === "function") {
@@ -654,6 +664,7 @@ export default {
         } catch {
           counts.telemetryPartial = true;
           streamLate = true;
+          abandoned = true;
         }
       }
     }
@@ -669,6 +680,7 @@ export default {
       const remaining = backgroundDeadline - Date.now();
       if (remaining <= 0) {
         counts.telemetryPartial = true;
+        abandoned = true;
         for (const pending of background) registerLateWork(pending);
         break;
       }
@@ -683,11 +695,13 @@ export default {
       clearTimeout(timer);
       if (result === "timeout") {
         counts.telemetryPartial = true;
+        abandoned = true;
         for (const pending of background) registerLateWork(pending);
         break;
       }
     }
     restoreGlobals();
+    abandoned = true;
 
     if (failure) {
       const headers = new Headers({ "content-type": "text/plain" });
@@ -724,8 +738,10 @@ export default {
           }
         },
         cancel(reason) {
-          finish();
-          return reader.cancel(reason).catch(() => {});
+          // Keep the late-work mark until asynchronous cancellation
+          // actually settles (producer may still call globals until
+          // then); do not block the host's cancel on it.
+          reader.cancel(reason).catch(() => {}).finally(() => finish());
         },
       });
     }
