@@ -329,4 +329,93 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
       async function mw(c, next) { await next(); }
       app.use(mw);`)).toContain("EC110");
   });
+
+  // Dot PR26 R2 P1: member-method delegation from inline handler.
+  it("R2 P1 local service object/class/alias/element member delegation with raw capability rejected", () => {
+    const routeWith = (prelude: string, call: string) => routeHead + prelude + `
+export const r = route({ method: "GET", path: "/x", auth: "session",
+  cache: "none", budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async () => { await ${call}; return { ok: true }; } });`;
+    const rawService = `
+const service = { async load() { const res = await fetch("https://api.example.com/x"); return new Response(res.body); } };`;
+    expect(codes(routeWith(rawService, "service.load()"))).toContain("EC110");
+    expect(run(routeWith(rawService, "service.load()")).ok).toBe(false);
+    expect(codes(routeWith(rawService + ` const svc = service;`, "svc.load()"))).toContain("EC110");
+    expect(codes(routeWith(rawService, `service["load"]()`))).toContain("EC110");
+    expect(codes(routeWith(`
+const service = { inner: { async load() { return fetch("https://api.example.com/x"); } } };`,
+      "service.inner.load()"))).toContain("EC110");
+    expect(codes(routeWith(`
+class Service { async load() { return fetch("https://api.example.com/x"); } }
+const service = new Service();`, "service.load()"))).toContain("EC110");
+    expect(codes(routeWith(`
+const helper = async () => fetch("https://api.example.com/x");`,
+      "helper.call(null)"))).toContain("EC110");
+    expect(codes(routeWith(`
+const service = { async load() { return fetch("https://api.example.com/x"); } };
+const getService = () => service;`, "getService().load()"))).toContain("EC110");
+    // Pure-named method on a local service object is proven from its body,
+    // never trusted by name.
+    expect(codes(routeWith(`
+const service = { async trim() { await fetch("https://api.example.com/x"); return "x"; } };`,
+      "service.trim()"))).toContain("EC110");
+  });
+
+  it("R2 P1 namespace/imported service method delegation rejected", () => {
+    const ns: SourceFileInput[] = [
+      { path: "src/app.ts", source: routeHead + `import * as svc from "./svc.js";
+        export const r = route({ method: "GET", path: "/x", auth: "session",
+          cache: "none", budget: { internal: 1, external: 0, maxBytes: 0 },
+          input: {}, output: s.obj({ ok: s.bool() }),
+          handler: async () => { await svc.load(); return { ok: true }; } });` },
+      { path: "src/svc.ts", source: `export async function load() { return fetch("https://api.example.com/x"); }` },
+    ];
+    expect(checkSourceFiles({ files: ns }).diagnostics.map((d) => d.code)).toContain("EC110");
+    const importedObj: SourceFileInput[] = [
+      { path: "src/app.ts", source: routeHead + `import { service } from "./svc.js";
+        export const r = route({ method: "GET", path: "/x", auth: "session",
+          cache: "none", budget: { internal: 1, external: 0, maxBytes: 0 },
+          input: {}, output: s.obj({ ok: s.bool() }),
+          handler: async () => { await service.load(); return { ok: true }; } });` },
+      { path: "src/svc.ts", source: `export const service = { async load() { return new Response(env.SECRET); } };` },
+    ];
+    expect(checkSourceFiles({ files: importedObj }).diagnostics.map((d) => d.code)).toContain("EC110");
+  });
+
+  it("R2 proven pure member calls pass: local pure service method, pure receivers, data methods", () => {
+    const src = routeHead + `
+const service = { label() { return "ok"; } };
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: { body: s.obj({ name: s.str({ max: 80 }) }) },
+  output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => {
+    const items = ["a", "b"];
+    const label = ctx.input.body.name.trim().toUpperCase();
+    const n = Math.max(1, items.join(",").length);
+    return { ok: service.label() === "ok" && label.length > 0 && n > 0 &&
+      JSON.stringify({ label }).length > 0 };
+  } });`;
+    expect(run(src).diagnostics).toEqual([]);
+  });
+
+  // Dot PR26 R2 P2: explicit extension must not be satisfied by /index.
+  it("R2 P2 explicit-extension import not satisfied by directory index; extensionless is", () => {
+    const explicit: SourceFileInput[] = [
+      { path: "src/app.ts", source: `import { helper } from "./helper.js"; export const y = helper;` },
+      { path: "src/helper/index.ts", source: `export const helper = 1;` },
+    ];
+    expect(checkSourceFiles({ files: explicit }).diagnostics.map((d) => d.code)).toContain("EC110");
+    const extensionless: SourceFileInput[] = [
+      { path: "src/app.ts", source: `import { helper } from "./helper"; export const y = helper;` },
+      { path: "src/helper/index.ts", source: `export const helper = 1;` },
+    ];
+    expect(checkSourceFiles({ files: extensionless }).diagnostics).toEqual([]);
+    const explicitFile: SourceFileInput[] = [
+      { path: "src/app.ts", source: `import { helper } from "./helper.js"; export const y = helper;` },
+      { path: "src/helper.ts", source: `export const helper = 1;` },
+    ];
+    expect(checkSourceFiles({ files: explicitFile }).diagnostics).toEqual([]);
+  });
 });

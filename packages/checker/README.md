@@ -33,13 +33,18 @@ constructs; Hono/raw fixtures catch the same quota traps standalone.
 Route qualification is inline-only: `route(config)` with a named config
 object, an aliased `route`, or a named/imported handler (edgecap or
 Hono) is EC110, never silently unassessed, and an inline handler
-delegating to an imported helper or a local helper touching raw
-env/caches/Response/fetch is likewise rejected (a proven pure local
-helper is fine). Barrel `export ... from` re-exports are checked like
+delegating to an imported helper, a local helper touching raw
+env/caches/Response/fetch, or an unproven member call
+(`service.load()`, namespace/imported/aliased/element-access/call-result
+methods) is likewise rejected; only approved contract/schema receivers,
+bounded pure receivers/data methods, and local object/class methods with
+raw-capability-free bodies are proven delegation. Barrel `export ... from` re-exports are checked like
 imports against the exact canonical resolved supplied path (or its
 `/index`): a same-named file in another directory does not satisfy an
 import, root-escaping imports and duplicate canonical supplied paths
-are EC110. Iteration callbacks follow the same proof rule: inline
+are EC110, and directory `/index` resolution applies only to
+extensionless specifiers (an explicit `./helper.js` is not satisfied
+by a supplied `helper/index.ts`). Iteration callbacks follow the same proof rule: inline
 callbacks are checked as loop bodies, a named local callback is proven
 from its body (I/O body = EC106, pure body passes), and an
 imported/member/unresolved callback or per-item imported helper call

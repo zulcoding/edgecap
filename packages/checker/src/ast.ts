@@ -28,7 +28,11 @@
  * re-exports (checked like imports, exact canonical resolved path, no
  * same-suffix guessing, no root escape), and iteration callbacks: a
  * named local callback is proven from its body (I/O body = EC106),
- * an imported/member/unresolved callback is EC110.
+ * an imported/member/unresolved callback is EC110. Member delegation
+ * from a handler (service.load(), ns.load(), helper["load"]()) is
+ * likewise proven only for approved contract/schema receivers, bounded
+ * pure receivers/data methods, and local object/class methods whose
+ * bodies touch no raw capability.
  */
 import ts from "typescript";
 import type { CheckResult, Diagnostic, DiagnosticCode } from "./index.js";
@@ -59,7 +63,31 @@ const DB_METHODS = new Set(["prepare", "exec", "query", "run", "all", "first", "
 const BODY_METHODS = new Set(["json", "text", "arrayBuffer", "formData", "blob"]);
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options", "all"]);
 const ROUTE_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
-const ITERATION_METHODS = new Set(["forEach", "map", "flatMap", "filter", "find", "some", "every", "reduce"]);
+const ITERATION_METHODS = new Set([
+  "forEach", "map", "flatMap", "filter", "find", "findIndex", "findLast",
+  "findLastIndex", "some", "every", "reduce", "reduceRight", "sort",
+]);
+/** Receivers whose methods are bounded/pure (no capability access). */
+const PURE_RECEIVERS = new Set([
+  "Math", "JSON", "Object", "Array", "String", "Number", "Boolean",
+  "BigInt", "Date", "Promise",
+]);
+/**
+ * Bounded pure data methods. Only consulted after provenance checks:
+ * a local/imported service object method with one of these names is
+ * still proven from its body (or rejected), never trusted by name.
+ */
+const PURE_METHODS = new Set([
+  ...ITERATION_METHODS,
+  "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase",
+  "toLocaleLowerCase", "toLocaleUpperCase", "startsWith", "endsWith",
+  "includes", "indexOf", "lastIndexOf", "join", "slice", "substring",
+  "split", "replace", "replaceAll", "padStart", "padEnd", "repeat",
+  "concat", "flat", "at", "keys", "values", "entries", "toString",
+  "valueOf", "toFixed", "toPrecision", "toExponential", "toISOString",
+  "getTime", "charAt", "charCodeAt", "codePointAt", "normalize",
+  "match", "matchAll", "search", "reverse",
+]);
 /** Identifier callees/callbacks with no capability access, proven pure. */
 const PURE_GLOBALS = new Set([
   "String", "Number", "Boolean", "BigInt", "Array", "Object",
@@ -74,6 +102,8 @@ interface RouteCtx {
   cacheNone: boolean | undefined;
   budgetExternal: number | undefined;
   handler: ts.Node | undefined;
+  /** Inline handler parameter names (ctx): no callable methods in contract. */
+  handlerParams?: Set<string>;
   node: ts.Node;
   framework: "edgecap" | "hono";
 }
@@ -227,10 +257,11 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
     }
     if (canon !== undefined) seenPaths.add(canon);
     const imports = collectImports(sf);
-    const localFunctions = collectLocalFunctions(sf);
+    const delegates = collectLocalDelegates(sf);
+    const localFunctions = delegates.functions;
     // Local functions whose body performs (or delegates to) I/O (N+1).
     const ioFunctions = new Set<string>();
-    collectIoFunctions(sf, localFunctions, imports.unproven, ioFunctions);
+    collectIoFunctions(sf, delegates, imports.unproven, ioFunctions);
 
     const visit = (node: ts.Node, route: RouteCtx | undefined, inLoop: boolean): void => {
       // --- comments: suppressions are EC110 and never honored ---
@@ -425,6 +456,12 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         // pure body = ok); imported/member/unresolved callbacks cannot be
         // proven per-item and are EC110 in safe mode.
         if (name && ITERATION_METHODS.has(name) && node.arguments[0]) {
+          if (safeMode && route?.framework === "edgecap" &&
+              !isProvenMemberCall(node, delegates, imports, route.handlerParams, new Set())) {
+            diagnostics.push(diag(sf, node, "EC110", "error",
+              `Edgecap handler delegates to an unproven member call .${name}(...): a local/imported service method is not qualified by this route's auth/cache/budget policy.`,
+              "Iterate plain data in the handler, define a proven pure local helper, or use approved contract capabilities (ctx, sql tag, fail)."));
+          }
           const cb = node.arguments[0];
           if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
             visit(node.expression, route, inLoop);
@@ -458,7 +495,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
           }
         }
 
-        checkCall(sf, node, route, inLoop, ioFunctions, localFunctions, imports, safeMode, diagnostics);
+        checkCall(sf, node, route, inLoop, ioFunctions, delegates, imports, safeMode, diagnostics);
       }
 
       if (ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node) ||
@@ -577,6 +614,104 @@ function collectLocalFunctions(sf: ts.SourceFile): Map<string, ts.Node> {
   return out;
 }
 
+/**
+ * Everything an inline handler could delegate to by member call, with the
+ * bodies needed to prove (or reject) that delegation: local object
+ * methods (incl. nested objects, getters, shorthand, later assignment),
+ * class methods + instances, and plain aliases. Imported/namespace
+ * receivers have no local body and are therefore unproven.
+ */
+interface LocalDelegates {
+  functions: Map<string, ts.Node>;
+  /** "service.load" / "service.inner.load" -> method body */
+  objectMethods: Map<string, ts.Node>;
+  objectNames: Set<string>;
+  /** "Service.load" -> method body */
+  classMethods: Map<string, ts.Node>;
+  /** variable -> class name for `const svc = new Service()` */
+  instanceClass: Map<string, string>;
+  /** variable -> aliased identifier `const svc = service` */
+  aliases: Map<string, string>;
+}
+
+function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
+  const out: LocalDelegates = {
+    functions: collectLocalFunctions(sf),
+    objectMethods: new Map(), objectNames: new Set(),
+    classMethods: new Map(), instanceClass: new Map(), aliases: new Map(),
+  };
+  const collectObject = (prefix: string, obj: ts.ObjectLiteralExpression): void => {
+    out.objectNames.add(prefix.split(".")[0]!);
+    for (const prop of obj.properties) {
+      const key = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+        ? `${prefix}.${prop.name.text}` : undefined;
+      if (key === undefined) continue;
+      if ((ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) && prop.body) {
+        out.objectMethods.set(key, prop.body);
+      } else if (ts.isPropertyAssignment(prop)) {
+        const init = prop.initializer;
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          out.objectMethods.set(key, init.body);
+        } else if (ts.isObjectLiteralExpression(init)) {
+          collectObject(key, init);
+        } else if (ts.isIdentifier(init) && out.functions.has(init.text)) {
+          out.objectMethods.set(key, out.functions.get(init.text)!);
+        }
+      } else if (ts.isShorthandPropertyAssignment(prop) && out.functions.has(prop.name.text)) {
+        out.objectMethods.set(key, out.functions.get(prop.name.text)!);
+      }
+    }
+  };
+  const collectClass = (className: string, members: readonly ts.ClassElement[]): void => {
+    for (const member of members) {
+      if ((ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member)) &&
+          member.body && member.name &&
+          (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) {
+        out.classMethods.set(`${className}.${member.name.text}`, member.body);
+      }
+      // Arrow-function class fields: load = async () => { ... }
+      if (ts.isPropertyDeclaration(member) && member.initializer &&
+          (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer)) &&
+          member.name && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) {
+        out.classMethods.set(`${className}.${member.name.text}`, member.initializer.body);
+      }
+    }
+  };
+  const walk = (node: ts.Node): void => {
+    if (ts.isClassDeclaration(node) && node.name) collectClass(node.name.text, node.members);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const name = node.name.text;
+      const init = node.initializer;
+      if (ts.isObjectLiteralExpression(init)) collectObject(name, init);
+      else if (ts.isIdentifier(init)) out.aliases.set(name, init.text);
+      else if (ts.isNewExpression(init) && ts.isIdentifier(init.expression)) {
+        out.instanceClass.set(name, init.expression.text);
+      } else if (ts.isClassExpression(init)) collectClass(name, init.members);
+    }
+    // service.load = async () => { ... } after declaration
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) && ts.isIdentifier(node.left.expression) &&
+        (ts.isArrowFunction(node.right) || ts.isFunctionExpression(node.right))) {
+      out.objectNames.add(node.left.expression.text);
+      out.objectMethods.set(
+        `${node.left.expression.text}.${node.left.name.text}`, node.right.body);
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(sf);
+  return out;
+}
+
+function resolveAlias(name: string, delegates: LocalDelegates): string {
+  const seen = new Set<string>();
+  let current = name;
+  while (delegates.aliases.has(current) && !seen.has(current)) {
+    seen.add(current);
+    current = delegates.aliases.get(current)!;
+  }
+  return current;
+}
+
 function checkImport(
   sf: ts.SourceFile, node: ts.Node, spec: string,
   knownPaths: Set<string>, safeMode: boolean, out: Diagnostic[],
@@ -611,8 +746,14 @@ function checkImport(
       } else parts.push(seg);
     }
     const resolved = escapes ? undefined : canonicalPath(parts.join("/"));
+    // Directory-index resolution only for extensionless specifiers: an
+    // explicit "./helper.js" names that file, and a supplied
+    // helper/index.ts is a different module that must not satisfy it.
+    const explicitExtension =
+      /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|json)$/.test(spec.split("/").pop() ?? "");
     if (resolved === undefined ||
-        (!knownPaths.has(resolved) && !knownPaths.has(`${resolved}/index`))) {
+        (!knownPaths.has(resolved) &&
+          (explicitExtension || !knownPaths.has(`${resolved}/index`)))) {
       out.push(diag(sf, node, "EC110", "error",
         escapes
           ? `Transitive import ${JSON.stringify(spec)} escapes the supplied root: its code is UNPROVEN and cannot be satisfied by a same-named supplied file.`
@@ -691,6 +832,17 @@ function checkEdgecapRoute(
   // Named/imported/member handler references are never visited with this
   // route context: raw env/caches/Response/fetch in their declaration
   // would otherwise receive a green result (Dot PR26 P1).
+  if (ctx.handler && (ts.isArrowFunction(ctx.handler) || ts.isFunctionExpression(ctx.handler))) {
+    ctx.handlerParams = new Set();
+    for (const param of ctx.handler.parameters) {
+      if (ts.isIdentifier(param.name)) ctx.handlerParams.add(param.name.text);
+      else for (const el of param.name.elements) {
+        if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+          ctx.handlerParams.add(el.name.text);
+        }
+      }
+    }
+  }
   if (safeMode && !(ctx.handler &&
       (ts.isArrowFunction(ctx.handler) || ts.isFunctionExpression(ctx.handler)))) {
     out.push(diag(sf, ctx.handler ?? node, "EC110", "error",
@@ -757,9 +909,10 @@ function checkEdgecapRoute(
  * file, which is what licenses it as a named iteration callback.
  */
 function collectIoFunctions(
-  sf: ts.SourceFile, localFunctions: Map<string, ts.Node>,
+  sf: ts.SourceFile, delegates: LocalDelegates,
   unprovenImports: Set<string>, out: Set<string>,
 ): void {
+  const localFunctions = delegates.functions;
   let changed = true;
   while (changed) {
     changed = false;
@@ -774,9 +927,13 @@ function collectIoFunctions(
             hasIo = true;
           }
           if (ts.isPropertyAccessExpression(n.expression) &&
-              ts.isIdentifier(n.expression.expression) &&
-              unprovenImports.has(n.expression.expression.text)) {
-            hasIo = true;
+              ts.isIdentifier(n.expression.expression)) {
+            const root = resolveAlias(n.expression.expression.text, delegates);
+            if (unprovenImports.has(root) ||
+                ((delegates.objectNames.has(root) || delegates.instanceClass.has(root)) &&
+                  !PURE_METHODS.has(n.expression.name.text))) {
+              hasIo = true;
+            }
           }
         }
         ts.forEachChild(n, inner);
@@ -788,15 +945,151 @@ function collectIoFunctions(
 }
 
 /**
- * Does a local function body (transitively through local calls) touch raw
- * capabilities that are only qualified inside an edgecap route handler?
- * Used when an inline handler delegates to a local helper: the helper
- * declaration itself is visited without route context.
+ * Is a member call (service.load(), ns.load(), helper["load"](), ...)
+ * proven safe to delegate to from an edgecap handler? Allowlist only:
+ * approved contract/schema receivers, bounded pure receivers, pure data
+ * methods on data-shaped receivers, and local object/class methods whose
+ * bodies transitively touch no raw capability. Imported/namespace,
+ * aliased-to-imported, call-result, ctx-method, and unresolved member
+ * delegation is unproven (Dot PR26 R2 P1).
+ */
+function isProvenMemberCall(
+  node: ts.CallExpression, delegates: LocalDelegates,
+  imports: ImportBindings, handlerParams: Set<string> | undefined,
+  seen: Set<string>,
+): boolean {
+  const expr = node.expression;
+  if (!ts.isPropertyAccessExpression(expr) && !ts.isElementAccessExpression(expr)) {
+    return true; // not a member call; identifier delegation handled elsewhere
+  }
+  const method = accessedName(expr);
+  if (method === undefined) return false; // computed member name
+  let receiver: ts.Expression = expr.expression;
+  while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+
+  const provenBody = (key: string, body: ts.Node | undefined): boolean =>
+    body !== undefined && !seen.has(key) &&
+    !bodyTouchesRawCapability(body, delegates, imports, new Set([...seen, key]));
+
+  if (ts.isIdentifier(receiver)) {
+    const root = resolveAlias(receiver.text, delegates);
+    if (imports.allowed.has(root)) return true;
+    if (PURE_RECEIVERS.has(root)) {
+      // Provenance-mutating Object methods would invalidate body proofs.
+      return !(root === "Object" &&
+        ["assign", "defineProperty", "defineProperties", "setPrototypeOf"].includes(method));
+    }
+    if (handlerParams?.has(receiver.text)) return false; // ctx has no methods
+    if (imports.unproven.has(root)) return false;
+    if (delegates.objectNames.has(root) || delegates.objectMethods.has(`${root}.${method}`)) {
+      return provenBody(`${root}.${method}`, delegates.objectMethods.get(`${root}.${method}`));
+    }
+    const className = delegates.instanceClass.get(root);
+    if (className !== undefined) {
+      return provenBody(`${className}.${method}`, delegates.classMethods.get(`${className}.${method}`));
+    }
+    if (delegates.classMethods.has(`${root}.${method}`)) {
+      return provenBody(`${root}.${method}`, delegates.classMethods.get(`${root}.${method}`));
+    }
+    if (delegates.functions.has(root)) return false; // helper.call/apply/custom
+    // Plain local data variable: bounded pure methods only.
+    return PURE_METHODS.has(method);
+  }
+
+  if (ts.isPropertyAccessExpression(receiver) || ts.isElementAccessExpression(receiver)) {
+    // Receiver chain a.b.c: rebuild dotted path + root provenance.
+    const segments: string[] = [];
+    let cursor: ts.Expression = receiver;
+    while (ts.isPropertyAccessExpression(cursor) || ts.isElementAccessExpression(cursor)) {
+      const seg = accessedName(cursor);
+      if (seg === undefined) return false;
+      segments.unshift(seg);
+      cursor = cursor.expression;
+      while (ts.isParenthesizedExpression(cursor)) cursor = cursor.expression;
+    }
+    if (!ts.isIdentifier(cursor)) return PURE_METHODS.has(method);
+    const root = resolveAlias(cursor.text, delegates);
+    if (imports.allowed.has(root)) return true; // ns.s.obj(...), contract.s.*
+    if (imports.unproven.has(root)) return false;
+    if (handlerParams?.has(cursor.text)) return PURE_METHODS.has(method); // ctx.input.body.name.trim()
+    if (PURE_RECEIVERS.has(root)) return PURE_METHODS.has(method); // Math.PI.toFixed()
+    if (delegates.objectNames.has(root)) {
+      const key = [root, ...segments, method].join(".");
+      return provenBody(key, delegates.objectMethods.get(key));
+    }
+    if (delegates.instanceClass.has(root) || delegates.functions.has(root)) return false;
+    return PURE_METHODS.has(method); // plain data chain: user.profile.name.trim()
+  }
+
+  if (ts.isCallExpression(receiver)) {
+    if (["then", "catch", "finally"].includes(method)) return true;
+    const inner = receiver.expression;
+    // String(x).trim(), Array.from(x).join(): pure-global result + pure method
+    if (ts.isIdentifier(inner) && (PURE_GLOBALS.has(inner.text) || imports.allowed.has(inner.text))) {
+      return PURE_METHODS.has(method);
+    }
+    // s.str({...}).optional(): approved schema builder chain
+    if ((ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) &&
+        isProvenMemberCall(receiver, delegates, imports, handlerParams, seen)) {
+      let root: ts.Expression = inner.expression;
+      while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+        root = root.expression;
+      }
+      if (ts.isIdentifier(root) && imports.allowed.has(resolveAlias(root.text, delegates))) {
+        return true;
+      }
+      return PURE_METHODS.has(method); // ctx.input.name.trim().toUpperCase(), items.map(..).join()
+    }
+    return false; // getService().load() and other call-result delegation
+  }
+
+  if (ts.isObjectLiteralExpression(receiver)) {
+    // ({ load: async () => fetch(...) }).load(): prove from inline body,
+    // never from the method name.
+    for (const prop of receiver.properties) {
+      const propName = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+        ? prop.name.text : undefined;
+      if (propName !== method) continue;
+      if ((ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) && prop.body) {
+        return !bodyTouchesRawCapability(prop.body, delegates, imports, seen);
+      }
+      if (ts.isPropertyAssignment(prop) &&
+          (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) {
+        return !bodyTouchesRawCapability(prop.initializer.body, delegates, imports, seen);
+      }
+      return false;
+    }
+    return PURE_METHODS.has(method); // ({}).toString()
+  }
+
+  if (ts.isAwaitExpression(receiver)) {
+    return ["then", "catch", "finally"].includes(method) || PURE_METHODS.has(method);
+  }
+  if (ts.isNewExpression(receiver)) {
+    // new Date().toISOString(); new Map().get() stays unproven (get not pure)
+    return ts.isIdentifier(receiver.expression) &&
+      ["Date", "String", "Number", "Boolean", "Array"].includes(receiver.expression.text) &&
+      PURE_METHODS.has(method);
+  }
+  if (ts.isStringLiteral(receiver) || ts.isTemplateExpression(receiver) ||
+      ts.isNoSubstitutionTemplateLiteral(receiver) || ts.isArrayLiteralExpression(receiver) ||
+      ts.isBinaryExpression(receiver) || ts.isPrefixUnaryExpression(receiver)) {
+    return PURE_METHODS.has(method);
+  }
+  return false; // conditional/other receiver shapes: unproven delegation
+}
+
+/**
+ * Does a local function/method body (transitively through local and
+ * member calls) touch raw capabilities that are only qualified inside an
+ * edgecap route handler? Used when an inline handler delegates: the
+ * helper declaration itself is visited without route context.
  */
 function bodyTouchesRawCapability(
-  body: ts.Node, localFunctions: Map<string, ts.Node>,
+  body: ts.Node, delegates: LocalDelegates,
   imports: ImportBindings, seen: Set<string>,
 ): boolean {
+  const localFunctions = delegates.functions;
   let found = false;
   const inner = (n: ts.Node): void => {
     if (found) return;
@@ -816,14 +1109,16 @@ function bodyTouchesRawCapability(
         if (imports.unproven.has(target)) found = true;
         else if (localFunctions.has(target) && !seen.has(target)) {
           seen.add(target);
-          if (bodyTouchesRawCapability(localFunctions.get(target)!, localFunctions, imports, seen)) {
+          if (bodyTouchesRawCapability(localFunctions.get(target)!, delegates, imports, seen)) {
             found = true;
           }
+        } else if (!localFunctions.has(target) && !imports.allowed.has(target) &&
+            !imports.routeNames.has(target) && !PURE_GLOBALS.has(target)) {
+          found = true; // unresolved identifier delegation inside helper
         }
+      } else if (!isProvenMemberCall(n, delegates, imports, undefined, seen)) {
+        found = true; // unproven member delegation inside helper
       }
-      if (ts.isPropertyAccessExpression(n.expression) &&
-          ts.isIdentifier(n.expression.expression) &&
-          imports.unproven.has(n.expression.expression.text)) found = true;
     }
     ts.forEachChild(n, inner);
   };
@@ -833,9 +1128,10 @@ function bodyTouchesRawCapability(
 
 function checkCall(
   sf: ts.SourceFile, node: ts.CallExpression, route: RouteCtx | undefined,
-  inLoop: boolean, ioFunctions: Set<string>, localFunctions: Map<string, ts.Node>,
+  inLoop: boolean, ioFunctions: Set<string>, delegates: LocalDelegates,
   imports: ImportBindings, safeMode: boolean, out: Diagnostic[],
 ): void {
+  const localFunctions = delegates.functions;
   const name = calleeName(node);
   const recv = receiverText(sf, node);
 
@@ -903,12 +1199,27 @@ function checkCall(
         out.push(diag(sf, node, "EC110", "error",
           `Edgecap handler delegates to ${callee}(...), which is imported or unresolved: raw env/caches/Response/fetch use inside it is UNPROVEN under this route's auth/cache/budget policy.`,
           "Inline the logic in the handler, define a local helper in this file with no raw capability use, or use approved contract capabilities (ctx, sql tag, fail)."));
-      } else if (bodyTouchesRawCapability(body, localFunctions, imports, new Set([callee]))) {
+      } else if (bodyTouchesRawCapability(body, delegates, imports, new Set([callee]))) {
         out.push(diag(sf, node, "EC110", "error",
           `Edgecap handler delegates to local helper ${callee}(...), whose body touches raw env/caches/Response/fetch or an imported helper: that use is not qualified by this route's auth/cache/budget policy.`,
           "Move the raw capability use out of the handler path; use ctx.input/ctx.user and approved capabilities (sql tag, fail) in the handler itself."));
       }
     }
+  }
+  // Same delegation seam through a member call: service.load(),
+  // ns.load(), helper["load"](), getService().load(). The method body is
+  // declared outside route context, so only proven member calls pass
+  // (approved contract/schema, pure receivers/data methods, local
+  // object/class methods with raw-capability-free bodies). Direct
+  // DB/KV/fetch calls keep their specific diagnostics instead.
+  if (safeMode && route?.framework === "edgecap" &&
+      (ts.isPropertyAccessExpression(node.expression) ||
+        ts.isElementAccessExpression(node.expression)) &&
+      !provenIo && !isFetchCall(node) && isKvWrite(sf, node) === undefined &&
+      !isProvenMemberCall(node, delegates, imports, route.handlerParams, new Set())) {
+    out.push(diag(sf, node, "EC110", "error",
+      "Edgecap handler delegates to an unproven member call: a local/imported service method declared outside the route may use raw env/caches/Response/fetch, which is not qualified by this route's auth/cache/budget policy.",
+      "Inline the logic in the handler, define a local object/class method in this file with no raw capability use, or use approved contract capabilities (ctx, sql tag, fail) and bounded pure data methods."));
   }
 
   // EC109 / EC203 KV writes
