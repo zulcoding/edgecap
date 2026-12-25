@@ -1,9 +1,27 @@
 # @edgecap/template-umkm
 
-UMKM catalog template core (issue #12): D1 schema, admin auth core, media
-validation, index-backed queries, and the contract route definition.
-Routes/UI/i18n/LLMS.md are issue #13; the D1 repository adapter and
-session-cookie wiring land with the generated worker (#9/#13).
+UMKM catalog template: D1 schema, admin auth core, media validation,
+index-backed queries, contract routes (issue #12), plus server-rendered
+pages/UI, id/en i18n, static assets as data, and generated LLMS.md
+(issue #13). The D1 repository adapter and session-cookie wiring land
+with the generated worker; page rendering here never decides auth —
+the API re-checks role + owner predicate on every write.
+
+## Pages/UI (issue #13)
+
+Public catalog/product pages and owner admin form are escaped SSR
+HTML: no inline script/style/handlers, CSP `script-src 'self'`, one
+external `/assets/app.js` + `/assets/app.css` (STATIC_ASSETS, zero
+CDN). Search is a plain GET form (prefix search, bounded pagination
+with opaque cursors, limit clamped to 50); inquiry/admin forms submit
+JSON to the contract API via app.js, inquiry carries the `website`
+honeypot. Strings live in `src/i18n.ts`, Indonesian default, English
+complete by type. `priceMinor` is integer sen; `formatIdr` renders
+grouped rupiah deterministically. LLMS.md is generated from the route
+tables (`src/llms.ts`) and drift-tested against the real contract
+descriptor; regenerate it after route edits. Publishing STATIC_ASSETS
+as Cloudflare static assets (zero Worker hits) is deploy-slice wiring,
+not yet live-proven.
 
 ## Auth: secure floor vs Cloudflare Free CPU (measured)
 

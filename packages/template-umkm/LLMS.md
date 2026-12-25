@@ -1,0 +1,50 @@
+# edgecap template-umkm — AI editing contract
+
+UMKM catalog on Cloudflare Free: D1 only (no KV/R2), zero-runtime
+contract, server-rendered pages, one CSS + one JS static asset, no CDN.
+
+## Rules (checker-enforced, do not work around)
+- Routes only via defineApp/route/s in src/app.ts. Every route declares
+  auth, cache, budget, bounded input/output schemas.
+- Authenticated or mutating routes: cache "none" always (EC101).
+  Public GET catalog may browser-cache. Never cache auth/cookie.
+- SQL: bound params only, index-backed, LIMIT <= 50, owner predicate
+  in WHERE for owner writes; changes=0 is 404 (IDOR-safe).
+- Search is prefix range on name_lower. No leading-wildcard LIKE.
+- Bodies are streaming-capped by budget.maxBytes; never read raw
+  unbounded JSON. Media: JPEG/PNG/WebP magic-sniffed, <=256KiB, no SVG.
+- Money: priceMinor integer sen (1/100 rupiah). Stock integer >= 0.
+- Sessions: hashed token in D1, never KV. Password login OFF by
+  default (PBKDF2 600k ~156ms vs 10ms CPU); never weaken the KDF.
+  Passkey/vetted identity is the free-tier owner-auth path.
+- UI: escape every dynamic value (escapeHtml), no inline script/style
+  or handlers, labels for every field, alt text, id/en strings only
+  via src/i18n.ts (default id). Honeypot field name is "website".
+- Inquiry/admin forms submit JSON via /assets/app.js to the API below.
+
+## API routes (src/app.ts)
+- GET /api/products auth=public cache=browser
+- GET /api/products/:slug auth=public cache=browser
+- POST /api/inquiries auth=public cache=none
+- PUT /api/admin/products/:id auth=owner cache=none
+- DELETE /api/admin/products/:id auth=owner cache=none
+- POST /api/admin/media auth=owner cache=none
+
+## Page routes (src/ui.ts)
+- GET / auth=public cache=browser
+- GET /products/:slug auth=public cache=browser
+- GET /admin auth=owner cache=none
+- GET /admin/products/:id auth=owner cache=none
+
+## Files
+- src/app.ts contract routes + handlers (repository interface)
+- src/schema.ts migration 0001 (locked) · src/queries.ts all SQL
+- src/auth.ts KDF/session/throttle · src/media.ts image validation
+- src/search.ts prefix ranges · src/i18n.ts id/en strings
+- src/ui.ts escaped SSR pages · src/assets.ts CSS/JS as data
+- src/llms.ts this file's generator; regenerate LLMS.md after edits
+
+## Repair loop
+Run checker + typecheck + tests. Fix diagnostics by rule id at the
+file:line given; never suppress EC101, never add any/ts-ignore, never
+raise a budget or page size to make a test pass.
