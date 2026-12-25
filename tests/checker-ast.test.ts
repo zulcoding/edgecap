@@ -731,4 +731,126 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
     });
 
   });
+
+  // Fuzz PR39 known gap: safe mode did not flag ctx.env.DB.prepare(...)
+  // or process.env.<NAME> in handlers (frozen runtime ctx mitigated,
+  // checker must still reject raw env reach). Flip of the fuzz
+  // known-gap assertion is pending PR39; these are the checker tests.
+  describe("raw env access gap (ctx.env / process.env)", () => {
+    const inline = (body: string, params = "ctx"): string => routeHead + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (${params}) => { ${body} } });`;
+
+    it("inline handler: ctx.env chain, element access, alias, destructuring EC110", () => {
+      for (const body of [
+        `await ctx.env.DB.prepare("SELECT 1").first(); return { ok: true };`,
+        `const v = ctx.env.SECRET; return { ok: v.length > 0 };`,
+        `const v = ctx["env"].SECRET; return { ok: v.length > 0 };`,
+        `const e = ctx.env; await e.DB.prepare("SELECT 1").first(); return { ok: true };`,
+        `const c = ctx; const v = c.env.SECRET; return { ok: v.length > 0 };`,
+        `const { env } = ctx; const v = env.SECRET; return { ok: v.length > 0 };`,
+        `const { env: e } = ctx; const v = e.SECRET; return { ok: v.length > 0 };`,
+        `const { DB } = ctx.env; await DB.prepare("SELECT 1").first(); return { ok: true };`,
+        `let env; ({ env } = ctx); return { ok: env.SECRET.length > 0 };`,
+        `return { ok: ctx?.env.SECRET.length > 0 };`,
+        `const k = "env"; return { ok: ctx[k].SECRET.length > 0 };`,
+        `const c = { ...ctx }; return { ok: c.env.SECRET.length > 0 };`,
+        `const { ...rest } = ctx; return { ok: rest.env.SECRET.length > 0 };`,
+        `return { ok: Object.values(ctx).length > 0 };`,
+        `const c = Object.assign({}, ctx); return { ok: c.env.SECRET.length > 0 };`,
+      ]) {
+        expect(codes(inline(body)), body).toContain("EC110");
+        expect(run(inline(body)).ok, body).toBe(false);
+      }
+      // Handler parameter destructuring env directly (incl. rename).
+      expect(codes(inline(`return { ok: env.SECRET.length > 0 };`, "{ env }")))
+        .toContain("EC110");
+      expect(codes(inline(`return { ok: e.SECRET.length > 0 };`, "{ env: e }")))
+        .toContain("EC110");
+      // Any handler-param name, not just ctx.
+      expect(codes(inline(`const v = c.env.SECRET; return { ok: v.length > 0 };`, "c")))
+        .toContain("EC110");
+    });
+
+    it("inline handler: process.env / globalThis.process.env / import.meta.env EC110", () => {
+      for (const body of [
+        `const v = process.env.SECRET_KEY; return { ok: v.length > 0 };`,
+        `const v = process["env"].SECRET_KEY; return { ok: v.length > 0 };`,
+        `const v = globalThis.process.env.SECRET_KEY; return { ok: v.length > 0 };`,
+        `const v = globalThis["process"]["env"].SECRET_KEY; return { ok: v.length > 0 };`,
+        `const v = import.meta.env.SECRET_KEY; return { ok: v.length > 0 };`,
+        `const { env } = process; return { ok: env.SECRET_KEY.length > 0 };`,
+      ]) {
+        expect(codes(inline(body)), body).toContain("EC110");
+        expect(run(inline(body)).ok, body).toBe(false);
+      }
+    });
+
+    it("named handler + transitive local helper delegation EC110", () => {
+      const named = (handlerSource: string): SourceFileInput[] => [
+        {
+          path: "src/app.ts",
+          source: routeHead + `import { listProducts } from "./handlers.js";
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler: listProducts });`,
+        },
+        { path: "src/handlers.ts", source: handlerSource },
+      ];
+      for (const src of [
+        `export async function listProducts(ctx) {
+           await ctx.env.DB.prepare("SELECT 1").first(); return { ok: true }; }`,
+        `export async function listProducts(ctx) {
+           return { ok: process.env.SECRET_KEY.length > 0 }; }`,
+        `async function load(c) { return c.env.DB.prepare("SELECT 1").first(); }
+         export async function listProducts(ctx) { await load(ctx); return { ok: true }; }`,
+        `async function inner(c) { return c.env.SECRET; }
+         async function load(c) { return inner(c); }
+         export async function listProducts(ctx) {
+           const v = await load(ctx); return { ok: v.length > 0 }; }`,
+        `const service = { async load(c) { return c.env.SECRET; } };
+         export async function listProducts(ctx) {
+           const v = await service.load(ctx); return { ok: v.length > 0 }; }`,
+        `async function load({ env }) { return env.SECRET; }
+         export async function listProducts(ctx) {
+           const v = await load(ctx); return { ok: v.length > 0 }; }`,
+        `async function load(c) { const { env } = c; return env.SECRET; }
+         export async function listProducts(ctx) {
+           const v = await load(ctx); return { ok: v.length > 0 }; }`,
+      ]) {
+        const r = checkSourceFiles({ files: named(src) });
+        expect(r.diagnostics.map((d) => d.code), src).toContain("EC110");
+        expect(r.ok, src).toBe(false);
+      }
+      // Same-file helper delegation from an inline handler.
+      const localHelper = routeHead + `
+async function load(c) { return c.env.DB.prepare("SELECT 1").first(); }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => { await load(ctx); return { ok: true }; } });`;
+      expect(codes(localHelper)).toContain("EC110");
+    });
+
+    it("approved capabilities and plain data env field pass", () => {
+      const okSrc = inline(
+        "const rows = await ctx.db.query(sql`SELECT id FROM products LIMIT ${50}`);" +
+        ` const config = { env: "prod" };
+          return { ok: rows.length >= 0 && config.env === "prod" && ctx.user === null };`);
+      const r = run(okSrc);
+      expect(r.diagnostics).toEqual([]);
+      expect(r.ok).toBe(true);
+      // Pure local helper over data (no env reach) still delegates clean.
+      const pureHelper = routeHead + `
+function label(row) { return row.name.trim().toUpperCase(); }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: { query: s.obj({ name: s.str({ max: 80 }) }) },
+  output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: label({ name: ctx.input.query.name }).length > 0 }) });`;
+      expect(run(pureHelper).diagnostics).toEqual([]);
+    });
+  });
 });

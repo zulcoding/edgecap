@@ -586,6 +586,11 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
 
       // Raw bypass inside edgecap route handler
       if (route?.framework === "edgecap" && safeMode) {
+        const rawEnvDiag = (at: ts.Node): void => {
+          diagnostics.push(diag(sf, at, "EC110", "error",
+            "Raw env access (ctx.env/process.env/import.meta.env, including aliasing or destructuring the binding) inside an edgecap route handler bypasses contract capabilities (auth/cache/budget proof) and can reach bindings/secrets the route never declared.",
+            "Use approved capabilities only (ctx.db, ctx.kv, ctx.input, ctx.user, sql tag, fail); raw bindings and process secrets belong in locked template/deploy code, not generated routes."));
+        };
         if (((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
               ts.isIdentifier(node.expression) &&
               (node.expression.text === "env" || node.expression.text === "caches")) ||
@@ -595,6 +600,84 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
           diagnostics.push(diag(sf, node, "EC110", "error",
             "Raw env/caches access (including aliasing or destructuring the binding) inside an edgecap route handler bypasses contract capabilities (auth/cache/budget proof).",
             "Use ctx.input/ctx.user and approved capabilities (sql tag, generated client); raw bindings belong in locked template code, not generated routes."));
+        } else if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+            isRawEnvAccess(node, route.handlerParams, delegates, imports)) {
+          rawEnvDiag(node);
+        }
+        // Computed key on the capability object itself: ctx[k] with
+        // k = "env" reaches the same binding without naming it.
+        if (ts.isElementAccessExpression(node) &&
+            !ts.isStringLiteral(node.argumentExpression) &&
+            !ts.isNumericLiteral(node.argumentExpression)) {
+          const recv = unwrapExpression(node.expression);
+          if (ts.isIdentifier(recv)) {
+            const root = resolveAlias(recv.text, delegates);
+            if (route.handlerParams?.has(recv.text) || route.handlerParams?.has(root) ||
+                root === "process" ||
+                ["globalThis", "window", "self"].includes(root)) {
+              rawEnvDiag(node);
+            }
+          }
+        }
+        // Enumerating/copying the capability object wholesale:
+        // Object.values(ctx) / Object.assign({}, ctx) can reach env
+        // without naming it.
+        if (ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.expression) &&
+            node.expression.expression.text === "Object" &&
+            ["values", "entries", "keys", "assign", "getOwnPropertyDescriptor",
+              "getOwnPropertyDescriptors"].includes(node.expression.name.text) &&
+            node.arguments.some((arg) => {
+              const unwrapped = unwrapExpression(arg);
+              if (!ts.isIdentifier(unwrapped)) return false;
+              const root = resolveAlias(unwrapped.text, delegates);
+              return route.handlerParams?.has(unwrapped.text) === true ||
+                route.handlerParams?.has(root) === true || root === "process" ||
+                ["globalThis", "window", "self"].includes(root);
+            })) {
+          rawEnvDiag(node);
+        }
+        // Destructuring the binding out: const { env } = ctx,
+        // const { env: e } = c, const { DB } = ctx.env, ({ env } = ctx),
+        // and a handler parameter that destructures env directly
+        // (handler: async ({ env: e }) => e.DB...).
+        if (ts.isVariableDeclaration(node) && node.initializer &&
+            ts.isObjectBindingPattern(node.name) && bindingExtractsEnv(node.name) &&
+            destructuresRawEnv(node.initializer, route.handlerParams, delegates, imports)) {
+          rawEnvDiag(node);
+        }
+        if (ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isObjectLiteralExpression(node.left) &&
+            node.left.properties.some((p) =>
+              (ts.isShorthandPropertyAssignment(p) && p.name.text === "env") ||
+              (ts.isPropertyAssignment(p) &&
+                ((ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) &&
+                  p.name.text === "env")))) {
+          if (destructuresRawEnv(node.right, route.handlerParams, delegates, imports)) {
+            rawEnvDiag(node);
+          }
+        }
+        if (ts.isParameter(node) && ts.isObjectBindingPattern(node.name) &&
+            bindingExtractsEnv(node.name) &&
+            (node.parent === route.handler || node.parent === route.resolvedHandler?.fn)) {
+          rawEnvDiag(node);
+        }
+        // Passing/returning the bare binding: helper(env), return env.
+        // (Receiver position env.DB is the access rule above; declaration
+        // alias const e = env is covered there too.)
+        if (ts.isIdentifier(node) && (node.text === "env" || node.text === "caches") &&
+            node.parent !== undefined &&
+            !((ts.isPropertyAccessExpression(node.parent) ||
+                ts.isElementAccessExpression(node.parent)) &&
+              node.parent.expression === node) &&
+            !(ts.isVariableDeclaration(node.parent) && node.parent.name === node) &&
+            !(ts.isVariableDeclaration(node.parent) && node.parent.initializer === node) &&
+            !ts.isBindingElement(node.parent) && !ts.isParameter(node.parent) &&
+            !ts.isShorthandPropertyAssignment(node.parent) &&
+            !("name" in node.parent && node.parent.name === node)) {
+          rawEnvDiag(node);
         }
         if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Response") {
           diagnostics.push(diag(sf, node, "EC110", "error",
@@ -783,11 +866,28 @@ function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       const name = node.name.text;
       const init = node.initializer;
-      if (ts.isObjectLiteralExpression(init)) collectObject(name, init);
+      if (ts.isObjectLiteralExpression(init)) {
+        collectObject(name, init);
+        // const c = { ...ctx }: spread copy still reaches ctx.env.
+        for (const prop of init.properties) {
+          if (ts.isSpreadAssignment(prop) && ts.isIdentifier(prop.expression)) {
+            out.aliases.set(name, prop.expression.text);
+          }
+        }
+      }
       else if (ts.isIdentifier(init)) out.aliases.set(name, init.text);
       else if (ts.isNewExpression(init) && ts.isIdentifier(init.expression)) {
         out.instanceClass.set(name, init.expression.text);
       } else if (ts.isClassExpression(init)) collectClass(name, init.members);
+    }
+    // const { ...rest } = ctx: rest.env is still the raw binding.
+    if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) &&
+        node.initializer && ts.isIdentifier(node.initializer)) {
+      for (const el of node.name.elements) {
+        if (el.dotDotDotToken && ts.isIdentifier(el.name)) {
+          out.aliases.set(el.name.text, node.initializer.text);
+        }
+      }
     }
     // service.load = async () => { ... } after declaration
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -801,6 +901,104 @@ function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
   };
   walk(sf);
   return out;
+}
+
+function unwrapExpression(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) ||
+      ts.isSatisfiesExpression(current) || ts.isNonNullExpression(current) ||
+      ts.isTypeAssertionExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+/**
+ * Is this access node the innermost raw `env` reach — `ctx.env`,
+ * `c.foo.env`, `ctx["env"]`, `process.env`, `globalThis.process.env`,
+ * `import.meta.env` — rather than an approved capability (`ctx.db`,
+ * `ctx.kv`, `ctx.input`, `ctx.user`)? Only the node whose accessed name
+ * is exactly "env" qualifies, so `ctx.env.DB.prepare(...)` reports once
+ * at `ctx.env`. Roots are alias-resolved (`const c = ctx; c.env`).
+ *
+ * With handlerParams (route context) the root must be a handler
+ * parameter or the process/global/import.meta env source; a plain data
+ * field (`config.env` on a local object) is not raw access. Without
+ * handlerParams (proving a delegated helper body, where parameter
+ * provenance is unknown) any `x.env` chain whose root is not proven
+ * local data / an approved import is raw: `load(ctx)` must not smuggle
+ * `ctx.env` past the route that qualified the delegation.
+ */
+function isRawEnvAccess(
+  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  handlerParams: Set<string> | undefined,
+  delegates: LocalDelegates,
+  imports: ImportBindings,
+): boolean {
+  if (accessedName(node) !== "env") return false;
+  const receiver = unwrapExpression(node.expression);
+  if (ts.isMetaProperty(receiver)) {
+    return receiver.keywordToken === ts.SyntaxKind.ImportKeyword &&
+      receiver.name.text === "meta"; // import.meta.env
+  }
+  const segments: (string | undefined)[] = [];
+  let cursor: ts.Expression = receiver;
+  while (ts.isPropertyAccessExpression(cursor) || ts.isElementAccessExpression(cursor)) {
+    segments.unshift(accessedName(cursor));
+    cursor = unwrapExpression(cursor.expression);
+  }
+  if (!ts.isIdentifier(cursor)) return false;
+  const root = resolveAlias(cursor.text, delegates);
+  if (handlerParams?.has(cursor.text) || handlerParams?.has(root)) return true;
+  const shadowedLocal = delegates.objectNames.has(root) ||
+    delegates.functions.has(root) || delegates.instanceClass.has(root) ||
+    imports.allowed.has(root);
+  if (root === "process" && segments.length === 0 && !shadowedLocal) return true;
+  if (["globalThis", "window", "self"].includes(root) &&
+      segments.length === 1 && segments[0] === "process") return true;
+  if (handlerParams === undefined) return !shadowedLocal;
+  return false;
+}
+
+/** Does a binding pattern extract an `env` property at any depth? */
+function bindingExtractsEnv(pattern: ts.ObjectBindingPattern): boolean {
+  return pattern.elements.some((el) => {
+    const prop = el.propertyName &&
+        (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName))
+      ? el.propertyName.text
+      : ts.isIdentifier(el.name) ? el.name.text : undefined;
+    if (prop === "env") return true;
+    return ts.isObjectBindingPattern(el.name) && bindingExtractsEnv(el.name);
+  });
+}
+
+/**
+ * Root identifier of an expression a destructuring draws from, when that
+ * root is a handler parameter or a process/global env source:
+ * `const { env } = ctx`, `const { env: e } = c`, `({ env } = ctx)`.
+ */
+function destructuresRawEnv(
+  source: ts.Expression,
+  handlerParams: Set<string> | undefined,
+  delegates: LocalDelegates,
+  imports: ImportBindings,
+): boolean {
+  const unwrapped = unwrapExpression(source);
+  if (ts.isMetaProperty(unwrapped)) return true; // const { env } = import.meta
+  let cursor: ts.Expression = unwrapped;
+  while (ts.isPropertyAccessExpression(cursor) || ts.isElementAccessExpression(cursor)) {
+    if (accessedName(cursor) === "env") return true; // const { DB } = ctx.env
+    cursor = unwrapExpression(cursor.expression);
+  }
+  if (!ts.isIdentifier(cursor)) return false;
+  const root = resolveAlias(cursor.text, delegates);
+  if (handlerParams?.has(cursor.text) || handlerParams?.has(root)) return true;
+  if (root === "process" || ["globalThis", "window", "self"].includes(root)) return true;
+  // Helper-body mode: unknown provenance root (a parameter the handler
+  // may have filled with ctx) is raw unless proven local data/approved.
+  return handlerParams === undefined &&
+    !delegates.objectNames.has(root) && !delegates.functions.has(root) &&
+    !delegates.instanceClass.has(root) && !imports.allowed.has(root);
 }
 
 function resolveAlias(name: string, delegates: LocalDelegates): string {
@@ -1508,8 +1706,40 @@ function bodyTouchesRawCapability(
     if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) &&
         ts.isIdentifier(n.expression) &&
         (n.expression.text === "env" || n.expression.text === "caches")) found = true;
+    // ctx.env / process.env / import.meta.env inside a delegated helper:
+    // parameter provenance is unknown here, so any env chain not rooted
+    // in proven local data or an approved import is raw (load(ctx) must
+    // not smuggle the binding past the qualifying route).
+    if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) &&
+        isRawEnvAccess(n, undefined, delegates, imports)) found = true;
+    // Computed key on a ctx-shaped parameter: load(ctx) + c[k] ("env").
+    if (ts.isElementAccessExpression(n) &&
+        !ts.isStringLiteral(n.argumentExpression) &&
+        !ts.isNumericLiteral(n.argumentExpression) &&
+        ts.isIdentifier(unwrapExpression(n.expression)) &&
+        ["ctx", "c", "process", "globalThis", "window", "self"]
+          .includes(resolveAlias((unwrapExpression(n.expression) as ts.Identifier).text, delegates))) {
+      found = true;
+    }
     if (ts.isVariableDeclaration(n) && n.initializer && ts.isIdentifier(n.initializer) &&
         (n.initializer.text === "env" || n.initializer.text === "caches")) found = true;
+    if (ts.isVariableDeclaration(n) && n.initializer &&
+        ts.isObjectBindingPattern(n.name) && bindingExtractsEnv(n.name) &&
+        destructuresRawEnv(n.initializer, undefined, delegates, imports)) found = true;
+    if (ts.isParameter(n) && ts.isObjectBindingPattern(n.name) &&
+        bindingExtractsEnv(n.name)) found = true;
+    if (ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Object" &&
+        ["values", "entries", "keys", "assign", "getOwnPropertyDescriptor",
+          "getOwnPropertyDescriptors"].includes(n.expression.name.text) &&
+        n.arguments.some((arg) => {
+          const unwrapped = unwrapExpression(arg);
+          return ts.isIdentifier(unwrapped) &&
+            ["ctx", "c", "process", "globalThis", "window", "self"]
+              .includes(resolveAlias(unwrapped.text, delegates));
+        })) found = true;
     if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) &&
         n.expression.text === "Response") found = true;
     if (ts.isCallExpression(n)) {
