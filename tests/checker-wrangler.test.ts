@@ -270,6 +270,47 @@ describe("checker wrangler/assets (issue #3)", () => {
     expect(malformed.diagnostics.map((d) => d.code)).toEqual(["EC108"]);
   });
 
+
+  it("EC112: contradictory mode/count cannot bypass capacity (Dot R2 repro)", () => {
+    const full: CheckerInput = {
+      wrangler: { name: "shop" },
+      account: { plan: "free", d1_database_count: 10, d1_mode: "create", planned_new_d1_databases: 0 },
+    };
+    const result = checkWranglerSnapshot(full);
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toEqual(["EC112"]);
+    expect(result.diagnostics[0]?.message).toContain("Contradictory");
+    // Same contradiction at unknown total must not bypass EC114 either.
+    expect(
+      codes({ wrangler: { name: "shop" }, account: { plan: "free", d1_mode: "create", planned_new_d1_databases: 0 } }),
+    ).toEqual(["EC112"]);
+    expect(
+      codes({
+        wrangler: { name: "shop" },
+        account: { plan: "free", d1_database_count: 3, d1_mode: "reuse", planned_new_d1_databases: 1 },
+      }),
+    ).toEqual(["EC112"]);
+    expect(
+      codes({
+        wrangler: { name: "shop" },
+        account: { plan: "free", d1_database_count: 3, d1_mode: "share" as never },
+      }),
+    ).toEqual(["EC112"]);
+    // Consistent explicit counts still pass.
+    expect(
+      codes({
+        wrangler: { name: "shop" },
+        account: { plan: "free", d1_database_count: 9, d1_mode: "create", planned_new_d1_databases: 1 },
+      }),
+    ).toEqual([]);
+    expect(
+      codes({
+        wrangler: { name: "shop" },
+        account: { plan: "free", d1_database_count: 10, d1_mode: "reuse", planned_new_d1_databases: 0 },
+      }),
+    ).toEqual([]);
+  });
+
   it("missing snapshot fails closed instead of silently passing", () => {
     const result = checkWranglerSnapshot({} as CheckerInput);
     expect(result.ok).toBe(false);

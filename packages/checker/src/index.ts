@@ -332,10 +332,42 @@ function checkD1AccountLimit(input: CheckerInput, out: Diagnostic[]): void {
   const total = account.d1_database_count;
   const declaredApps = account.declared_app_count;
   const plannedRaw = account.planned_new_d1_databases;
+  const mode = account.d1_mode;
+  if (mode !== undefined && mode !== "create" && mode !== "reuse") {
+    out.push({
+      code: "EC112",
+      severity: "error",
+      path: "account.d1_mode",
+      message: `Unknown d1_mode ${JSON.stringify(mode)}: expected "create" (new dedicated DB) or "reuse" (this same app's existing DB); capacity cannot be verified.`,
+      fix: 'Set d1_mode to "create" or "reuse" explicitly.',
+    });
+    return;
+  }
+  if (mode === "create" && plannedRaw === 0) {
+    out.push({
+      code: "EC112",
+      severity: "error",
+      path: "account.planned_new_d1_databases",
+      message:
+        'Contradictory D1 plan: d1_mode "create" means this app needs a NEW dedicated database, but planned_new_d1_databases is 0, which would bypass the Free capacity check.',
+      fix: 'Either set planned_new_d1_databases >= 1 for "create", or use d1_mode "reuse" only for this same app's existing database.',
+    });
+    return;
+  }
+  if (mode === "reuse" && typeof plannedRaw === "number" && plannedRaw > 0) {
+    out.push({
+      code: "EC112",
+      severity: "error",
+      path: "account.planned_new_d1_databases",
+      message: `Contradictory D1 plan: d1_mode "reuse" means no new database, but planned_new_d1_databases is ${plannedRaw}.`,
+      fix: 'Either set planned_new_d1_databases to 0 for "reuse", or use d1_mode "create" so projected capacity is checked.',
+    });
+    return;
+  }
   const planned =
     typeof plannedRaw === "number" && Number.isFinite(plannedRaw)
       ? plannedRaw
-      : account.d1_mode === "create"
+      : mode === "create"
         ? 1
         : 0;
   for (const [path, value] of [
