@@ -207,6 +207,77 @@ describe("checker EXPLAIN gate EC104/EC105 (issue #5)", () => {
     ).toEqual(["EC105:error"]);
   });
 
+  it("EC105: supplied malformed meta fails closed; truly omitted meta is allowed (raw JSON)", () => {
+    // Raw caller JSON, not typed fixtures: Dot R1 P2 — meta: [] / string /
+    // number / null used to be reclassified as absent and pass ok.
+    const raw = (metaJson: string): ExplainCheckInput =>
+      JSON.parse(
+        `{"queries":[{"name":"q","statement":"select","limit":20,` +
+          `"plan":[{"detail":"SEARCH products USING INDEX idx_p (owner_id=?)"}]` +
+          (metaJson === "" ? "" : `,"meta":${metaJson}`) +
+          `}]}`,
+      ) as ExplainCheckInput;
+    for (const metaJson of ["[]", '"rows"', "42", "null", "true", '{"rowsRead":"50"}']) {
+      const result = checkExplainPlans(raw(metaJson));
+      expect(result.ok, metaJson).toBe(false);
+      expect(result.diagnostics.map((d) => `${d.code}:${d.severity}`), metaJson).toEqual([
+        "EC105:error",
+      ]);
+      expect(result.diagnostics[0]?.message, metaJson).toContain("meta");
+    }
+    // Omitted meta (no local run yet) and an empty record stay clean.
+    expect(codes(raw(""))).toEqual([]);
+    expect(codes(raw("{}"))).toEqual([]);
+    expect(codes(raw('{"rowsRead":20,"rowsWritten":0}'))).toEqual([]);
+  });
+
+  it("EC104: non-array column evidence returns a diagnostic instead of throwing (raw JSON)", () => {
+    // Dot R1 P2 sibling seam: suggestedIndexFix spread optional column
+    // arrays unchecked, so non-iterable raw JSON crashed the checker and
+    // a string iterated per character into nonsense index columns.
+    const raw = (extraJson: string): ExplainCheckInput =>
+      JSON.parse(
+        `{"queries":[{"name":"q","statement":"select","limit":20,` +
+          `"plan":[{"detail":"SCAN products"}],${extraJson}}]}`,
+      ) as ExplainCheckInput;
+    for (const extraJson of [
+      '"filterColumns":42',
+      '"filterColumns":{}',
+      '"filterColumns":"owner_id"',
+      '"filterColumns":true',
+      '"filterColumns":null',
+      '"filterColumns":["owner_id"],"orderByColumns":42',
+      '"orderByColumns":"created_at"',
+    ]) {
+      let result: ReturnType<typeof checkExplainPlans> | undefined;
+      expect(() => {
+        result = checkExplainPlans(raw(extraJson));
+      }, extraJson).not.toThrow();
+      expect(result?.ok, extraJson).toBe(false);
+      expect(
+        result?.diagnostics.map((d) => `${d.code}:${d.severity}`),
+        extraJson,
+      ).toEqual(["EC104:error"]);
+      // No concrete index is guessed from malformed column evidence.
+      expect(result?.diagnostics[0]?.fix, extraJson).not.toContain("CREATE INDEX idx_");
+      expect(result?.diagnostics[0]?.fix, extraJson).toContain("malformed");
+    }
+  });
+
+  it("EC105: malformed likePatterns fails closed instead of hiding a wildcard (raw JSON)", () => {
+    const raw = (likeJson: string): ExplainCheckInput =>
+      JSON.parse(
+        `{"queries":[{"name":"q","statement":"select","limit":20,` +
+          `"plan":[{"detail":"SEARCH products USING INDEX idx_p (owner_id=?)"}],` +
+          `"likePatterns":${likeJson}}]}`,
+      ) as ExplainCheckInput;
+    for (const likeJson of ['"%kopi%"', "42", "null", "[42]", '["kopi%",null]']) {
+      expect(codes(raw(likeJson)), likeJson).toEqual(["EC105:error"]);
+    }
+    expect(codes(raw('["kopi%"]'))).toEqual([]);
+    expect(codes(raw("[]"))).toEqual([]);
+  });
+
   it("deterministic order across queries; warnings do not fail the gate", () => {
     const result = checkExplainPlans({
       queries: [

@@ -63,7 +63,12 @@ export interface ExplainQueryInput {
   boundedTables?: readonly BoundedTable[];
   /** EXPLAIN QUERY PLAN rows. Missing/empty = UNVERIFIED error, never presumed indexed. */
   plan?: readonly ExplainPlanRow[];
-  /** Actual D1 meta from a local/seeded run, when available. */
+  /**
+   * Actual D1 meta from a local/seeded run, when available. Omitted =
+   * no local run yet (allowed); supplied meta must be this record shape —
+   * explicit null/array/string/number/boolean fails closed (EC105),
+   * it is never reclassified as omitted.
+   */
   meta?: { rowsRead?: number; rowsWritten?: number };
 }
 
@@ -77,6 +82,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** JSON-render a malformed-evidence value for a diagnostic; never throws. */
+function showValue(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? null) ?? "null";
+  } catch {
+    return typeof value;
+  }
+}
+
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Strip SQLite quoting ("t", `t`, [t]) and return the bare name if it is a plain identifier. */
@@ -86,11 +100,21 @@ function bareIdentifier(raw: string): string | undefined {
 }
 
 function suggestedIndexFix(query: ExplainQueryInput, table: string | undefined): string {
+  // Raw (untyped JSON) callers can supply non-array column evidence.
+  // Never spread it: non-iterables (number/object/boolean/null) would
+  // throw instead of returning the EC104 diagnostic, and a string would
+  // iterate per character into nonsense columns. Malformed column
+  // evidence also means no concrete index is guessed from the other half.
+  const malformedColumns =
+    (query.filterColumns !== undefined && !Array.isArray(query.filterColumns)) ||
+    (query.orderByColumns !== undefined && !Array.isArray(query.orderByColumns));
   const columns: string[] = [];
-  for (const col of [...(query.filterColumns ?? []), ...(query.orderByColumns ?? [])]) {
-    // Only plain identifiers may enter suggested SQL; anything else is
-    // dropped rather than echoed into a copy-pasteable statement.
-    if (typeof col === "string" && IDENT.test(col) && !columns.includes(col)) columns.push(col);
+  if (!malformedColumns) {
+    for (const col of [...(query.filterColumns ?? []), ...(query.orderByColumns ?? [])]) {
+      // Only plain identifiers may enter suggested SQL; anything else is
+      // dropped rather than echoed into a copy-pasteable statement.
+      if (typeof col === "string" && IDENT.test(col) && !columns.includes(col)) columns.push(col);
+    }
   }
   if (table !== undefined && columns.length > 0) {
     return (
@@ -102,7 +126,7 @@ function suggestedIndexFix(query: ExplainQueryInput, table: string | undefined):
   return (
     "Add an index on the equality filter columns first, then the ORDER BY columns, " +
     "and re-run EXPLAIN QUERY PLAN until the plan shows SEARCH ... USING INDEX instead of SCAN. " +
-    "(No concrete CREATE INDEX is suggested: table/column names were missing or not plain identifiers.)"
+    "(No concrete CREATE INDEX is suggested: table/column names were missing, malformed, or not plain identifiers.)"
   );
 }
 
@@ -284,8 +308,32 @@ function checkBounds(
     });
   }
 
+  // Same malformed-evidence seam as meta below: a supplied non-array
+  // likePatterns (or non-string entry) must not silently hide a possible
+  // leading-wildcard pattern. Omitted is allowed; malformed fails closed.
+  if (query.likePatterns !== undefined && !Array.isArray(query.likePatterns)) {
+    out.push({
+      code: "EC105",
+      severity: "error",
+      path,
+      message:
+        `likePatterns ${showValue(query.likePatterns)} is not an array of pattern strings: ` +
+        "the checker cannot verify the query has no leading-wildcard LIKE.",
+      fix: 'Pass likePatterns as an array of the literal LIKE patterns used (e.g. ["kopi%"]), or omit it when the query has no LIKE.',
+    });
+  }
   for (const pattern of Array.isArray(query.likePatterns) ? query.likePatterns : []) {
-    if (typeof pattern === "string" && (pattern.startsWith("%") || pattern.startsWith("_"))) {
+    if (typeof pattern !== "string") {
+      out.push({
+        code: "EC105",
+        severity: "error",
+        path,
+        message:
+          `LIKE pattern ${showValue(pattern)} is not a string: ` +
+          "the checker cannot verify it has no leading wildcard.",
+        fix: 'Pass likePatterns as an array of the literal LIKE pattern strings used (e.g. ["kopi%"]).',
+      });
+    } else if (pattern.startsWith("%") || pattern.startsWith("_")) {
       out.push({
         code: "EC105",
         severity: "error",
@@ -298,7 +346,25 @@ function checkBounds(
     }
   }
 
-  const meta = isRecord(query.meta) ? query.meta : undefined;
+  // Omitted meta is allowed (no local run yet); supplied meta must be a
+  // record. Explicit null/array/string/number/boolean is malformed
+  // evidence and fails closed instead of being reclassified as absent.
+  let meta: Record<string, unknown> | undefined;
+  if (query.meta !== undefined) {
+    if (isRecord(query.meta)) {
+      meta = query.meta;
+    } else {
+      out.push({
+        code: "EC105",
+        severity: "error",
+        path,
+        message:
+          `D1 meta ${showValue(query.meta)} is not an object { rowsRead?, rowsWritten? }: ` +
+          "actual row cost cannot be verified from malformed meta, and supplied malformed meta is not the same as omitted meta.",
+        fix: "Pass meta verbatim from the D1 result of a local seeded run, or omit meta entirely when no local run produced it.",
+      });
+    }
+  }
   for (const [field, value] of [
     ["rowsRead", meta?.rowsRead],
     ["rowsWritten", meta?.rowsWritten],
