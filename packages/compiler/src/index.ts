@@ -1,6 +1,7 @@
 /**
- * @edgecap/compiler — fail-closed manifest extraction (issue #8) and
- * deterministic zero-runtime Worker emission (issue #9). Nothing here
+ * @edgecap/compiler — fail-closed manifest extraction (issue #8),
+ * deterministic zero-runtime Worker emission (issue #9), and inline
+ * validators + generated typed client (issue #10). Nothing here
  * serves HTTP, executes app code, or touches the network/credentials;
  * emission returns source text for the pipeline to write to
  * `.edge/worker.ts`.
@@ -27,3 +28,10 @@ export {
   type EmitOptions,
   type EmitResult,
 } from "./emit.js";
+export {
+  emitValidators,
+  schemaHasFile,
+  ValidatorsError,
+  type ValidatorsResult,
+} from "./validators.js";
+export { emitClient, type ClientResult } from "./client.js";
