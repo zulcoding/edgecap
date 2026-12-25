@@ -1,13 +1,19 @@
 {
-  "name": "@edgecap/dev",
-  "version": "0.0.0",
-  "private": true,
-  "type": "module",
-  "license": "Apache-2.0",
+  "bin": {
+    "edgecap-dev-db": "./src/cli.ts"
+  },
+  "dependencies": {
+    "miniflare": "5.20261217.1"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
+  "license": "Apache-2.0",
+  "name": "@edgecap/dev",
+  "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
-  }
+  },
+  "type": "module",
+  "version": "0.0.0"
 }
