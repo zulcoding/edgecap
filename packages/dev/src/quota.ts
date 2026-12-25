@@ -42,6 +42,13 @@
  * which the host cannot consume until fetch returns, so an awaited
  * cancel would deadlock the queue. Cancel is fire-and-forget with a
  * swallowed rejection; the original branch stays host-readable.
+ * Abandoned late work (timed-out waitUntil, undrained stream) is
+ * registered isolate-globally: while it can still call the patched
+ * globals during a later request, that later request is marked
+ * telemetryPartial instead of reporting exact counts contaminated by
+ * the earlier request's late fetch/cache calls. The mark clears only
+ * when the late promise settles / the returned stream ends or is
+ * cancelled by the host.
  */
 
 /** Max clone-drain bytes for lazy stream counting before partial. */
@@ -511,6 +518,24 @@ function installGlobals(counts) {
   };
 }
 
+// Late work abandoned by an earlier request (deadline-expired
+// waitUntil, undrained stream producer) can still call the patched
+// isolate globals while a later request's wrappers are installed,
+// incrementing that request's counts. Track it isolate-globally and
+// mark overlapping later requests partial until it cannot contaminate.
+function lateWorkRegistry() {
+  if (!globalThis.__edgecapQuotaLateWork) {
+    globalThis.__edgecapQuotaLateWork = new Set();
+  }
+  return globalThis.__edgecapQuotaLateWork;
+}
+function registerLateWork(promise) {
+  const registry = lateWorkRegistry();
+  const entry = Promise.resolve(promise).catch(() => {});
+  registry.add(entry);
+  entry.finally(() => { registry.delete(entry); });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const counts = {
@@ -559,6 +584,12 @@ export default {
       },
     });
 
+    if (lateWorkRegistry().size > 0) {
+      // Earlier abandoned work may call patched globals during this
+      // request; counts cannot be claimed exact for this request.
+      counts.telemetryPartial = true;
+    }
+    let streamLate = false;
     const restoreGlobals = installGlobals(counts);
     let response;
     let failure;
@@ -571,6 +602,7 @@ export default {
       const contentType = response.headers.get("content-type") ?? "";
       if (contentType.includes("text/event-stream")) {
         counts.telemetryPartial = true;
+        streamLate = true;
       } else {
         // A lazy stream producer can call fetch/D1/KV while the host
         // consumes the body, after a header snapshot would have been
@@ -586,6 +618,7 @@ export default {
           const reader = response.clone().body.getReader();
           const abandon = () => {
             counts.telemetryPartial = true;
+            streamLate = true;
             try {
               const cancelled = reader.cancel();
               if (cancelled && typeof cancelled.catch === "function") {
@@ -620,6 +653,7 @@ export default {
           }
         } catch {
           counts.telemetryPartial = true;
+          streamLate = true;
         }
       }
     }
@@ -635,6 +669,7 @@ export default {
       const remaining = backgroundDeadline - Date.now();
       if (remaining <= 0) {
         counts.telemetryPartial = true;
+        for (const pending of background) registerLateWork(pending);
         break;
       }
       let timer;
@@ -648,6 +683,7 @@ export default {
       clearTimeout(timer);
       if (result === "timeout") {
         counts.telemetryPartial = true;
+        for (const pending of background) registerLateWork(pending);
         break;
       }
     }
@@ -664,7 +700,36 @@ export default {
     }
     const headers = new Headers(response.headers);
     headers.set("${QUOTA_HEADER}", JSON.stringify(counts));
-    return new Response(response.body, {
+    let outBody = response.body;
+    if (streamLate && outBody) {
+      // Observe stream end/cancel/error host-side consumption so the
+      // late-work mark clears exactly when the producer can no longer
+      // call patched globals; until then later requests stay partial.
+      const reader = outBody.getReader();
+      let finish;
+      registerLateWork(new Promise((resolve) => { finish = resolve; }));
+      outBody = new ReadableStream({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              finish();
+              controller.close();
+            } else {
+              controller.enqueue(value);
+            }
+          } catch (error) {
+            finish();
+            controller.error(error);
+          }
+        },
+        cancel(reason) {
+          finish();
+          return reader.cancel(reason).catch(() => {});
+        },
+      });
+    }
+    return new Response(outBody, {
       status: response.status,
       statusText: response.statusText,
       headers,

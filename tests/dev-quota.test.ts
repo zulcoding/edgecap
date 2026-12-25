@@ -136,6 +136,18 @@ export default {
       ctx.waitUntil(new Promise((resolve) => setTimeout(resolve, 4000)));
       return new Response("bg-stuck-started");
     }
+    if (url.pathname === "/api/background-late-fetch") {
+      ctx.waitUntil((async () => {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        await fetch("https://example.com/late-a");
+      })());
+      return new Response("late-a-started");
+    }
+    if (url.pathname === "/api/slow-own") {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const res = await fetch("https://example.com/own-b");
+      return new Response(String(res.status));
+    }
     if (url.pathname === "/api/forged-quota") {
       return new Response("forged", {
         headers: {
@@ -540,9 +552,54 @@ describe("quota proxy in Miniflare", () => {
       expect(last.counts.telemetryPartial).toBe(true);
       expect(last.flags).toContain("background_work");
 
-      // Request C after both stalls: queue freed, wrappers restored.
+      // Request C after both stalls: queue freed, but abandoned late
+      // work (stuck waitUntil settling at 4s) can still call patched
+      // globals during C, so C is honestly partial, never exact.
       const after = await dev.fetch("/api/outbound");
       expect(await after.text()).toBe("403");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.fetchCalls).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(true);
+
+      // Once late work has settled (4s task) and the stalled stream
+      // was host-cancelled, exact counting resumes.
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      const clean = await dev.fetch("/api/outbound");
+      expect(await clean.text()).toBe("403");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.fetchCalls).toBe(1);
+      expect(last.counts.telemetryPartial).toBe(false);
+    },
+    60_000,
+  );
+
+  it(
+    "late waitUntil fetch during next request marks it partial, then exact",
+    async () => {
+      const dev = await makeDev();
+      // A: waitUntil sleeps 3s then global fetch; A returns at the 2s
+      // deadline partial. B starts immediately and runs 1.5s, so A's
+      // late fetch lands while B's global wrapper is installed.
+      const a = await dev.fetch("/api/background-late-fetch");
+      expect(await a.text()).toBe("late-a-started");
+      let last = dev.quota().lastRequests.at(-1)!;
+      expect(last.counts.telemetryPartial).toBe(true);
+      expect(last.counts.backgroundTasks).toBe(1);
+
+      const b = await dev.fetch("/api/slow-own");
+      expect(await b.text()).toBe("403");
+      last = dev.quota().lastRequests.at(-1)!;
+      expect(last.path).toBe("/api/slow-own");
+      // B's own fetch counted; A's late fetch may also have landed in
+      // B's counts — either way B must not claim exact.
+      expect(last.counts.fetchCalls).toBeGreaterThanOrEqual(1);
+      expect(last.counts.telemetryPartial).toBe(true);
+      expect(last.flags).toContain("telemetry_partial");
+
+      // After A's late work settles, exact counting resumes.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const d = await dev.fetch("/api/outbound");
+      expect(await d.text()).toBe("403");
       last = dev.quota().lastRequests.at(-1)!;
       expect(last.counts.fetchCalls).toBe(1);
       expect(last.counts.telemetryPartial).toBe(false);
