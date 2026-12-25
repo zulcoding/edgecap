@@ -141,4 +141,192 @@ app.post("/orders", async (c) => {
       input: {}, output: s.obj({ ok: s.bool() }), handler: async () => ({ ok: true }) });`)).toContain("EC110");
     expect(checkSourceFiles({ files: [] }).ok).toBe(false);
   });
+
+  // Dot PR26 R1 P1: named config / named handler must not false-pass.
+  it("P1 named route config object rejected, never silently unassessed", () => {
+    const src = routeHead + `
+const config = { method: "GET", path: "/api/me", auth: "session",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler: async () => ({ ok: true }) };
+export const me = route(config);`;
+    expect(codes(src)).toContain("EC110");
+    expect(run(src).ok).toBe(false);
+    expect(codes(routeHead + `export const r = route();`)).toContain("EC110");
+    expect(codes(routeHead + `const make = route; export const r = make({});`)).toContain("EC110");
+  });
+
+  it("P1 aliased route import still assessed (EC101) and named config rejected", () => {
+    const aliased = `import { route as makeRoute, s } from "@edgecap/contract";
+export const me = makeRoute({ method: "GET", path: "/api/me", auth: "session",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler: async () => ({ ok: true }) });`;
+    expect(codes(aliased)).toContain("EC101");
+    const named = `import { route as makeRoute, s } from "@edgecap/contract";
+const config = { method: "GET", path: "/x", auth: "public", cache: { browser: 60 },
+  budget: { internal: 1, external: 0, maxBytes: 0 }, input: {},
+  output: s.obj({ ok: s.bool() }), handler: async () => ({ ok: true }) };
+export const r = makeRoute(config);`;
+    expect(codes(named)).toContain("EC110");
+    expect(run(named).ok).toBe(false);
+  });
+
+  it("P1 named/shorthand/imported handler rejected; raw capability in its body cannot pass", () => {
+    const named = routeHead + `
+async function handler() { const v = env.SECRET; return new Response(v); }
+export const r = route({ method: "GET", path: "/x", auth: "session",
+  cache: "none", budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler });`;
+    expect(codes(named)).toContain("EC110");
+    expect(run(named).ok).toBe(false);
+    const imported: SourceFileInput[] = [
+      { path: "src/app.ts", source: routeHead + `import { handler } from "./handler.js";
+        export const r = route({ method: "GET", path: "/x", auth: "session",
+          cache: "none", budget: { internal: 1, external: 0, maxBytes: 0 },
+          input: {}, output: s.obj({ ok: s.bool() }), handler: handler });` },
+      { path: "src/handler.ts", source: `export async function handler() { return new Response(env.SECRET); }` },
+    ];
+    const r = checkSourceFiles({ files: imported });
+    expect(r.diagnostics.map((d) => d.code)).toContain("EC110");
+    expect(r.ok).toBe(false);
+  });
+
+  it("P1 handler delegation: raw-capability local helper and imported helper rejected, pure local helper ok", () => {
+    const raw = routeHead + `
+const leak = async () => new Response(env.SECRET);
+export const r = route({ method: "GET", path: "/x", auth: "session",
+  cache: "none", budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler: async () => leak() });`;
+    expect(codes(raw)).toContain("EC110");
+    const imported: SourceFileInput[] = [
+      { path: "src/app.ts", source: routeHead + `import { helper } from "./helper.js";
+        export const r = route({ method: "GET", path: "/x", auth: "public",
+          cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+          input: {}, output: s.obj({ ok: s.bool() }), handler: async () => helper() });` },
+      { path: "src/helper.ts", source: `export const helper = () => ({ ok: true });` },
+    ];
+    expect(checkSourceFiles({ files: imported }).diagnostics.map((d) => d.code)).toContain("EC110");
+    const pure = routeHead + `
+const label = () => "ok";
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async () => ({ ok: label() === "ok" }) });`;
+    expect(run(pure).diagnostics).toEqual([]);
+  });
+
+  it("malformed literal policy shapes rejected (method/path/auth role/cache)", () => {
+    const base = (patch: string) => routeHead +
+      `export const r = route({ method: "GET", path: "/x", auth: "public",
+        cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+        input: {}, output: s.obj({ ok: s.bool() }),
+        handler: async () => ({ ok: true }), ${patch} });`;
+    expect(codes(base(`method: "get"`))).toContain("EC110");
+    expect(codes(routeHead + `const role = "admin";
+      export const r = route({ method: "GET", path: "/x", auth: { role },
+        cache: "none", budget: { internal: 1, external: 0, maxBytes: 0 },
+        input: {}, output: s.obj({ ok: s.bool() }), handler: async () => ({ ok: true }) });`))
+      .toContain("EC110");
+    expect(codes(routeHead + `const ttl = 60;
+      export const r = route({ method: "GET", path: "/x", auth: "public",
+        cache: { browser: ttl }, budget: { internal: 1, external: 0, maxBytes: 0 },
+        input: {}, output: s.obj({ ok: s.bool() }), handler: async () => ({ ok: true }) });`))
+      .toContain("EC110");
+    expect(codes(routeHead + `
+      export const r = route({ method: "GET", path: "/x", auth: "public",
+        cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+        input: {}, output: s.obj({ ok: s.bool() }) });`)).toContain("EC110");
+  });
+
+  // Dot PR26 R1 P2: barrel export-from + exact canonical resolution.
+  it("P2 barrel export-from checked like import; supplied barrel passes", () => {
+    expect(codes(`export { helper } from "./missing.js";`)).toContain("EC110");
+    expect(codes(`export * from "lodash";`)).toContain("EC110");
+    expect(codes(`export * as fs from "node:fs";`)).toContain("EC110");
+    const supplied: SourceFileInput[] = [
+      { path: "src/index.ts", source: `export { helper } from "./helper.js";` },
+      { path: "src/helper.ts", source: `export const helper = 1;` },
+    ];
+    expect(checkSourceFiles({ files: supplied }).diagnostics).toEqual([]);
+  });
+
+  it("P2 same filename in another directory does not satisfy import; exact path and /index do", () => {
+    const wrongDir: SourceFileInput[] = [
+      { path: "src/b/app.ts", source: `import { helper } from "./helper.js"; export const y = helper;` },
+      { path: "src/a/helper.ts", source: `export const helper = 1;` },
+    ];
+    expect(checkSourceFiles({ files: wrongDir }).diagnostics.map((d) => d.code)).toContain("EC110");
+    const exact: SourceFileInput[] = [
+      { path: "src/b/app.ts", source: `import { helper } from "./helper.js"; export const y = helper;` },
+      { path: "src/b/helper.ts", source: `export const helper = 1;` },
+      { path: "src/a/helper.ts", source: `export const helper = 2;` },
+    ];
+    expect(checkSourceFiles({ files: exact }).diagnostics).toEqual([]);
+    const index: SourceFileInput[] = [
+      { path: "src/app.ts", source: `import { helper } from "./dir"; export const y = helper;` },
+      { path: "src/dir/index.ts", source: `export const helper = 1;` },
+    ];
+    expect(checkSourceFiles({ files: index }).diagnostics).toEqual([]);
+  });
+
+  it("P2 root-escaping import and duplicate canonical supplied paths rejected", () => {
+    const escape: SourceFileInput[] = [
+      { path: "src/app.ts", source: `import { x } from "../../etc.js"; export const y = x;` },
+      { path: "etc.ts", source: `export const x = 1;` },
+    ];
+    expect(checkSourceFiles({ files: escape }).diagnostics.map((d) => d.code)).toContain("EC110");
+    const dup: SourceFileInput[] = [
+      { path: "src/a.ts", source: `export const a = 1;` },
+      { path: "./src/a.js", source: `export const a = 2;` },
+    ];
+    expect(checkSourceFiles({ files: dup }).diagnostics.map((d) => d.code)).toContain("EC110");
+  });
+
+  // Dot PR26 R1 sibling: named/imported iteration callbacks and helpers.
+  it("N+1 named local I/O callback (incl. transitive) is EC106; named pure callback passes", () => {
+    expect(codes(`async function loadOne(env, id) { return env.DB.prepare("SELECT ?").bind(id).first(); }
+      export async function f(env, ids) { return Promise.all(ids.map(loadOne)); }`)).toContain("EC106");
+    expect(codes(`async function loadOne(env, id) { return env.DB.prepare("SELECT ?").bind(id).first(); }
+      const wrap = (id) => loadOne(null, id);
+      export async function f(ids) { return Promise.all(ids.map(wrap)); }`)).toContain("EC106");
+    const pure = `const fmt = (id) => String(id);
+      export const f = (ids) => ids.map(fmt);`;
+    expect(run(pure).diagnostics).toEqual([]);
+    expect(run(`export const f = (ids) => ids.map(String);`).diagnostics).toEqual([]);
+  });
+
+  it("N+1 imported/member callback and imported per-item helper rejected EC110", () => {
+    const importedCb: SourceFileInput[] = [
+      { path: "src/app.ts", source: `import { loadOne } from "./helper.js";
+        export const f = (ids) => Promise.all(ids.map(loadOne));` },
+      { path: "src/helper.ts", source: `export async function loadOne(id) { return id; }` },
+    ];
+    expect(checkSourceFiles({ files: importedCb }).diagnostics.map((d) => d.code)).toContain("EC110");
+    expect(codes(`export const f = (ids, helpers) => ids.map(helpers.load);`)).toContain("EC110");
+    const loopHelper: SourceFileInput[] = [
+      { path: "src/app.ts", source: `import { loadOne } from "./helper.js";
+        export async function f(ids) { for (const id of ids) { await loadOne(id); } }` },
+      { path: "src/helper.ts", source: `export async function loadOne(id) { return id; }` },
+    ];
+    expect(checkSourceFiles({ files: loopHelper }).diagnostics.map((d) => d.code)).toContain("EC110");
+    const inlineImported: SourceFileInput[] = [
+      { path: "src/app.ts", source: `import { loadOne } from "./helper.js";
+        export const f = (ids) => Promise.all(ids.map((id) => loadOne(id)));` },
+      { path: "src/helper.ts", source: `export async function loadOne(id) { return id; }` },
+    ];
+    expect(checkSourceFiles({ files: inlineImported }).diagnostics.map((d) => d.code)).toContain("EC110");
+  });
+
+  it("Hono named handler/middleware and non-literal path rejected; inline use qualified as GET", () => {
+    expect(codes(`import { Hono } from "hono"; const app = new Hono();
+      async function handler(c) { await c.env.MY_KV.put("k", "v"); return c.text("ok"); }
+      app.get("/x", handler);`)).toContain("EC110");
+    expect(codes(`import { Hono } from "hono"; const app = new Hono();
+      const p = "/x"; app.get(p, async (c) => c.text("ok"));`)).toContain("EC110");
+    expect(codes(`import { Hono } from "hono"; const app = new Hono();
+      app.use(async (c, next) => { await c.env.MY_KV.put("k", "v"); await next(); });`))
+      .toContain("EC109");
+    expect(codes(`import { Hono } from "hono"; const app = new Hono();
+      async function mw(c, next) { await next(); }
+      app.use(mw);`)).toContain("EC110");
+  });
 });
