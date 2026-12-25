@@ -21,7 +21,7 @@ export const FREE_D1_DATABASE_LIMIT = 10;
 export const FREE_CPU_MS_LIMIT = 10;
 
 export type DiagnosticSeverity = "error" | "warning";
-export type DiagnosticCode = "EC107" | "EC108" | "EC112" | "EC113";
+export type DiagnosticCode = "EC107" | "EC108" | "EC112" | "EC113" | "EC114";
 
 export interface Diagnostic {
   code: DiagnosticCode;
@@ -58,6 +58,12 @@ export const RULES: readonly RuleInfo[] = [
     code: "EC112",
     severity: "error",
     title: "D1 databases exceed the Cloudflare Free account limit (10)",
+    aliases: [],
+  },
+  {
+    code: "EC114",
+    severity: "warning",
+    title: "Snapshot incomplete: plan/capacity UNVERIFIED, not presumed Free-qualified",
     aliases: [],
   },
   {
@@ -111,8 +117,12 @@ export interface AccountSnapshot {
   plan?: string;
   /** Total D1 databases on the whole account, all apps included. */
   d1_database_count?: number;
-  /** Apps the caller declares it manages on this account (1 D1 per app). */
+  /** Existing declared apps on this account before this plan (1 D1 per app). */
   declared_app_count?: number;
+  /** "create" = this app needs a NEW dedicated D1; "reuse" = its own existing DB. */
+  d1_mode?: "create" | "reuse";
+  /** Planned NEW D1 databases (defaults to 1 when d1_mode is "create", else 0). */
+  planned_new_d1_databases?: number;
 }
 
 export interface CheckerInput {
@@ -182,8 +192,8 @@ function checkRunWorkerFirst(input: CheckerInput, out: Diagnostic[]): void {
   const w = input.wrangler;
   const assets = isRecord(w.assets) ? w.assets : undefined;
   const rwf = assets?.run_worker_first;
-  const workerRoutes = input.worker_routes ?? [];
-  const assetPaths = input.asset_paths ?? [];
+  const workerRoutes = Array.isArray(input.worker_routes) ? input.worker_routes : [];
+  const assetPaths = Array.isArray(input.asset_paths) ? input.asset_paths : [];
 
   if (rwf === true) {
     out.push({
@@ -197,16 +207,39 @@ function checkRunWorkerFirst(input: CheckerInput, out: Diagnostic[]): void {
     return;
   }
 
+  if (rwf !== undefined && rwf !== false && !Array.isArray(rwf)) {
+    out.push({
+      code: "EC108",
+      severity: "error",
+      path: "assets.run_worker_first",
+      message: `Malformed run_worker_first ${JSON.stringify(rwf)}: expected true, false, or an array of path patterns.`,
+      fix: 'Use run_worker_first = ["/api/*"] scoped to Worker routes.',
+    });
+  }
   const patterns: readonly string[] = Array.isArray(rwf) ? rwf : [];
 
+  if (patterns.length > 100) {
+    out.push({
+      code: "EC108",
+      severity: "error",
+      path: "assets.run_worker_first",
+      message: `run_worker_first has ${patterns.length} patterns, over the Cloudflare limit of 100.`,
+      fix: "Reduce run_worker_first to at most 100 patterns; prefer one prefix per Worker route group (e.g. \"/api/*\").",
+    });
+  }
   const seen = new Set<string>();
   for (const pattern of patterns) {
-    if (typeof pattern !== "string" || !pattern.startsWith("/") || pattern.includes("**") || pattern.includes("?")) {
+    const unsupportedGlob =
+      typeof pattern === "string" &&
+      (pattern.startsWith("!") ||
+        pattern.includes("?") ||
+        (pattern.includes("*") && !(pattern.endsWith("/*") && pattern.indexOf("*") === pattern.length - 1)));
+    if (typeof pattern !== "string" || !pattern.startsWith("/") || unsupportedGlob) {
       out.push({
         code: "EC108",
         severity: "error",
         path: "assets.run_worker_first",
-        message: `Invalid run_worker_first pattern ${JSON.stringify(pattern)}: patterns must be absolute paths or a single trailing "/*" prefix.`,
+        message: `Unsupported run_worker_first pattern ${JSON.stringify(pattern)}: this checker only models exact paths or a single trailing "/*" prefix and fails closed on other Cloudflare glob syntax (e.g. "/api*" also matches "/api.css") and negative patterns.`,
         fix: 'Use absolute patterns like "/api/*"; remove wildcards other than one trailing "/*".',
       });
       continue;
@@ -236,14 +269,37 @@ function checkRunWorkerFirst(input: CheckerInput, out: Diagnostic[]): void {
 
   if (assets !== undefined) {
     for (const route of workerRoutes) {
-      const prefix = route.endsWith("/") ? route : `${route}/`;
-      if (!patterns.some((p) => typeof p === "string" && patternCoversPrefix(p, prefix))) {
+      if (typeof route !== "string" || !route.startsWith("/")) {
+        out.push({
+          code: "EC108",
+          severity: "error",
+          path: "worker_routes",
+          message: `Invalid worker route ${JSON.stringify(route)}: routes must be absolute paths; end with "/" for a prefix or omit it for one exact path.`,
+          fix: 'Use "/api/" for a route prefix or "/api" for exactly that path.',
+        });
+        continue;
+      }
+      const isPrefix = route.endsWith("/");
+      // "/api/*" covers "/api/..." but NOT bare "/api"; exact routes need an
+      // exact pattern (or "/*"). Canonical asset aliases (/api.html,
+      // /api/index.html) can otherwise shadow the bare path.
+      const covered = patterns.some(
+        (p) =>
+          typeof p === "string" &&
+          (isPrefix ? patternCoversPrefix(p, route) : p === route || p === "/*"),
+      );
+      if (!covered) {
+        const alias = isPrefix
+          ? undefined
+          : assetPaths.find((a) => a === `${route}.html` || a === `${route}/index.html`);
         out.push({
           code: "EC108",
           severity: "error",
           path: "assets.run_worker_first",
-          message: `Worker route ${JSON.stringify(route)} is not covered by run_worker_first while assets are configured: asset handling can shadow the Worker route.`,
-          fix: `Add ${JSON.stringify(`${prefix}*`)} to assets.run_worker_first.`,
+          message: `Worker route ${JSON.stringify(route)} is not covered by run_worker_first while assets are configured: asset handling can shadow the Worker route${alias ? ` (canonical asset alias ${JSON.stringify(alias)} exists)` : ""}.`,
+          fix: isPrefix
+            ? `Add ${JSON.stringify(`${route}*`)} to assets.run_worker_first.`
+            : `Add exact ${JSON.stringify(route)} to assets.run_worker_first (a ${JSON.stringify(`${route}/*`)} prefix does not cover the bare path).`,
         });
       }
     }
@@ -267,31 +323,69 @@ function checkRunWorkerFirst(input: CheckerInput, out: Diagnostic[]): void {
     }
   };
   declare(assets?.binding, "assets.binding");
-  for (const [i, db] of (w.d1_databases ?? []).entries()) declare(db?.binding, `d1_databases[${i}].binding`);
-  for (const [i, svc] of (w.services ?? []).entries()) declare(svc?.binding, `services[${i}].binding`);
+  for (const [i, db] of (Array.isArray(w.d1_databases) ? w.d1_databases : []).entries()) declare(db?.binding, `d1_databases[${i}].binding`);
+  for (const [i, svc] of (Array.isArray(w.services) ? w.services : []).entries()) declare(svc?.binding, `services[${i}].binding`);
 }
 
 function checkD1AccountLimit(input: CheckerInput, out: Diagnostic[]): void {
-  const account = input.account ?? {};
+  const account = isRecord(input.account) ? input.account : {};
   const total = account.d1_database_count;
   const declaredApps = account.declared_app_count;
-  if (typeof total === "number" && total > FREE_D1_DATABASE_LIMIT) {
+  const plannedRaw = account.planned_new_d1_databases;
+  const planned =
+    typeof plannedRaw === "number" && Number.isFinite(plannedRaw)
+      ? plannedRaw
+      : account.d1_mode === "create"
+        ? 1
+        : 0;
+  for (const [path, value] of [
+    ["account.d1_database_count", total],
+    ["account.declared_app_count", declaredApps],
+    ["account.planned_new_d1_databases", plannedRaw],
+  ] as const) {
+    if (value !== undefined && (typeof value !== "number" || !Number.isInteger(value) || value < 0)) {
+      out.push({
+        code: "EC112",
+        severity: "error",
+        path,
+        message: `${path} must be a non-negative integer count, got ${JSON.stringify(value)}; capacity cannot be verified from a malformed snapshot.`,
+        fix: "Pass exact integer account counts from the account inventory snapshot.",
+      });
+      return;
+    }
+  }
+  const refuse =
+    "Reuse this same app's existing D1 database only, or have the account owner remove an unused database first. Never share another app's database (one database per app isolation). edgecap will not suggest a paid plan.";
+  if (typeof total === "number" && total + planned > FREE_D1_DATABASE_LIMIT) {
     out.push({
       code: "EC112",
       severity: "error",
       path: "account.d1_database_count",
-      message: `Account already has ${total} D1 databases in total (all apps), over the Cloudflare Free limit of ${FREE_D1_DATABASE_LIMIT} per account. A new app database cannot be created on Free.`,
-      fix: "Reuse an existing D1 database, delete an unused one, or consolidate apps. edgecap will not suggest a paid plan.",
+      message:
+        planned > 0
+          ? `Account has ${total} D1 databases in total (all apps) and this plan creates ${planned} new one(s): ${total}+${planned} exceeds the Cloudflare Free limit of ${FREE_D1_DATABASE_LIMIT} per account.`
+          : `Account already has ${total} D1 databases in total (all apps), over the Cloudflare Free limit of ${FREE_D1_DATABASE_LIMIT} per account.`,
+      fix: refuse,
     });
     return;
   }
-  if (typeof declaredApps === "number" && declaredApps > FREE_D1_DATABASE_LIMIT) {
+  if (typeof declaredApps === "number" && declaredApps + planned > FREE_D1_DATABASE_LIMIT) {
     out.push({
       code: "EC112",
       severity: "error",
       path: "account.declared_app_count",
-      message: `${declaredApps} declared apps at one D1 database each exceed the Cloudflare Free limit of ${FREE_D1_DATABASE_LIMIT} D1 databases per account${typeof total === "number" ? ` (account total currently ${total})` : ""}.`,
-      fix: "Keep at most 10 apps with their own D1 database on this Free account, or share/consolidate databases. edgecap will not suggest a paid plan.",
+      message: `${declaredApps} existing declared apps plus ${planned} planned new D1 database(s) exceed the Cloudflare Free limit of ${FREE_D1_DATABASE_LIMIT} D1 databases per account (one database per app)${typeof total === "number" ? `; account total currently ${total}` : ""}.`,
+      fix: refuse,
+    });
+    return;
+  }
+  if (planned > 0 && typeof total !== "number") {
+    out.push({
+      code: "EC114",
+      severity: "warning",
+      path: "account.d1_database_count",
+      message: `Planning ${planned} new D1 database(s) but total account D1 usage is unknown: Free capacity is UNVERIFIED, not qualified. Declared apps alone cannot prove the account total.`,
+      fix: "Supply account.d1_database_count (total across all apps) before deploy; refuse creation until current + planned <= 10 is proven.",
     });
   }
 }
@@ -307,7 +401,18 @@ function checkPaidPlanRefusal(input: CheckerInput, out: Diagnostic[]): void {
       fix: "Use a Free-plan account, or remove edgecap's free-tier guarantees explicitly outside edgecap. No paid upgrade is suggested.",
     });
   }
-  const cpuMs = input.wrangler.limits?.cpu_ms;
+  if (typeof plan !== "string" || plan.trim() === "" || !/free/i.test(plan)) {
+    if (!(typeof plan === "string" && /(^|[_-])paid($|[_-])/i.test(plan.trim()))) {
+      out.push({
+        code: "EC114",
+        severity: "warning",
+        path: "account.plan",
+        message: `Account plan ${JSON.stringify(plan ?? null)} is unknown: Free-plan qualification is UNVERIFIED, not presumed free. This offline snapshot check is not deployment qualification.`,
+        fix: "Supply the verified account plan in the snapshot; deploy-time verification must confirm Free limits before provisioning.",
+      });
+    }
+  }
+  const cpuMs = isRecord(input.wrangler.limits) ? input.wrangler.limits.cpu_ms : undefined;
   if (typeof cpuMs === "number" && cpuMs > FREE_CPU_MS_LIMIT) {
     out.push({
       code: "EC113",
