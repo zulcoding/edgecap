@@ -1,0 +1,784 @@
+/**
+ * Deterministic Worker emission (issue #9).
+ *
+ * Turns a manifest from `extractManifest` (issue #8) into a single
+ * `.edge/worker.ts` with zero runtime dependencies: static route-table
+ * dispatch, auth before body parsing, CSRF checks for cookie-auth
+ * mutations, canonical public-GET caching, RFC 9457 problem responses,
+ * security headers, static-assets fallthrough, a bound-params-only D1
+ * capability, and bounded `waitUntil`. Handlers receive a frozen
+ * capability context (`user`, validated `input`, `db`, `assertOwner`,
+ * `waitUntil`) — never raw `env`, `fetch`, `caches`, `Request`, or
+ * `Response`.
+ *
+ * Emission is fail-closed and deterministic: the manifest is
+ * re-validated here (a forged manifest cannot smuggle an auth+cache
+ * route or an escaping handler path past the extractor), routes and
+ * imports are sorted, and shuffled input produces byte-identical
+ * output. Inline handlers (`handler.name === null`) cannot be imported
+ * by generated code, so they are an emit error: name and export the
+ * handler.
+ *
+ * Input validation itself is issue #10. Generated code imports
+ * `validateInput` from a sibling module (default `./validators.js`);
+ * `validatorsStub` is the fail-closed placeholder the pipeline writes
+ * until #10 replaces it — routes with input schemas answer 422
+ * `validator_not_configured` rather than running unvalidated.
+ *
+ * Auth resolution is a binding capability, not template schema
+ * coupling: generated code SHA-256-hashes the session token and calls
+ * `env.EDGECAP_AUTH.resolve(tokenHash)`. A route that needs auth with
+ * no binding configured answers 503 — never silently public.
+ */
+import { createHash } from "node:crypto";
+import type { Manifest, ManifestRoute } from "./manifest.js";
+import { stableStringify } from "./manifest.js";
+
+export interface EmitOptions {
+  /** Module specifier generated code imports `validateInput` from. */
+  validatorsImport?: string;
+  /** Env binding name for static assets. Default "ASSETS". */
+  assetsBinding?: string;
+  /** Env binding name for D1. Default "DB". */
+  dbBinding?: string;
+  /** Env binding name for the auth resolver. Default "EDGECAP_AUTH". */
+  authBinding?: string;
+  /** Session cookie name. Default "edgecap_session". */
+  sessionCookie?: string;
+}
+
+export interface EmitResult {
+  /** Complete `.edge/worker.ts` source. */
+  code: string;
+  sha256: string;
+  /** Fail-closed validators placeholder source (issue #10 replaces it). */
+  validatorsStub: string;
+  routeCount: number;
+}
+
+export class EmitError extends Error {
+  readonly issues: readonly string[];
+  constructor(issues: readonly string[]) {
+    super(`cannot emit worker: ${issues.join("; ")}`);
+    this.name = "EmitError";
+    this.issues = issues;
+  }
+}
+
+const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
+const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const PARAM_SEGMENT = /^:([A-Za-z_$][A-Za-z0-9_$]*)$/;
+const STATIC_SEGMENT = /^[A-Za-z0-9._~-]+$/;
+const MAX_BODY_BYTES = 1024 * 1024;
+
+interface NormalizedRoute {
+  method: string;
+  path: string;
+  segments: string[];
+  params: string[];
+  auth: ManifestRoute["auth"];
+  cache: ManifestRoute["cache"];
+  budget: { internal: number; external: number; maxBytes: number };
+  queryKeys: string[];
+  hasParams: boolean;
+  hasQuery: boolean;
+  hasBody: boolean;
+  handlerFile: string;
+  handlerName: string;
+  alias: string;
+}
+
+function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issues: string[] } {
+  const issues: string[] = [];
+  const routes: NormalizedRoute[] = [];
+  if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.routes) || manifest.routes.length === 0) {
+    return { routes, issues: ["manifest must be version 1 with at least one route"] };
+  }
+  const seen = new Set<string>();
+  const shapes = new Map<string, string>();
+  for (const route of manifest.routes) {
+    const label = `${route?.method} ${route?.path}`;
+    if (!METHODS.has(route.method)) issues.push(`${label}: unknown method`);
+    if (typeof route.path !== "string" || !route.path.startsWith("/") || route.path.includes("\\")) {
+      issues.push(`${label}: path must be an absolute posix path`);
+      continue;
+    }
+    const segments = route.path === "/" ? [] : route.path.slice(1).split("/");
+    const params: string[] = [];
+    for (const segment of segments) {
+      const param = PARAM_SEGMENT.exec(segment);
+      if (param) {
+        if (params.includes(param[1] as string)) issues.push(`${label}: duplicate param :${param[1]}`);
+        params.push(param[1] as string);
+      } else if (!STATIC_SEGMENT.test(segment) || segment === "." || segment === "..") {
+        issues.push(`${label}: malformed segment "${segment}"`);
+      }
+    }
+    if (JSON.stringify(params) !== JSON.stringify(route.params ?? [])) {
+      issues.push(`${label}: manifest params do not match path params`);
+    }
+    const key = `${route.method} ${route.path}`;
+    if (seen.has(key)) issues.push(`${label}: duplicate route`);
+    seen.add(key);
+    const shape = `${route.method} /${segments.map((s) => (s.startsWith(":") ? ":" : s)).join("/")}`;
+    const priorShape = shapes.get(shape);
+    if (priorShape !== undefined && priorShape !== route.path) {
+      issues.push(`${label}: param shape conflicts with ${priorShape}`);
+    }
+    shapes.set(shape, route.path);
+    const auth = route.auth;
+    const authValid =
+      auth === "public" || auth === "session" ||
+      (typeof auth === "object" && auth !== null && typeof auth.role === "string" && auth.role.length > 0);
+    if (!authValid) issues.push(`${label}: invalid auth policy`);
+    if (route.cache !== "none") {
+      // EC101 runtime twin: a forged manifest must not emit auth+cache.
+      if (auth !== "public" || (route.method !== "GET" && route.method !== "HEAD")) {
+        issues.push(`${label}: cache policy object only allowed on public GET/HEAD (EC101)`);
+      }
+      const cache = route.cache as { browser?: unknown; swr?: unknown; edgeApi?: unknown };
+      if (!Number.isInteger(cache.browser) || (cache.browser as number) < 0 || (cache.browser as number) > 31536000) {
+        issues.push(`${label}: cache.browser must be a non-negative integer`);
+      }
+      if (cache.swr !== undefined && (!Number.isInteger(cache.swr) || (cache.swr as number) < 0 || (cache.swr as number) > 31536000)) {
+        issues.push(`${label}: cache.swr must be a non-negative integer`);
+      }
+      if (cache.edgeApi !== undefined && typeof cache.edgeApi !== "boolean") {
+        issues.push(`${label}: cache.edgeApi must be boolean`);
+      }
+    }
+    const budget = route.budget ?? ({} as ManifestRoute["budget"]);
+    for (const field of ["internal", "external"] as const) {
+      if (!Number.isInteger(budget[field]) || budget[field] < 0 || budget[field] > 100000) {
+        issues.push(`${label}: budget.${field} must be a non-negative integer`);
+      }
+    }
+    if (!Number.isInteger(budget.maxBytes) || budget.maxBytes <= 0 || budget.maxBytes > MAX_BODY_BYTES) {
+      issues.push(`${label}: budget.maxBytes must be 1..${MAX_BODY_BYTES}`);
+    }
+    const handler = route.handler ?? ({} as ManifestRoute["handler"]);
+    if (
+      typeof handler.file !== "string" || handler.file.length === 0 ||
+      handler.file.startsWith("/") || handler.file.includes("\\") ||
+      handler.file.split("/").some((part) => part === ".." || part === "." || part === "")
+    ) {
+      issues.push(`${label}: handler file must be a safe relative posix path`);
+    }
+    if (handler.name === null || handler.name === undefined) {
+      issues.push(`${label}: inline handler cannot be emitted; name and export the handler function`);
+    } else if (handler.name !== "default" && !IDENT.test(handler.name)) {
+      issues.push(`${label}: handler name "${handler.name}" is not an identifier`);
+    }
+    const queryShape = route.input?.query?.shape;
+    routes.push({
+      method: route.method,
+      path: route.path,
+      segments,
+      params,
+      auth,
+      cache: route.cache,
+      budget: { internal: budget.internal, external: budget.external, maxBytes: budget.maxBytes },
+      queryKeys: queryShape ? Object.keys(queryShape).sort() : [],
+      hasParams: route.input?.params !== undefined,
+      hasQuery: route.input?.query !== undefined,
+      hasBody: route.input?.body !== undefined,
+      handlerFile: handler.file,
+      handlerName: handler.name ?? "",
+      alias: "",
+    });
+  }
+  routes.sort((a, b) =>
+    a.path === b.path ? (a.method < b.method ? -1 : 1) : a.path < b.path ? -1 : 1);
+  const aliases = new Map<string, string>();
+  for (const route of routes) {
+    const id = `${route.handlerFile}\n${route.handlerName}`;
+    let alias = aliases.get(id);
+    if (alias === undefined) {
+      alias = `h${aliases.size}`;
+      aliases.set(id, alias);
+    }
+    route.alias = alias;
+  }
+  return { routes, issues };
+}
+
+function handlerImportPath(file: string): string {
+  return `../${file.replace(/\.(ts|mts|tsx)$/, ".js")}`;
+}
+
+const VALIDATORS_STUB = `// Generated by @edgecap/compiler (issue #9). Issue #10 replaces this
+// module with compiled validators. Until then it fails closed: routes
+// with input schemas answer 422 instead of running unvalidated.
+export function validateInput(_routeKey, _input, meta) {
+  if (meta && (meta.hasParams || meta.hasQuery || meta.hasBody)) {
+    return { ok: false, code: "validator_not_configured" };
+  }
+  return { ok: true };
+}
+`;
+
+export function emitWorker(manifest: Manifest, options: EmitOptions = {}): EmitResult {
+  const validatorsImport = options.validatorsImport ?? "./validators.js";
+  const assetsBinding = options.assetsBinding ?? "ASSETS";
+  const dbBinding = options.dbBinding ?? "DB";
+  const authBinding = options.authBinding ?? "EDGECAP_AUTH";
+  const sessionCookie = options.sessionCookie ?? "edgecap_session";
+  const issues: string[] = [];
+  if (!/^\.\.?\/[A-Za-z0-9._/-]+$/.test(validatorsImport) || validatorsImport.split("/").includes("..")) {
+    issues.push(`validatorsImport "${validatorsImport}" must be a safe relative specifier`);
+  }
+  for (const [name, value] of [["assetsBinding", assetsBinding], ["dbBinding", dbBinding], ["authBinding", authBinding]] as const) {
+    if (!IDENT.test(value)) issues.push(`${name} "${value}" is not an identifier`);
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(sessionCookie)) issues.push(`sessionCookie "${sessionCookie}" is malformed`);
+  const { routes, issues: manifestIssues } = validateManifest(manifest);
+  issues.push(...manifestIssues);
+  if (issues.length > 0) throw new EmitError(issues);
+
+  const imports = new Map<string, { file: string; name: string; alias: string }>();
+  for (const route of routes) {
+    imports.set(route.alias, { file: route.handlerFile, name: route.handlerName, alias: route.alias });
+  }
+  const importLines = [...imports.values()]
+    .sort((a, b) => (a.alias < b.alias ? -1 : 1))
+    .map((entry) =>
+      entry.name === "default"
+        ? `import ${entry.alias} from ${JSON.stringify(handlerImportPath(entry.file))};`
+        : `import { ${entry.name} as ${entry.alias} } from ${JSON.stringify(handlerImportPath(entry.file))};`);
+
+  const routeLines = routes.map((route) => {
+    const entry = {
+      key: `${route.method} ${route.path}`,
+      method: route.method,
+      path: route.path,
+      segments: route.segments,
+      params: route.params,
+      auth: route.auth,
+      cache: route.cache,
+      budget: route.budget,
+      queryKeys: route.queryKeys,
+      hasParams: route.hasParams,
+      hasQuery: route.hasQuery,
+      hasBody: route.hasBody,
+    };
+    return `  // ${route.method} ${route.path} — ${route.handlerFile}:${route.handlerName}\n` +
+      `  { ...${stableStringify(entry).trim()}, handler: ${route.alias} },`;
+  });
+
+  const code = GENERATED
+    .replace("__IMPORTS__", importLines.join("\n"))
+    .replace("__VALIDATORS_IMPORT__", JSON.stringify(validatorsImport))
+    .replace("__ROUTES__", routeLines.join("\n"))
+    .replaceAll("__ASSETS__", assetsBinding)
+    .replaceAll("__DB__", dbBinding)
+    .replaceAll("__AUTH__", authBinding)
+    .replaceAll("__COOKIE__", sessionCookie);
+  return {
+    code,
+    sha256: createHash("sha256").update(code).digest("hex"),
+    validatorsStub: VALIDATORS_STUB,
+    routeCount: routes.length,
+  };
+}
+
+// The generated Worker. No backticks / ${} inside: plain concatenation
+// keeps this template literal safe and the output byte-stable.
+const GENERATED = `// Generated by @edgecap/compiler from the route manifest. Do not edit.
+// Zero runtime dependencies. Handlers get a frozen capability context:
+// no raw env, fetch, caches, Request, or Response escape.
+__IMPORTS__
+import { validateInput } from __VALIDATORS_IMPORT__;
+
+interface AuthUser { id: string; role: string }
+interface AuthBinding { resolve(tokenHash: string): Promise<AuthUser | null> }
+interface D1Statement {
+  bind(...params: unknown[]): D1Statement;
+  all(): Promise<{ results: unknown[]; meta?: Record<string, unknown> }>;
+  first(): Promise<unknown>;
+  run(): Promise<{ meta?: Record<string, unknown> }>;
+}
+interface D1Binding { prepare(query: string): D1Statement }
+interface AssetsBinding { fetch(request: Request): Promise<Response> }
+interface Env {
+  __DB__?: D1Binding;
+  __ASSETS__?: AssetsBinding;
+  __AUTH__?: AuthBinding;
+}
+interface ExecCtx { waitUntil(promise: Promise<unknown>): void }
+interface SqlQueryLike { kind: "sql"; query: string; params: readonly unknown[] }
+interface Db {
+  query<T = Record<string, unknown>>(q: SqlQueryLike): Promise<T[]>;
+  first<T = Record<string, unknown>>(q: SqlQueryLike): Promise<T | null>;
+  run(q: SqlQueryLike): Promise<{ changes: number }>;
+}
+interface Ctx {
+  user: AuthUser | null;
+  ownerId: string | null;
+  input: { params: Record<string, string>; query: Record<string, string>; body: unknown };
+  db: Db;
+  assertOwner(ownerId: string): void;
+  waitUntil(promise: Promise<unknown>): boolean;
+}
+type Handler = (ctx: Ctx) => unknown;
+interface Route {
+  key: string; method: string; path: string; segments: string[]; params: string[];
+  auth: "public" | "session" | { role: string };
+  cache: "none" | { browser: number; swr?: number; edgeApi?: boolean };
+  budget: { internal: number; external: number; maxBytes: number };
+  queryKeys: string[]; hasParams: boolean; hasQuery: boolean; hasBody: boolean;
+  handler: Handler;
+}
+
+const ROUTES: Route[] = [
+__ROUTES__
+];
+
+const TITLES: Record<number, string> = {
+  400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+  405: "Method Not Allowed", 409: "Conflict", 413: "Content Too Large",
+  415: "Unsupported Media Type", 422: "Unprocessable Content",
+  429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable",
+};
+
+class HttpProblem extends Error {
+  status: number; code: string;
+  constructor(status: number, code: string) {
+    super(code); this.status = status; this.code = code;
+  }
+}
+
+function securityHeaders(headers: Headers): Headers {
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("referrer-policy", "no-referrer");
+  headers.set("x-frame-options", "DENY");
+  headers.set("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
+  headers.set("strict-transport-security", "max-age=31536000");
+  headers.set("permissions-policy", "camera=(), microphone=(), geolocation=()");
+  return headers;
+}
+
+function problem(status: number, code: string, extra?: Record<string, string>, detail?: string): Response {
+  const headers = securityHeaders(new Headers({
+    "content-type": "application/problem+json",
+    "cache-control": "no-store",
+    ...(extra ?? {}),
+  }));
+  const body = JSON.stringify({
+    type: "about:blank", title: TITLES[status] ?? "Error", status, code,
+    ...(detail === undefined ? {} : { detail }),
+  });
+  return new Response(body, { status, headers });
+}
+
+function rawPathname(url: string): string | null {
+  const match = /^[a-z][a-z0-9+.-]*:\\/\\/[^/?#]+([^?#]*)/i.exec(url);
+  if (!match) return null;
+  return match[1] === "" ? "/" : (match[1] as string);
+}
+
+function pathnameRejected(raw: string): boolean {
+  if (raw.includes("\\\\") || raw.includes("//")) return true;
+  if (/%2f|%5c|%00|%2e/i.test(raw)) return true;
+  if (/%(?![0-9a-f]{2})/i.test(raw)) return true;
+  for (const segment of raw.split("/")) {
+    if (segment === "." || segment === "..") return true;
+    for (let i = 0; i < segment.length; i++) {
+      const c = segment.charCodeAt(i);
+      if (c < 0x20 || c === 0x7f) return true;
+    }
+  }
+  return false;
+}
+
+function matchSegments(route: Route, segments: string[]): Record<string, string> | null {
+  if (route.segments.length !== segments.length) return null;
+  const params: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (let i = 0; i < segments.length; i++) {
+    const want = route.segments[i] as string;
+    const got = segments[i] as string;
+    if (want.startsWith(":")) {
+      let decoded: string;
+      try { decoded = decodeURIComponent(got); } catch { return null; }
+      if (decoded.length === 0 || decoded.length > 512 || decoded.includes("/") || decoded.includes("\\\\")) return null;
+      params[want.slice(1)] = decoded;
+    } else if (want !== got) {
+      return null;
+    }
+  }
+  return params;
+}
+
+function specificity(route: Route): number {
+  return route.segments.reduce((n, s) => n + (s.startsWith(":") ? 0 : 1), 0);
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sessionToken(request: Request): { token: string; viaCookie: boolean } | null {
+  const auth = request.headers.get("authorization");
+  if (auth && auth.startsWith("Bearer ")) {
+    return { token: auth.slice(7).trim(), viaCookie: false };
+  }
+  const cookie = request.headers.get("cookie");
+  if (cookie) {
+    for (const part of cookie.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq > 0 && part.slice(0, eq).trim() === "__COOKIE__") {
+        return { token: part.slice(eq + 1).trim(), viaCookie: true };
+      }
+    }
+  }
+  return null;
+}
+
+async function resolveUser(request: Request, env: Env, route: Route): Promise<{ user: AuthUser | null; viaCookie: boolean }> {
+  if (route.auth === "public") return { user: null, viaCookie: false };
+  const found = sessionToken(request);
+  if (!found || !/^[A-Za-z0-9_-]{16,256}$/.test(found.token)) {
+    throw new HttpProblem(401, "unauthorized");
+  }
+  const binding = env.__AUTH__;
+  if (!binding || typeof binding.resolve !== "function") {
+    throw new HttpProblem(503, "auth_unavailable");
+  }
+  let user: AuthUser | null;
+  try {
+    user = await binding.resolve(await sha256Hex(found.token));
+  } catch {
+    throw new HttpProblem(503, "auth_unavailable");
+  }
+  if (!user || typeof user.id !== "string" || user.id.length === 0 || typeof user.role !== "string") {
+    throw new HttpProblem(401, "unauthorized");
+  }
+  if (typeof route.auth === "object" && user.role !== route.auth.role) {
+    throw new HttpProblem(403, "forbidden");
+  }
+  return { user: { id: user.id, role: user.role }, viaCookie: found.viaCookie };
+}
+
+function checkCsrf(request: Request, url: URL, viaCookie: boolean): void {
+  if (!viaCookie) return;
+  const origin = request.headers.get("origin");
+  const site = request.headers.get("sec-fetch-site");
+  if (origin !== null) {
+    if (origin !== url.origin) throw new HttpProblem(403, "csrf_rejected");
+    return;
+  }
+  if (site === "same-origin" || site === "same-site" || site === "none") return;
+  throw new HttpProblem(403, "csrf_rejected");
+}
+
+function parseQuery(url: URL, route: Route): Record<string, string> {
+  const query: Record<string, string> = Object.create(null) as Record<string, string>;
+  const allowed = new Set(route.queryKeys);
+  for (const [key, value] of url.searchParams) {
+    if (!allowed.has(key)) throw new HttpProblem(400, "unknown_query_key");
+    if (key in query) throw new HttpProblem(400, "duplicate_query_key");
+    if (value.length > 2048) throw new HttpProblem(400, "query_value_too_long");
+    query[key] = value;
+  }
+  return query;
+}
+
+function canonicalUrl(url: URL, route: Route, segments: string[], query: Record<string, string>): string {
+  const parts = route.queryKeys
+    .filter((key) => key in query)
+    .map((key) => encodeURIComponent(key) + "=" + encodeURIComponent(query[key] as string));
+  // Actual request segments, never the route template: /items/1 and
+  // /items/2 must not share an edge cache entry.
+  const path = "/" + segments
+    .map((segment) => encodeURIComponent(decodeURIComponent(segment)))
+    .join("/");
+  return url.origin + path + (parts.length ? "?" + parts.join("&") : "");
+}
+
+// Duplicate object keys and excessive nesting reject before JSON.parse
+// semantics (last-wins) can hide a smuggled second value.
+function jsonShapeRejected(text: string): boolean {
+  const stack: Array<Set<string> | null> = [];
+  let i = 0;
+  const readString = (): string | null => {
+    const start = i;
+    i++;
+    while (i < text.length) {
+      const ch = text[i] as string;
+      if (ch === "\\\\") { i += 2; continue; }
+      if (ch === '"') {
+        i++;
+        try { return JSON.parse(text.slice(start, i)) as string; } catch { return null; }
+      }
+      i++;
+    }
+    return null;
+  };
+  while (i < text.length) {
+    const ch = text[i] as string;
+    if (ch === '"') {
+      const value = readString();
+      if (value === null) return true;
+      let j = i;
+      while (j < text.length && " \\t\\n\\r".includes(text[j] as string)) j++;
+      const top = stack[stack.length - 1];
+      if (top && text[j] === ":") {
+        if (top.has(value)) return true;
+        top.add(value);
+      }
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      stack.push(ch === "{" ? new Set<string>() : null);
+      if (stack.length > 32) return true;
+    } else if (ch === "}" || ch === "]") {
+      stack.pop();
+    }
+    i++;
+  }
+  return false;
+}
+
+async function readBody(request: Request, route: Route): Promise<unknown> {
+  if (!route.hasBody) {
+    const length = request.headers.get("content-length");
+    if (length !== null && Number(length) > 0) throw new HttpProblem(400, "unexpected_body");
+    return undefined;
+  }
+  const type = (request.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+  if (type !== "application/json") throw new HttpProblem(415, "unsupported_media_type");
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > route.budget.maxBytes) {
+    throw new HttpProblem(413, "body_too_large");
+  }
+  if (!request.body) throw new HttpProblem(400, "invalid_json");
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > route.budget.maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new HttpProblem(413, "body_too_large");
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new HttpProblem(400, "invalid_json");
+  }
+  if (jsonShapeRejected(text)) throw new HttpProblem(400, "invalid_json");
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new HttpProblem(400, "invalid_json");
+  }
+}
+
+function makeDb(env: Env, route: Route): Db {
+  let remaining = route.budget.internal;
+  const prepare = (q: SqlQueryLike): D1Statement => {
+    if (!q || q.kind !== "sql" || typeof q.query !== "string" || !Array.isArray(q.params)) {
+      throw new HttpProblem(500, "invalid_query");
+    }
+    const placeholders = q.query.split("?").length - 1;
+    if (placeholders !== q.params.length) throw new HttpProblem(500, "invalid_query");
+    for (const param of q.params) {
+      const ok = param === null || typeof param === "string" || typeof param === "boolean" ||
+        (typeof param === "number" && Number.isFinite(param)) || param instanceof Uint8Array;
+      if (!ok) throw new HttpProblem(500, "invalid_query");
+    }
+    if (remaining <= 0) throw new HttpProblem(503, "budget_exceeded");
+    remaining--;
+    const binding = env.__DB__;
+    if (!binding || typeof binding.prepare !== "function") {
+      throw new HttpProblem(503, "db_unavailable");
+    }
+    return binding.prepare(q.query).bind(...q.params);
+  };
+  return Object.freeze({
+    async query<T>(q: SqlQueryLike): Promise<T[]> {
+      const result = await prepare(q).all();
+      return (result.results ?? []) as T[];
+    },
+    async first<T>(q: SqlQueryLike): Promise<T | null> {
+      return (await prepare(q).first()) as T | null;
+    },
+    async run(q: SqlQueryLike): Promise<{ changes: number }> {
+      const result = await prepare(q).run();
+      const changes = result.meta?.["changes"];
+      return { changes: typeof changes === "number" ? changes : 0 };
+    },
+  });
+}
+
+function isProblemResult(value: unknown): value is { status: number; body: Record<string, unknown> } {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return record["kind"] === "problem" && typeof record["status"] === "number" &&
+    typeof record["body"] === "object" && record["body"] !== null;
+}
+
+function cacheControl(route: Route, request: Request): string {
+  if (route.cache === "none" || route.auth !== "public") return "no-store";
+  if (request.headers.has("cookie") || request.headers.has("authorization")) {
+    return "private, no-store";
+  }
+  let value = "public, max-age=" + route.cache.browser + ", s-maxage=" + route.cache.browser;
+  if (route.cache.swr !== undefined) value += ", stale-while-revalidate=" + route.cache.swr;
+  return value;
+}
+
+async function dispatch(request: Request, env: Env, exec: ExecCtx | undefined): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.username || url.password) return problem(400, "invalid_url");
+  const raw = rawPathname(request.url);
+  if (raw === null || pathnameRejected(raw)) return problem(400, "invalid_path");
+  const segments = raw === "/" ? [] : raw.slice(1).split("/");
+  const method = request.method.toUpperCase();
+
+  const pathMatches: Array<{ route: Route; params: Record<string, string> }> = [];
+  for (const route of ROUTES) {
+    const params = matchSegments(route, segments);
+    if (params) pathMatches.push({ route, params });
+  }
+  pathMatches.sort((a, b) => specificity(b.route) - specificity(a.route));
+
+  if (pathMatches.length === 0) {
+    if ((method === "GET" || method === "HEAD") && env.__ASSETS__) {
+      const headers = new Headers(request.headers);
+      headers.delete("cookie");
+      headers.delete("authorization");
+      const asset = await env.__ASSETS__.fetch(new Request(request.url, { method, headers }));
+      if (asset.status === 404) return problem(404, "not_found");
+      const out = new Response(method === "HEAD" ? null : asset.body, asset);
+      securityHeaders(out.headers);
+      if (!out.headers.has("cache-control")) out.headers.set("cache-control", "public, max-age=3600");
+      return out;
+    }
+    return problem(404, "not_found");
+  }
+
+  const allow = [...new Set(pathMatches.map((m) => m.route.method))];
+  if (allow.includes("GET") && !allow.includes("HEAD")) allow.push("HEAD");
+  allow.push("OPTIONS");
+  if (method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: securityHeaders(new Headers({
+        allow: allow.sort().join(", "), "cache-control": "no-store",
+      })),
+    });
+  }
+  const effective = method === "HEAD" ? "GET" : method;
+  const match = pathMatches.find((m) => m.route.method === effective) ??
+    pathMatches.find((m) => m.route.method === method);
+  if (!match) {
+    return problem(405, "method_not_allowed", { allow: allow.sort().join(", ") });
+  }
+  const route = match.route;
+
+  // Auth and CSRF run before the body is touched: an unauthenticated
+  // oversized body is rejected without a single byte being read.
+  const { user, viaCookie } = await resolveUser(request, env, route);
+  if (method !== "GET" && method !== "HEAD") checkCsrf(request, url, viaCookie);
+  const query = parseQuery(url, route);
+
+  const edgeCacheable =
+    route.cache !== "none" && route.cache.edgeApi === true && route.auth === "public" &&
+    (method === "GET" || method === "HEAD") &&
+    !request.headers.has("cookie") && !request.headers.has("authorization");
+  const cacheStore = edgeCacheable
+    ? (globalThis as { caches?: { default?: Cache } }).caches?.default
+    : undefined;
+  const cacheKey = edgeCacheable ? new Request(canonicalUrl(url, route, segments, query)) : null;
+  if (cacheStore && cacheKey) {
+    const hit = await cacheStore.match(cacheKey);
+    if (hit) {
+      const out = new Response(method === "HEAD" ? null : hit.body, hit);
+      securityHeaders(out.headers);
+      return out;
+    }
+  }
+
+  const body = method === "GET" || method === "HEAD" ? undefined : await readBody(request, route);
+  const input = { params: match.params, query, body };
+  const verdict = await validateInput(route.key, input, {
+    hasParams: route.hasParams, hasQuery: route.hasQuery, hasBody: route.hasBody,
+  }) as { ok?: unknown; value?: unknown } | null;
+  if (!verdict || verdict.ok !== true) throw new HttpProblem(422, "validation_failed");
+  const validated = (verdict.value ?? input) as Ctx["input"];
+
+  let waitCount = 0;
+  const ctx: Ctx = Object.freeze({
+    user,
+    ownerId: user ? user.id : null,
+    input: Object.freeze({
+      params: Object.freeze({ ...validated.params }),
+      query: Object.freeze({ ...validated.query }),
+      body: validated.body,
+    }),
+    db: makeDb(env, route),
+    assertOwner(ownerId: string): void {
+      if (!user || user.id !== ownerId) throw new HttpProblem(403, "forbidden");
+    },
+    waitUntil(promise: Promise<unknown>): boolean {
+      if (waitCount >= 8) return false;
+      waitCount++;
+      const tracked = Promise.resolve(promise).catch(() => undefined);
+      if (exec) exec.waitUntil(tracked);
+      return true;
+    },
+  });
+
+  const result = await route.handler(ctx);
+  if (isProblemResult(result)) {
+    const status = result.status;
+    const code = result.body["code"];
+    if (!(status in TITLES) || typeof code !== "string" || !/^[a-z0-9_]{1,64}$/.test(code)) {
+      return problem(500, "internal_error");
+    }
+    const detail = result.body["detail"];
+    return problem(status, code, undefined,
+      typeof detail === "string" && detail.length <= 256 ? detail : undefined);
+  }
+  if (result instanceof Response) return problem(500, "internal_error");
+  let payload: string;
+  try {
+    payload = JSON.stringify(result) as string;
+  } catch {
+    return problem(500, "internal_error");
+  }
+  if (payload === undefined) return problem(500, "internal_error");
+  const headers = securityHeaders(new Headers({
+    "content-type": "application/json",
+    "cache-control": cacheControl(route, request),
+  }));
+  const response = new Response(method === "HEAD" ? null : payload, { status: 200, headers });
+  if (cacheStore && cacheKey && method === "GET" && !response.headers.has("set-cookie")) {
+    const stored = new Response(payload, { status: 200, headers: new Headers(headers) });
+    const put = cacheStore.put(cacheKey, stored).catch(() => undefined);
+    if (exec) exec.waitUntil(put);
+  }
+  return response;
+}
+
+export default {
+  async fetch(request: Request, env: Env, exec?: ExecCtx): Promise<Response> {
+    try {
+      return await dispatch(request, env ?? {}, exec);
+    } catch (error) {
+      if (error instanceof HttpProblem) return problem(error.status, error.code);
+      // Never leak handler errors, stacks, or secrets to the client.
+      return problem(500, "internal_error");
+    }
+  },
+};
+`;
