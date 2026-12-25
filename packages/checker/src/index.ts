@@ -4,8 +4,9 @@
  * Pure, offline, deterministic: the input is an already-parsed wrangler
  * config snapshot plus account usage declared by the caller. This module
  * never reads files, never executes config code, and never calls the
- * Cloudflare network. AST/source rules (EC101-EC106, EC109-EC111,
- * EC201-EC204) and EXPLAIN gates are later slices (#4/#5).
+ * Cloudflare network. The SQL EXPLAIN gate EC104/EC105 lives in
+ * ./explain.ts (issue #5); AST/source rules (EC101-EC103, EC106,
+ * EC109-EC111, EC201-EC204) are a later slice (#4).
  *
  * Rule registry reconciliation: EC205 was an early duplicate ID for the
  * Workers Cache + assets trap. It is retired as an alias of EC107 and is
@@ -21,7 +22,14 @@ export const FREE_D1_DATABASE_LIMIT = 10;
 export const FREE_CPU_MS_LIMIT = 10;
 
 export type DiagnosticSeverity = "error" | "warning";
-export type DiagnosticCode = "EC107" | "EC108" | "EC112" | "EC113" | "EC114";
+export type DiagnosticCode =
+  | "EC104"
+  | "EC105"
+  | "EC107"
+  | "EC108"
+  | "EC112"
+  | "EC113"
+  | "EC114";
 
 export interface Diagnostic {
   code: DiagnosticCode;
@@ -42,6 +50,18 @@ export interface RuleInfo {
 }
 
 export const RULES: readonly RuleInfo[] = [
+  {
+    code: "EC104",
+    severity: "error",
+    title: "EXPLAIN plan full table SCAN / unverified index usage (tiny bounded table = warning)",
+    aliases: [],
+  },
+  {
+    code: "EC105",
+    severity: "error",
+    title: "Unbounded query: LIMIT missing/>50, write without owner predicate, leading-wildcard LIKE, or meta rowsRead over budget",
+    aliases: [],
+  },
   {
     code: "EC107",
     severity: "error",
@@ -492,3 +512,6 @@ export function formatCheckResult(result: CheckResult): string {
   if (result.diagnostics.length === 0) return "OK: no wrangler/assets diagnostics";
   return result.diagnostics.map(formatDiagnostic).join("\n");
 }
+
+/** SQL EXPLAIN gate EC104/EC105 (issue #5); see ./explain.ts. */
+export * from "./explain.js";
