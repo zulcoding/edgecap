@@ -9,20 +9,17 @@ publish, or OAuth anywhere in this path.
 
 ## Known integration gaps (asserted in the harness, not hidden)
 
-1. **Checker vs emitter handler form** — checker safe mode requires
-   inline route handlers (EC110); the emitter requires named exported
-   handlers. This fixture uses the emitter form, so checker safe mode
-   reports EC110 per route and nothing else.
-2. **Validators stub (issue #10)** — routes carrying input schemas
-   answer `422 validation_failed` until compiled validators replace
-   the emitter stub. Search/detail/inquiry therefore 422 over HTTP;
-   only schema-less catalog/admin-status serve.
+1. **Checker vs emitter handler form — CLOSED (PR #37)** — checker
+   safe mode accepts named exported handlers with supplied bodies,
+   the form the emitter requires; this fixture checks error-free.
+2. **Validators (issue #10) — CLOSED** — compiled validators serve
+   real validated search/detail/inquiry responses.
 3. **Dev single-script** — `createDev` takes one script string; the
-   generated worker imports sibling modules. The harness assembles a
-   single-file bundle, which is the bundling a CLI (#19) must own.
-4. **Auth binding** — dev cannot provide `env.EDGECAP_AUTH`, so no
-   authenticated session path is exercisable locally (unauthenticated
-   owner requests still 401).
+   CLI (#19) owns bundling in packages/cli, and this harness keeps
+   its own assembly as an independent check.
+4. **Auth binding — CLOSED locally** by the CLI dev auth stub (#19,
+   seeded-owner smoke in tests/cli.test.ts); this harness still
+   exercises unauthenticated 401.
 5. **Template factory** — template-umkm exports `createUmkmApp(repo)`
    with inline handlers, not a static app the extractor can consume;
    this fixture mirrors its routes/schema in static form.

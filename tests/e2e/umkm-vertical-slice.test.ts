@@ -17,11 +17,10 @@
  * yet true; when a gap closes, its assertion flips and forces an
  * update here:
  *
- * GAP-1 checker vs emitter handler form: checker safe mode requires
- *   inline route handlers (EC110); the emitter requires named
- *   exported handlers and rejects inline ones. No source form
- *   satisfies both today. This fixture uses the emitter form, so
- *   checker-safe-mode reports EC110 per route and nothing else.
+ * GAP-1 CLOSED by checker named-handler support (PR #37): checker
+ *   safe mode accepts named exported handlers with supplied bodies,
+ *   the same form the emitter requires. This fixture now checks
+ *   clean in safe mode (zero errors asserted below).
  * GAP-2 CLOSED by issue #10: compiled validators serve
  *   search/detail/inquiry over HTTP; assertions below expect real
  *   200 bodies, unknown slug 404, honeypot fake-ok storing nothing.
@@ -136,7 +135,7 @@ async function buildBundle(): Promise<{
   const appSource = normalizeSpecifier(appRaw);
   const handlersSource = normalizeSpecifier(handlersRaw);
 
-  // --- checker (GAP-1 asserted, everything else must be clean) ---
+  // --- checker (GAP-1 closed: safe mode must be error-free) ---
   const checked = checkSourceFiles({
     files: [
       { path: "src/app.ts", source: appSource },
@@ -145,24 +144,11 @@ async function buildBundle(): Promise<{
   });
   const errors = checked.diagnostics.filter((d) => d.severity === "error");
   const warnings = checked.diagnostics.filter((d) => d.severity === "warning");
-  // GAP-1: exactly the inline-handler EC110 per route, no other error.
-  expect(errors.length).toBeGreaterThan(0);
-  expect(errors.every((d) => d.code === "EC110")).toBe(true);
-  expect(
-    errors.every((d) => /inline function/.test(d.message)),
-  ).toBe(true);
+  // GAP-1 closed: named exported handlers pass checker safe mode,
+  // so the emitter-form fixture is error-free with no EC110s.
+  expect(errors).toEqual([]);
   // Only acceptable warning: EC201 public GET cache:none (admin status).
   expect(warnings.every((d) => d.code === "EC201")).toBe(true);
-  // With safe mode off the same source is error-free: the EC110s are
-  // the handler-form gap, not fixture defects.
-  const relaxed = checkSourceFiles({
-    safeMode: false,
-    files: [
-      { path: "src/app.ts", source: appSource },
-      { path: "src/handlers.ts", source: handlersSource },
-    ],
-  });
-  expect(relaxed.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
 
   // --- extractor ---
   const extracted = extractManifest({

@@ -2,10 +2,9 @@
  * UMKM e2e fixture handlers (issue #7/#13 context).
  *
  * Named exported handlers are what the compiler emitter can import
- * (issue #9). NOTE known integration gap: checker safe mode currently
- * requires *inline* route handlers (EC110), so no single source form
- * satisfies checker-safe-mode and emitter at once yet. The e2e harness
- * asserts that gap explicitly instead of hiding it.
+ * (issue #9) and what checker safe mode accepts with supplied bodies
+ * (PR #37, GAP-1 closed); the e2e harness asserts zero checker
+ * errors for this fixture.
  *
  * Handlers only use the frozen capability ctx (db bound-params via the
  * sql tag, input, user) — no raw env/fetch/Response.
