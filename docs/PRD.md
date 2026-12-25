@@ -9,8 +9,7 @@ dev stack for Cloudflare Free.
   PR16 benchmark gate and PR22/23 live-CPU + 5-user pilot evidence. Not a
   shipped-product claim.
 - Design / PR plan: Dot R4 scored 82/82 HOLD; amendments incorporated;
-  Dot R5 re-scored **design 100/100, plan 98/100** (mailbox `24917fc3`,
-  2026-12-25) with one P3 sequencing clarification, closed by the R5.1
+  Dot R5 re-scored **design 100/100, plan 98/100** (2026-12-25 design review) with one P3 sequencing clarification, closed by the R5.1
   superseding acceptance criteria below. Gemini final on the R5.1 delta was
   still pending when this bootstrap landed; no Gemini pass is claimed here.
 - This repository is **pre-alpha**: package stubs only, no features, no

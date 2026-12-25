@@ -14,7 +14,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: pnpm install --no-frozen-lockfile
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm typecheck
       - run: pnpm test
   gitleaks:
@@ -24,15 +25,34 @@ jobs:
         with:
           fetch-depth: 0
       - name: Scan repository (must pass clean)
-        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.3 detect --source /repo --config /repo/.gitleaks.toml --redact --exit-code 1
-      - name: Synthetic-secret negative test (scanner must fail)
+        run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.24.3 detect --source /repo --config /repo/.gitleaks.toml --redact --exit-code 1
+      - name: Scanner controls (clean passes, synthetic secret fails with exact code, bad config is infra failure)
         run: |
-          set -eu
-          neg="$(mktemp -d)"
+          set -u
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p "$work/clean" "$work/neg"
+          printf 'nothing secret here\n' > "$work/clean/ok.txt"
           # Synthetic, non-real credential assembled at runtime; never committed.
-          printf 'aws_access_key_id = AKIA%s\n' "SYNTHETIC0000000" > "$neg/fixture.txt"
-          if docker run --rm -v "$neg:/neg" -v "$PWD/.gitleaks.toml:/cfg.toml" zricethezav/gitleaks:v8.24.3 detect --source /neg --no-git --config /cfg.toml --redact --exit-code 1; then
-            echo "ERROR: gitleaks passed a synthetic secret fixture" >&2
-            exit 1
-          fi
-          echo "OK: gitleaks rejected the synthetic secret fixture"
+          printf 'aws_access_key_id = AKIA%s\n' "SYNTHETIC0000000" > "$work/neg/fixture.txt"
+          printf 'this is [not valid toml\n' > "$work/bad.toml"
+          img=zricethezav/gitleaks:v8.24.3
+          docker run --rm -v "$work/clean:/scan:ro" -v "$PWD/.gitleaks.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42
+          rc_clean=$?
+          if [ "$rc_clean" -ne 0 ]; then echo "ERROR: clean fixture rc=$rc_clean, want 0" >&2; exit 1; fi
+          docker run --rm -v "$work/neg:/scan" -v "$PWD/.gitleaks.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42 --report-format json --report-path /scan/report.json
+          rc_neg=$?
+          if [ "$rc_neg" -ne 42 ]; then echo "ERROR: synthetic fixture rc=$rc_neg, want exactly 42 (leak found); other codes are infra/config failure" >&2; exit 1; fi
+          python3 - "$work/neg/report.json" <<'EOF'
+          import json, sys
+          rows = json.load(open(sys.argv[1]))
+          assert isinstance(rows, list) and len(rows) == 1, f"want exactly 1 finding, got {len(rows) if isinstance(rows, list) else type(rows)}"
+          row = rows[0]
+          assert row.get("File", "").endswith("fixture.txt"), row.get("File")
+          assert "aws" in row.get("RuleID", "").lower(), row.get("RuleID")
+          print("OK: exactly 1 redacted finding, rule", row["RuleID"], "file", row["File"])
+          EOF
+          docker run --rm -v "$work/clean:/scan:ro" -v "$work/bad.toml:/cfg.toml:ro" "$img" detect --source /scan --no-git --config /cfg.toml --redact --exit-code 42
+          rc_bad=$?
+          if [ "$rc_bad" -eq 0 ] || [ "$rc_bad" -eq 42 ]; then echo "ERROR: malformed config rc=$rc_bad must be a distinct infra failure" >&2; exit 1; fi
+          echo "OK: clean=0 synthetic=42 malformed-config=$rc_bad (distinct)"
