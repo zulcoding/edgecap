@@ -36,15 +36,31 @@ and no fail-closed checker for these failure classes.
 
 1. **Contract** (`@edgecap/contract`): five zero-runtime exports
    `defineApp` / `route` / `s` / `fail` / `sql`, with a generated zero-dep
-   typed client. Errors are RFC 9457 `problem+json`, `no-store`.
+   typed client. Errors are RFC 9457 `problem+json`, `no-store` by
+   default; `errorShape: "error"` (app/route) selects the compact
+   `{ error: code }` envelope for every generated error consistently.
+   Routes may declare `status: 201/202/204` (204 = `s.obj({})`, no
+   body; redirects inexpressible without `Location`), a CSRF policy
+   (`csrf: "same-origin-or-absent"` relaxes the strict cookie-mutation
+   default only for absent `Origin` with absent/`same-origin`/`none`
+   `Sec-Fetch-Site`, cross-site still rejected, checker EC206 warning),
+   and `fail()` covers 413/415 plus audited standard statuses. These
+   close the four expressiveness gaps the 3-arm benchmark measured
+   (success status, error envelope, CSRF knob, fail 413/415); the
+   benchmark must be re-run before any score claim changes.
 2. **Checker** (`@edgecap/checker`): standalone diagnostics (also usable on
    Hono/raw projects) for auth+cache, unbounded bodies, SQL interpolation,
    EXPLAIN SCAN / leading-LIKE, missing LIMIT, N+1, Workers Cache + assets,
-   `run_worker_first` collisions, KV-in-GET, suppressions, and byte budgets.
+   `run_worker_first` collisions, KV-in-GET, suppressions, byte budgets,
+   invalid status/errorShape/csrf declarations (EC115), and relaxed-CSRF
+   warnings (EC206).
    Sound vs unproven findings are labeled; auth+cache is non-suppressible.
 3. **Compiler** (`@edgecap/compiler`): fail-closed manifest extraction
-   (EC001-009), deterministic Worker emission with auth-before-body, CSRF,
-   streaming byte caps, allowlist validators, canonical cache keys.
+   (EC001-009), deterministic Worker emission with auth-before-body, CSRF
+   policy, declared success status, declared error envelope, streaming
+   byte caps, allowlist validators, canonical cache keys. A manifest
+   declaring none of the expressiveness fields is byte-identical to the
+   pre-expressiveness manifest.
 4. **Dev** (`@edgecap/dev`): zero-account local preview on embedded
    Miniflare + local D1/SQLite, deterministic migrations/seed/reset, hot
    reload with last-good + stale banner, quota HUD (estimates, not billing).

@@ -13,15 +13,17 @@ export interface ApiRouteSummary {
   readonly path: string;
   readonly auth: string;
   readonly cache: string;
+  /** Declared success status (200 unless the route declares otherwise). */
+  readonly status: number;
 }
 
 export const UMKM_API_ROUTES: readonly ApiRouteSummary[] = Object.freeze([
-  { method: "GET", path: "/api/products", auth: "public", cache: "browser" },
-  { method: "GET", path: "/api/products/:slug", auth: "public", cache: "browser" },
-  { method: "POST", path: "/api/inquiries", auth: "public", cache: "none" },
-  { method: "PUT", path: "/api/admin/products/:id", auth: "owner", cache: "none" },
-  { method: "DELETE", path: "/api/admin/products/:id", auth: "owner", cache: "none" },
-  { method: "POST", path: "/api/admin/media", auth: "owner", cache: "none" },
+  { method: "GET", path: "/api/products", auth: "public", cache: "browser", status: 200 },
+  { method: "GET", path: "/api/products/:slug", auth: "public", cache: "browser", status: 200 },
+  { method: "POST", path: "/api/inquiries", auth: "public", cache: "none", status: 201 },
+  { method: "PUT", path: "/api/admin/products/:id", auth: "owner", cache: "none", status: 200 },
+  { method: "DELETE", path: "/api/admin/products/:id", auth: "owner", cache: "none", status: 204 },
+  { method: "POST", path: "/api/admin/media", auth: "owner", cache: "none", status: 201 },
 ]);
 
 export function estimateTokens(text: string): number {
@@ -30,7 +32,7 @@ export function estimateTokens(text: string): number {
 
 export function generateLlmsMd(apiRoutes: readonly ApiRouteSummary[] = UMKM_API_ROUTES): string {
   const api = apiRoutes
-    .map((r) => `- ${r.method} ${r.path} auth=${r.auth} cache=${r.cache}`)
+    .map((r) => `- ${r.method} ${r.path} auth=${r.auth} cache=${r.cache} status=${r.status}`)
     .join("\n");
   const pages = PAGE_ROUTES.map(
     (r) => `- ${r.method} ${r.path} auth=${r.auth} cache=${r.cache}`,
@@ -49,6 +51,11 @@ contract, server-rendered pages, one CSS + one JS static asset, no CDN.
   createUmkmApp(repo, deps) in src/factory.ts is only a wrapper.
 - Authenticated or mutating routes: cache "none" always (EC101).
   Public GET catalog may browser-cache. Never cache auth/cookie.
+- Success status is declared per route (status: 201 creates, 204
+  delete with output s.obj({}) and no body; omitted = 200). Errors
+  keep the defaults: RFC 9457 problem+json and strict CSRF; do not
+  add errorShape:"error" or csrf:"same-origin-or-absent" (EC206)
+  without an explicit decision. fail() may use 413/415 for media.
 - SQL: bound params only, index-backed, LIMIT <= 50, owner predicate
   in WHERE for owner writes; changes=0 is 404 (IDOR-safe).
 - Search is prefix range on name_lower. No leading-wildcard LIKE.

@@ -1,0 +1,651 @@
+/**
+ * Contract expressiveness: declared success status (201/202/204),
+ * errorShape "error" vs RFC 9457 problem, csrf policy knob, and the
+ * expanded fail() status set (413/415 + audited standard 4xx/5xx).
+ * Defaults must stay the historical behavior: 200, problem+json,
+ * strict CSRF, and a default manifest carries none of the new fields.
+ * Local only: generated Worker/client run in-process, no Cloudflare.
+ */
+import { createHash } from "node:crypto";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import ts from "typescript";
+import { describe, expect, it } from "vitest";
+import { checkSourceFiles, RULES } from "../packages/checker/src/index.js";
+import {
+  emitClient,
+  emitWorker,
+  extractManifest,
+  type Manifest,
+  type ManifestRoute,
+  type ManifestSchema,
+} from "../packages/compiler/src/index.js";
+import { defineApp, fail, route, s } from "../packages/contract/src/index.js";
+import { createUmkmApp, umkmApp } from "../packages/template-umkm/src/index.js";
+import type { UmkmRepository } from "../packages/template-umkm/src/index.js";
+
+const obj = (shape: Record<string, ManifestSchema>) => ({ kind: "obj" as const, shape });
+const str = { kind: "str" as const, max: 128 };
+
+function mroute(
+  partial: Partial<ManifestRoute> & Pick<ManifestRoute, "method" | "path" | "handler">,
+): ManifestRoute {
+  return {
+    params: partial.path.split("/").filter((x) => x.startsWith(":")).map((x) => x.slice(1)),
+    auth: "public",
+    cache: "none",
+    budget: { internal: 10, external: 0, maxBytes: 4096 },
+    input: {},
+    output: obj({ ok: { kind: "bool" } }),
+    ...partial,
+  };
+}
+
+const HANDLERS = `
+export function createItem(ctx) {
+  if (ctx.input.body.name === "too-big") {
+    return { kind: "problem", status: 413, body: { code: "media_too_large", detail: "over the cap" } };
+  }
+  if (ctx.input.body.name === "bad-type") {
+    return { kind: "problem", status: 415, body: { code: "media_unsupported" } };
+  }
+  if (ctx.input.body.name === "boom") throw new Error("secret-db-password-hunter2");
+  if (ctx.input.body.name === "method") {
+    return { kind: "problem", status: 405, body: { code: "method_not_allowed" } };
+  }
+  return { id: "1", name: ctx.input.body.name };
+}
+export function deleteItem(ctx) {
+  if (ctx.input.params.id === "body") return { ok: true };
+  if (ctx.input.params.id === "empty") return {};
+  if (ctx.input.params.id === "missing") {
+    return { kind: "problem", status: 404, body: { code: "item_not_found" } };
+  }
+  return undefined;
+}
+export function queueJob() { return { queued: true }; }
+export function plain() { return { ok: true }; }
+export function mutate() { return { ok: true }; }
+export function errRoute(ctx) {
+  if (ctx.input.body?.name === "boom") throw new Error("secret-db-password-hunter2");
+  if (ctx.input.body?.name === "invalid") {
+    return { kind: "problem", status: 422, body: { code: "invalid_item", detail: "name rejected" } };
+  }
+  return { ok: true };
+}
+`;
+
+const MANIFEST: Manifest = {
+  version: 1,
+  routes: [
+    mroute({
+      method: "POST", path: "/items", status: 201,
+      input: { body: obj({ name: str }) },
+      output: obj({ id: str, name: str }),
+      handler: { file: "src/handlers.ts", name: "createItem" },
+    }),
+    mroute({
+      method: "DELETE", path: "/items/:id", auth: "session", status: 204,
+      input: { params: obj({ id: str }) },
+      output: obj({}),
+      handler: { file: "src/handlers.ts", name: "deleteItem" },
+    }),
+    mroute({
+      method: "POST", path: "/jobs", status: 202,
+      handler: { file: "src/handlers.ts", name: "queueJob" },
+    }),
+    mroute({ method: "GET", path: "/plain", handler: { file: "src/handlers.ts", name: "plain" } }),
+    mroute({
+      method: "POST", path: "/strict", auth: "session",
+      handler: { file: "src/handlers.ts", name: "mutate" },
+    }),
+    mroute({
+      method: "POST", path: "/relaxed", auth: "session", csrf: "same-origin-or-absent",
+      handler: { file: "src/handlers.ts", name: "mutate" },
+    }),
+    mroute({
+      method: "POST", path: "/err", errorShape: "error",
+      input: { body: obj({ name: str }) },
+      handler: { file: "src/handlers.ts", name: "errRoute" },
+    }),
+    mroute({
+      method: "POST", path: "/err-csrf", auth: "session", errorShape: "error",
+      handler: { file: "src/handlers.ts", name: "mutate" },
+    }),
+    mroute({
+      method: "GET", path: "/err-auth", auth: "session", errorShape: "error",
+      handler: { file: "src/handlers.ts", name: "plain" },
+    }),
+  ],
+};
+
+type Worker = { fetch(req: Request, env: unknown, ctx?: unknown): Promise<Response> };
+
+const transpile = (source: string) =>
+  ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+async function materialize(manifest: Manifest): Promise<Worker> {
+  const emitted = emitWorker(manifest);
+  const dir = await mkdtemp(join(tmpdir(), "edgecap-expressiveness-"));
+  await mkdir(join(dir, ".edge"), { recursive: true });
+  await mkdir(join(dir, "src"), { recursive: true });
+  await writeFile(join(dir, "package.json"), JSON.stringify({ type: "module" }));
+  await writeFile(join(dir, "src/handlers.js"), HANDLERS);
+  await writeFile(join(dir, ".edge/validators.js"), transpile(emitted.validators));
+  await writeFile(join(dir, ".edge/worker.js"), transpile(emitted.code));
+  const mod = (await import(pathToFileURL(join(dir, ".edge/worker.js")).href)) as {
+    default: Worker;
+  };
+  return mod.default;
+}
+
+const COOKIE_VALUE = "test-session-value-0001";
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+const env = {
+  EDGECAP_AUTH: {
+    resolve: async (hash: string) =>
+      hash === sha(COOKIE_VALUE) ? { id: "owner-1", role: "owner" } : null,
+  },
+};
+const req = (path: string, init: RequestInit = {}) =>
+  new Request(`https://shop.example${path}`, init);
+const jsonPost = (body: unknown, headers: Record<string, string> = {}): RequestInit => ({
+  method: "POST",
+  headers: { "content-type": "application/json", ...headers },
+  body: JSON.stringify(body),
+});
+const cookie = { cookie: `edgecap_session=${COOKIE_VALUE}` };
+
+describe("contract runtime: status / errorShape / csrf / fail", () => {
+  const budget = { internal: 1, external: 0, maxBytes: 1024 } as const;
+  const base = {
+    method: "POST", path: "/x", auth: "public", cache: "none", budget,
+    input: {}, output: s.obj({ ok: s.bool() }), handler: () => ({ ok: true }),
+  } as const;
+
+  it("defaults are absent fields, declared fields are carried frozen", () => {
+    const plain = route({ ...base });
+    expect(plain).not.toHaveProperty("status");
+    expect(plain).not.toHaveProperty("errorShape");
+    expect(plain).not.toHaveProperty("csrf");
+    const created = route({ ...base, status: 201, errorShape: "error", csrf: "same-origin-or-absent" });
+    expect(created.status).toBe(201);
+    expect(created.errorShape).toBe("error");
+    expect(created.csrf).toBe("same-origin-or-absent");
+    const app = defineApp({ routes: [created], errorShape: "error", csrf: "same-origin-or-absent" });
+    expect(app.errorShape).toBe("error");
+    expect(app.csrf).toBe("same-origin-or-absent");
+    expect(defineApp({ routes: [plain] })).not.toHaveProperty("errorShape");
+  });
+
+  it("rejects invalid status, 204 with body schema, bad shape/policy (casts included)", () => {
+    // @ts-expect-error 301 redirect is not an expressible success status.
+    expect(() => route({ ...base, status: 301 })).toThrow(RangeError);
+    expect(() =>
+      route({
+        ...base, method: "DELETE", status: 204,
+        output: s.obj({ ok: s.bool() }), handler: () => undefined,
+      }),
+    ).toThrow(TypeError);
+    expect(
+      route({ ...base, method: "DELETE", status: 204, output: s.obj({}), handler: () => undefined }).status,
+    ).toBe(204);
+    // @ts-expect-error unknown error shape.
+    expect(() => route({ ...base, errorShape: "envelope" })).toThrow(TypeError);
+    // @ts-expect-error unknown csrf policy.
+    expect(() => route({ ...base, csrf: "off" })).toThrow(TypeError);
+    // @ts-expect-error unknown app error shape.
+    expect(() => defineApp({ routes: [route({ ...base })], errorShape: "envelope" })).toThrow(TypeError);
+    // @ts-expect-error unknown app csrf policy.
+    expect(() => defineApp({ routes: [route({ ...base })], csrf: "off" })).toThrow(TypeError);
+  });
+
+  it("fail() carries 413/415 and the audited standard set, nothing else", () => {
+    expect(fail(413, "media_too_large").body.title).toBe("Content Too Large");
+    expect(fail(415, "media_unsupported").body.title).toBe("Unsupported Media Type");
+    for (const status of [405, 406, 408, 410, 412, 428, 431, 502, 504] as const) {
+      expect(fail(status, "some_code").status).toBe(status);
+      expect(fail(status, "some_code").body.title.length).toBeGreaterThan(0);
+    }
+    // @ts-expect-error teapot stays inexpressible.
+    expect(() => fail(418, "teapot")).toThrow(RangeError);
+    // @ts-expect-error redirect is not a failure status.
+    expect(() => fail(302, "elsewhere")).toThrow(RangeError);
+  });
+});
+
+describe("extractor: expressiveness fields + back-compat manifest bytes", () => {
+  const header = `import { defineApp, route, s } from "@edgecap/contract";\n`;
+  const handler = `export function handler() { return { ok: true }; }\n`;
+  const routeSrc = (extra: string, output = "s.obj({ ok: s.bool() })") =>
+    `route({ method: "POST", path: "/items", auth: "public", cache: "none",
+       budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+       output: ${output}, ${extra} handler })`;
+  const extract = (body: string) =>
+    extractManifest({ entry: "src/app.ts", files: { "src/app.ts": header + handler + body } });
+
+  it("default app manifest carries none of the new fields", () => {
+    const result = extract(`export default defineApp({ routes: [${routeSrc("")}] });`);
+    expect(result.ok).toBe(true);
+    expect(result.manifest).not.toHaveProperty("errorShape");
+    expect(result.manifest!.routes[0]).not.toHaveProperty("status");
+    expect(result.manifest!.routes[0]).not.toHaveProperty("errorShape");
+    expect(result.manifest!.routes[0]).not.toHaveProperty("csrf");
+    expect(result.manifestJson).not.toContain("errorShape");
+    expect(result.manifestJson).not.toContain("csrf");
+    expect(result.manifestJson).not.toContain('"status"');
+  });
+
+  it("app defaults resolve into routes; route overrides win", () => {
+    const result = extract(`
+      export default defineApp({
+        errorShape: "error", csrf: "same-origin-or-absent",
+        routes: [
+          ${routeSrc("status: 201,")},
+          route({ method: "DELETE", path: "/items/:id", auth: "session", cache: "none",
+            budget: { internal: 1, external: 0, maxBytes: 1024 },
+            input: { params: s.obj({ id: s.str({ max: 64 }) }) },
+            output: s.obj({}), status: 204, errorShape: "problem", csrf: "strict",
+            handler }),
+        ],
+      });`);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.manifest!.errorShape).toBe("error");
+    const created = result.manifest!.routes.find((r) => r.method === "POST")!;
+    const deleted = result.manifest!.routes.find((r) => r.method === "DELETE")!;
+    expect(deleted).toMatchObject({ status: 204, errorShape: "problem", csrf: "strict" });
+    expect(created!.status).toBe(201);
+    // Inherited app shape/policy: shape omitted (app-level carries it),
+    // relaxed csrf materialized on the route.
+    expect(created).not.toHaveProperty("errorShape");
+    expect(created!.csrf).toBe("same-origin-or-absent");
+  });
+
+  it("rejects invalid status / 204 body / shape / policy / unknown fields", () => {
+    const cases: [string, string][] = [
+      [`export default defineApp({ routes: [${routeSrc("status: 301,")}] });`, "EC007"],
+      [`export default defineApp({ routes: [${routeSrc("status: 204,")}] });`, "EC007"],
+      [`export default defineApp({ routes: [${routeSrc('errorShape: "envelope",')}] });`, "EC007"],
+      [`export default defineApp({ routes: [${routeSrc('csrf: "off",')}] });`, "EC007"],
+      [`export default defineApp({ routes: [${routeSrc("stats: 201,")}] });`, "EC007"],
+      [`export default defineApp({ errorShape: "envelope", routes: [${routeSrc("")}] });`, "EC007"],
+      [`export default defineApp({ csrf: "off", routes: [${routeSrc("")}] });`, "EC007"],
+      [`export default defineApp({ routes: [${routeSrc("")}], tenant: "x" });`, "EC003"],
+    ];
+    for (const [body, code] of cases) {
+      const result = extract(body);
+      expect(result.ok).toBe(false);
+      expect(result.diagnostics.map((d) => d.code)).toContain(code);
+    }
+  });
+
+  it("shuffled routes with new fields: byte-identical manifest and emission", () => {
+    const a = extract(`
+      export default defineApp({ errorShape: "error", routes: [
+        ${routeSrc("status: 201,")},
+        route({ method: "GET", path: "/plain", auth: "public", cache: "none",
+          budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+          output: s.obj({ ok: s.bool() }), handler }),
+      ] });`);
+    const b = extract(`
+      export default defineApp({ routes: [
+        route({ handler, output: s.obj({ ok: s.bool() }), input: {},
+          budget: { maxBytes: 1024, external: 0, internal: 1 }, cache: "none",
+          auth: "public", path: "/plain", method: "GET" }),
+        ${routeSrc("status: 201,")},
+      ], errorShape: "error" });`);
+    expect(a.ok && b.ok).toBe(true);
+    expect(b.manifestJson).toBe(a.manifestJson);
+    expect(b.sha256).toBe(a.sha256);
+    const shuffled: Manifest = { ...MANIFEST, routes: [...MANIFEST.routes].reverse() };
+    const first = emitWorker(MANIFEST);
+    const second = emitWorker(shuffled);
+    expect(second.code).toBe(first.code);
+    expect(second.client).toBe(first.client);
+    expect(second.validators).toBe(first.validators);
+    expect(second.sha256).toBe(first.sha256);
+  });
+
+  it("forged manifest fields fail closed in emitter and client", () => {
+    const forged = (patch: Partial<ManifestRoute>): Manifest => ({
+      version: 1,
+      routes: [mroute({ method: "GET", path: "/x", handler: { file: "src/h.ts", name: "h" }, ...patch })],
+    });
+    expect(() => emitWorker(forged({ status: 301 as never }))).toThrow(/status/);
+    expect(() => emitWorker(forged({ status: 204 }))).toThrow(/204/);
+    expect(() => emitWorker(forged({ errorShape: "envelope" as never }))).toThrow(/errorShape/);
+    expect(() => emitWorker(forged({ csrf: "off" as never }))).toThrow(/csrf/);
+    expect(() => emitClient(forged({ status: 418 as never }))).toThrow(/status/);
+    expect(() =>
+      emitWorker({ version: 1, errorShape: "envelope" as never, routes: MANIFEST.routes }),
+    ).toThrow(/errorShape/);
+  });
+});
+
+describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () => {
+  it("201/202/204/default-200 success; 204 has no body and enforces empty result", async () => {
+    const worker = await materialize(MANIFEST);
+    const created = await worker.fetch(req("/items", jsonPost({ name: "kopi" })), env);
+    expect(created.status).toBe(201);
+    await expect(created.json()).resolves.toEqual({ id: "1", name: "kopi" });
+
+    const queued = await worker.fetch(req("/jobs", { method: "POST" }), env);
+    expect(queued.status).toBe(202);
+    await expect(queued.json()).resolves.toEqual({ queued: true });
+
+    const plain = await worker.fetch(req("/plain"), env);
+    expect(plain.status).toBe(200);
+
+    const bearer = { authorization: `Bearer ${COOKIE_VALUE}` };
+    const deleted = await worker.fetch(
+      req("/items/9", { method: "DELETE", headers: bearer }), env);
+    expect(deleted.status).toBe(204);
+    expect(await deleted.text()).toBe("");
+    expect(deleted.headers.get("content-type")).toBeNull();
+    const emptyObj = await worker.fetch(
+      req("/items/empty", { method: "DELETE", headers: bearer }), env);
+    expect(emptyObj.status).toBe(204);
+    expect(await emptyObj.text()).toBe("");
+    // Handler returning a body on a 204 route is a server bug: 500, no leak.
+    const bodyOn204 = await worker.fetch(
+      req("/items/body", { method: "DELETE", headers: bearer }), env);
+    expect(bodyOn204.status).toBe(500);
+    expect(await bodyOn204.text()).not.toContain("ok");
+    const missing = await worker.fetch(
+      req("/items/missing", { method: "DELETE", headers: bearer }), env);
+    expect(missing.status).toBe(404);
+  });
+
+  it("default envelope stays RFC 9457 problem+json incl. fail 413/415 and 500 no-leak", async () => {
+    const worker = await materialize(MANIFEST);
+    const tooBig = await worker.fetch(req("/items", jsonPost({ name: "too-big" })), env);
+    expect(tooBig.status).toBe(413);
+    expect(tooBig.headers.get("content-type")).toContain("application/problem+json");
+    await expect(tooBig.json()).resolves.toMatchObject({
+      type: "about:blank", title: "Content Too Large", status: 413,
+      code: "media_too_large", detail: "over the cap",
+    });
+    const badType = await worker.fetch(req("/items", jsonPost({ name: "bad-type" })), env);
+    expect(badType.status).toBe(415);
+    await expect(badType.json()).resolves.toMatchObject({
+      title: "Unsupported Media Type", code: "media_unsupported",
+    });
+    const invalid = await worker.fetch(req("/items", jsonPost({ name: 42 })), env);
+    expect(invalid.status).toBe(422);
+    const invalidBody = (await invalid.json()) as Record<string, unknown>;
+    expect(invalidBody).toMatchObject({ code: "validation_failed", status: 422 });
+    expect(Array.isArray(invalidBody["diagnostics"])).toBe(true);
+    const method = await worker.fetch(req("/items", jsonPost({ name: "method" })), env);
+    expect(method.status).toBe(405);
+    expect(method.headers.get("allow")).toContain("POST");
+    expect(method.headers.get("allow")).toContain("OPTIONS");
+    const boom = await worker.fetch(req("/items", jsonPost({ name: "boom" })), env);
+    expect(boom.status).toBe(500);
+    expect(await boom.text()).not.toContain("hunter2");
+    const notFound = await worker.fetch(req("/nope"), env);
+    expect(notFound.status).toBe(404);
+    expect(notFound.headers.get("content-type")).toContain("application/problem+json");
+  });
+
+  it("errorShape error: handler fail, validation, auth, CSRF, 500 all use {error}", async () => {
+    const worker = await materialize(MANIFEST);
+    const failRes = await worker.fetch(req("/err", jsonPost({ name: "invalid" })), env);
+    expect(failRes.status).toBe(422);
+    expect(failRes.headers.get("content-type")).toContain("application/json");
+    expect(failRes.headers.get("content-type")).not.toContain("problem");
+    const failBody = (await failRes.json()) as Record<string, unknown>;
+    expect(failBody).toEqual({ error: "invalid_item", detail: "name rejected" });
+
+    const invalid = await worker.fetch(req("/err", jsonPost({ name: 42 })), env);
+    expect(invalid.status).toBe(422);
+    const invalidBody = (await invalid.json()) as Record<string, unknown>;
+    expect(invalidBody["error"]).toBe("validation_failed");
+    expect(Array.isArray(invalidBody["diagnostics"])).toBe(true);
+    expect(invalidBody).not.toHaveProperty("code");
+    expect(invalidBody).not.toHaveProperty("title");
+
+    const unauth = await worker.fetch(req("/err-auth"), env);
+    expect(unauth.status).toBe(401);
+    await expect(unauth.json()).resolves.toEqual({ error: "unauthorized" });
+
+    const csrf = await worker.fetch(
+      req("/err-csrf", { method: "POST", headers: cookie }), env);
+    expect(csrf.status).toBe(403);
+    await expect(csrf.json()).resolves.toEqual({ error: "csrf_rejected" });
+
+    const boom = await worker.fetch(req("/err", jsonPost({ name: "boom" })), env);
+    expect(boom.status).toBe(500);
+    const boomText = await boom.text();
+    expect(boomText).not.toContain("hunter2");
+    expect(JSON.parse(boomText)).toEqual({ error: "internal_error" });
+  });
+
+  it("app-level errorShape governs 404/405; route problem override wins", async () => {
+    const manifest: Manifest = {
+      version: 1,
+      errorShape: "error",
+      routes: [
+        mroute({
+          method: "POST", path: "/inherit", input: { body: obj({ name: str }) },
+          handler: { file: "src/handlers.ts", name: "errRoute" },
+        }),
+        mroute({
+          method: "POST", path: "/override", errorShape: "problem",
+          input: { body: obj({ name: str }) },
+          handler: { file: "src/handlers.ts", name: "errRoute" },
+        }),
+      ],
+    };
+    const worker = await materialize(manifest);
+    const inherit = await worker.fetch(req("/inherit", jsonPost({ name: "invalid" })), env);
+    await expect(inherit.json()).resolves.toMatchObject({ error: "invalid_item" });
+    const override = await worker.fetch(req("/override", jsonPost({ name: "invalid" })), env);
+    expect(override.headers.get("content-type")).toContain("application/problem+json");
+    await expect(override.json()).resolves.toMatchObject({ code: "invalid_item" });
+    const notFound = await worker.fetch(req("/missing"), env);
+    expect(notFound.status).toBe(404);
+    await expect(notFound.json()).resolves.toEqual({ error: "not_found" });
+    const wrongMethod = await worker.fetch(req("/inherit"), env);
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get("allow")).toContain("POST");
+    await expect(wrongMethod.json()).resolves.toEqual({ error: "method_not_allowed" });
+  });
+
+  it("CSRF strict vs same-origin-or-absent matrix (cookie mutations)", async () => {
+    const worker = await materialize(MANIFEST);
+    const cases: [string, Record<string, string>, number, number][] = [
+      // label, extra headers, strict status, relaxed status
+      ["origin same", { origin: "https://shop.example" }, 200, 200],
+      ["origin cross", { origin: "https://evil.example" }, 403, 403],
+      ["both absent", {}, 403, 200],
+      ["site same-origin", { "sec-fetch-site": "same-origin" }, 200, 200],
+      ["site same-site", { "sec-fetch-site": "same-site" }, 200, 403],
+      ["site none", { "sec-fetch-site": "none" }, 200, 200],
+      ["site cross-site", { "sec-fetch-site": "cross-site" }, 403, 403],
+      ["site garbage", { "sec-fetch-site": "banana" }, 403, 403],
+      ["origin same + site cross-site",
+        { origin: "https://shop.example", "sec-fetch-site": "cross-site" }, 200, 403],
+      ["origin cross + site same-origin",
+        { origin: "https://evil.example", "sec-fetch-site": "same-origin" }, 403, 403],
+    ];
+    for (const [label, extra, strictStatus, relaxedStatus] of cases) {
+      const headers = { ...cookie, ...extra };
+      const strict = await worker.fetch(req("/strict", { method: "POST", headers }), env);
+      expect(strict.status, `strict ${label}`).toBe(strictStatus);
+      const relaxed = await worker.fetch(req("/relaxed", { method: "POST", headers }), env);
+      expect(relaxed.status, `relaxed ${label}`).toBe(relaxedStatus);
+    }
+    // Bearer auth is not ambient: no CSRF check in either policy.
+    const bearer = { authorization: `Bearer ${COOKIE_VALUE}` };
+    expect((await worker.fetch(req("/strict", { method: "POST", headers: bearer }), env)).status)
+      .toBe(200);
+    expect((await worker.fetch(req("/relaxed", { method: "POST", headers: bearer }), env)).status)
+      .toBe(200);
+  });
+});
+
+describe("generated client: typed success + both error envelopes", () => {
+  it("204 resolves undefined, 201 resolves body, errors parse problem and error shapes", async () => {
+    const { code } = emitClient(MANIFEST);
+    expect(code).toContain("deleteItemsById");
+    expect(code).toMatch(/deleteItemsById\(input: \{ params: \{ id: string \} \}\): Promise<undefined>/);
+    expect(code).toContain("// POST /items -> 201");
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-client-"));
+    await writeFile(join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    await writeFile(join(dir, "client.js"), transpile(code));
+    const mod = (await import(pathToFileURL(join(dir, "client.js")).href)) as {
+      createClient(options: Record<string, unknown>): Record<
+        string, (input: unknown) => Promise<unknown>>;
+      EdgecapProblemError: new (...args: unknown[]) => Error & {
+        status: number; code: string; detail?: string;
+        diagnostics: unknown[];
+      };
+    };
+    const responses = [
+      new Response(JSON.stringify({ id: "1", name: "kopi" }), { status: 201 }),
+      new Response(null, { status: 204 }),
+      // Stray body on a 204 is never typed data (Response ctor
+      // refuses a 204 body, so fake the wire object directly).
+      {
+        status: 204, ok: true,
+        text: async () => JSON.stringify({ ok: true }),
+      } as Response,
+      new Response(JSON.stringify({
+        type: "about:blank", title: "Content Too Large", status: 413,
+        code: "media_too_large", detail: "over the cap",
+      }), { status: 413, headers: { "content-type": "application/problem+json" } }),
+      new Response(JSON.stringify({
+        error: "validation_failed",
+        diagnostics: [{
+          code: "EC_VAL_TYPE", route: "POST /err", path: "body.name",
+          reason: "expected string", suggestedFix: "send a string",
+        }],
+      }), { status: 422, headers: { "content-type": "application/json" } }),
+    ];
+    const client = mod.createClient({
+      baseUrl: "https://shop.example",
+      fetch: async () => responses.shift()!,
+    });
+    await expect(client["postItems"]!({ body: { name: "kopi" } }))
+      .resolves.toEqual({ id: "1", name: "kopi" });
+    await expect(client["deleteItemsById"]!({ params: { id: "9" } }))
+      .resolves.toBeUndefined();
+    await expect(client["deleteItemsById"]!({ params: { id: "9" } }))
+      .resolves.toBeUndefined();
+    const problemError = await client["postItems"]!({ body: { name: "x" } })
+      .catch((e: unknown) => e) as InstanceType<typeof mod.EdgecapProblemError>;
+    expect(problemError).toBeInstanceOf(mod.EdgecapProblemError);
+    expect(problemError.status).toBe(413);
+    expect(problemError.code).toBe("media_too_large");
+    expect(problemError.detail).toBe("over the cap");
+    const compactError = await client["postErr"]!({ body: { name: "x" } })
+      .catch((e: unknown) => e) as InstanceType<typeof mod.EdgecapProblemError>;
+    expect(compactError.status).toBe(422);
+    expect(compactError.code).toBe("validation_failed");
+    expect(compactError.diagnostics).toHaveLength(1);
+  });
+});
+
+describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
+  const check = (source: string) =>
+    checkSourceFiles({ files: [{ path: "src/app.ts", source }] });
+  const routeSrc = (extra: string, output = "s.obj({ ok: s.bool() })") => `
+    import { defineApp, route, s } from "@edgecap/contract";
+    export const app = defineApp({ routes: [
+      route({ method: "POST", path: "/items", auth: "public", cache: "none",
+        budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+        output: ${output}, ${extra} handler: () => ({ ok: true }) }),
+    ] });`;
+
+  it("valid 201/204/error-shape declarations are clean; relaxed csrf warns once", () => {
+    expect(check(routeSrc("status: 201,")).diagnostics).toEqual([]);
+    expect(check(routeSrc("status: 204,", "s.obj({})")).diagnostics).toEqual([]);
+    expect(check(routeSrc('errorShape: "error",')).diagnostics).toEqual([]);
+    expect(check(routeSrc('csrf: "strict",')).diagnostics).toEqual([]);
+    const relaxed = check(routeSrc('csrf: "same-origin-or-absent",'));
+    expect(relaxed.ok).toBe(true);
+    expect(relaxed.diagnostics).toHaveLength(1);
+    expect(relaxed.diagnostics[0]).toMatchObject({ code: "EC206", severity: "warning" });
+    expect(relaxed.diagnostics[0]!.fix).toContain("Suggested fix");
+    expect(relaxed.diagnostics[0]!.fix).toContain("strict");
+    expect(RULES.find((r) => r.code === "EC206")?.severity).toBe("warning");
+    expect(RULES.find((r) => r.code === "EC115")?.severity).toBe("error");
+  });
+
+  it("app-level relaxed csrf warns; invalid values and 204 body are EC115", () => {
+    const appRelaxed = check(`
+      import { defineApp, route, s } from "@edgecap/contract";
+      export const app = defineApp({ csrf: "same-origin-or-absent", routes: [
+        route({ method: "POST", path: "/items", auth: "session", cache: "none",
+          budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+          output: s.obj({ ok: s.bool() }), handler: () => ({ ok: true }) }),
+      ] });`);
+    expect(appRelaxed.diagnostics.map((d) => d.code)).toEqual(["EC206"]);
+
+    for (const source of [
+      routeSrc("status: 301,"),
+      routeSrc("status: 204,"),
+      routeSrc('errorShape: "envelope",'),
+      routeSrc('csrf: "off",'),
+      routeSrc("stats: 201,"),
+    ]) {
+      const result = check(source);
+      expect(result.ok).toBe(false);
+      expect(result.diagnostics.map((d) => d.code)).toContain("EC115");
+    }
+    const nonLiteral = check(routeSrc("status: SOME_STATUS,"));
+    expect(nonLiteral.diagnostics.map((d) => d.code)).toContain("EC110");
+  });
+});
+
+describe("template-umkm: declared statuses + honest media fail", () => {
+  it("inquiry/media 201, delete 204, others default 200", () => {
+    const byRoute = new Map(
+      umkmApp.routes.map((r) => [`${r.method} ${r.path}`, r.status ?? 200]),
+    );
+    expect(byRoute.get("POST /api/inquiries")).toBe(201);
+    expect(byRoute.get("POST /api/admin/media")).toBe(201);
+    expect(byRoute.get("DELETE /api/admin/products/:id")).toBe(204);
+    expect(byRoute.get("GET /api/products")).toBe(200);
+    expect(byRoute.get("PUT /api/admin/products/:id")).toBe(200);
+    const del = umkmApp.routes.find((r) => r.method === "DELETE")!;
+    expect(del.output.kind).toBe("obj");
+    expect(Object.keys(del.output.shape ?? {})).toEqual([]);
+  });
+
+  it("delete handler returns undefined; media handler fails 413/415 directly", async () => {
+    const repo = {
+      deleteOwnerProduct: async () => 1,
+      putMedia: async (input: { id: string }) => input.id,
+    } as unknown as UmkmRepository;
+    const app = createUmkmApp(repo, { now: () => 0, newId: () => "m1" });
+    const handler = (method: string, path: string) =>
+      app.routes.find((r) => r.method === method && r.path === path)?.handler as (
+        ctx: unknown,
+      ) => Promise<unknown>;
+    await expect(handler("DELETE", "/api/admin/products/:id")({
+      user: { id: "owner-1", role: "owner" },
+      input: { params: { id: "p1" }, query: {}, body: undefined },
+    })).resolves.toBeUndefined();
+
+    const upload = handler("POST", "/api/admin/media");
+    const ctxFor = (bytes: Uint8Array, type: string) => ({
+      user: { id: "owner-1", role: "owner" },
+      input: {
+        params: {}, query: {},
+        body: { file: { name: "x.png", type, size: bytes.length, bytes } },
+      },
+    });
+    // Oversize decoded bytes: true 413, not collapsed to 422.
+    await expect(upload(ctxFor(new Uint8Array(262_145), "image/png")))
+      .resolves.toMatchObject({ status: 413, body: { code: "media_too_large" } });
+    // PNG magic but truncated header: true 415.
+    const truncatedPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    await expect(upload(ctxFor(truncatedPng, "image/png")))
+      .resolves.toMatchObject({ status: 415 });
+  });
+});

@@ -60,6 +60,12 @@ export interface ManifestSchema {
 }
 
 export type ManifestAuth = "public" | "session" | { role: string };
+/** Declared route success status; omitted in the manifest means 200. */
+export type ManifestSuccessStatus = 200 | 201 | 202 | 204;
+/** Error envelope; omitted means RFC 9457 "problem". */
+export type ManifestErrorShape = "problem" | "error";
+/** Cookie-mutation CSRF policy; omitted means "strict". */
+export type ManifestCsrfPolicy = "strict" | "same-origin-or-absent";
 export type ManifestCache =
   | "none"
   | { browser: number; swr?: number; edgeApi?: boolean };
@@ -71,6 +77,19 @@ export interface ManifestRoute {
   auth: ManifestAuth;
   cache: ManifestCache;
   budget: { internal: number; external: number; maxBytes: number };
+  /** Present only when non-200, so default manifests stay byte-identical. */
+  status?: ManifestSuccessStatus;
+  /**
+   * Effective error shape when it differs from the app-level shape
+   * (or from "problem" when the app declares none). Omitted = inherit.
+   */
+  errorShape?: ManifestErrorShape;
+  /**
+   * Effective CSRF policy when relaxed, or explicit "strict" when the
+   * app default is relaxed and this route overrides back. Omitted =
+   * strict.
+   */
+  csrf?: ManifestCsrfPolicy;
   input: { params?: ManifestSchema; query?: ManifestSchema; body?: ManifestSchema };
   output: ManifestSchema;
   handler: { file: string; name: string | null };
@@ -79,6 +98,13 @@ export interface ManifestRoute {
 export interface Manifest {
   version: 1;
   routes: ManifestRoute[];
+  /**
+   * App-level error shape, present only when `defineApp` declared
+   * `errorShape: "error"`. Governs dispatch-level errors with no
+   * matched route (404/405/invalid path) and is the route default.
+   * Omitted = "problem" everywhere unless a route overrides.
+   */
+  errorShape?: ManifestErrorShape;
 }
 
 export interface ExtractInput {
@@ -918,7 +944,7 @@ class Extractor {
   ): { route: ManifestRoute; node: ts.Node; file: string } | Fail {
     if (call.arguments.length !== 1) {
       return this.diag("EC007", file, call, "route(...) expects exactly one config object",
-        "call route({ method, path, auth, cache, budget, input, output, handler })");
+        "call route({ method, path, auth, cache, budget, input, output, handler, status?, errorShape?, csrf? })");
     }
     const configDeref = this.deref(call.arguments[0]!, file, stack);
     if (configDeref === FAIL) return FAIL;
@@ -931,11 +957,12 @@ class Extractor {
     const props = this.objectProps(configDeref.expr, at);
     if (props === FAIL) return FAIL;
     const required = ["method", "path", "auth", "cache", "budget", "input", "output", "handler"];
+    const optional = ["status", "errorShape", "csrf"];
     for (const key of props.keys()) {
-      if (!required.includes(key)) {
+      if (!required.includes(key) && !optional.includes(key)) {
         return this.diag("EC007", at, configDeref.expr,
           `unknown route config field "${key}"`,
-          `route fields are exactly: ${required.join(", ")}`);
+          `route fields are: ${required.join(", ")} (required) and ${optional.join(", ")} (optional)`);
       }
     }
     for (const key of required) {
@@ -1076,8 +1103,56 @@ class Extractor {
     const handler = this.resolveHandler(field("handler"), at, stack);
     if (handler === FAIL) return FAIL;
 
+    // Expressiveness fields: declared values only here; extract()
+    // resolves app defaults into the effective manifest fields.
+    let status: ManifestSuccessStatus | undefined;
+    if (props.has("status")) {
+      const raw = this.evalStatic(field("status"), at, stack);
+      if (raw === FAIL) return FAIL;
+      if (raw !== 200 && raw !== 201 && raw !== 202 && raw !== 204) {
+        return this.diag("EC007", at, field("status"),
+          `route status must be one of 200, 201, 202, 204 (redirects are not expressible yet), got ${JSON.stringify(raw)}`,
+          "declare status: 201 for creates, 202 for accepted work, 204 for no-content, or omit it for 200");
+      }
+      status = raw;
+      if (status === 204 &&
+          (output.kind !== "obj" || output.shape === undefined ||
+           Object.keys(output.shape).length !== 0)) {
+        return this.diag("EC007", at, field("output"),
+          "route status 204 (No Content) requires output: s.obj({}); a 204 response has no body to describe",
+          "set output: s.obj({}) and return undefined from the handler, or declare a body-carrying status");
+      }
+    }
+    let errorShape: ManifestErrorShape | undefined;
+    if (props.has("errorShape")) {
+      const raw = this.evalStatic(field("errorShape"), at, stack);
+      if (raw === FAIL) return FAIL;
+      if (raw !== "problem" && raw !== "error") {
+        return this.diag("EC007", at, field("errorShape"),
+          `route errorShape must be "problem" (RFC 9457) or "error" ({ error: code }), got ${JSON.stringify(raw)}`,
+          "use errorShape: \"error\" only for APIs whose clients branch on an error field; omit for problem+json");
+      }
+      errorShape = raw;
+    }
+    let csrf: ManifestCsrfPolicy | undefined;
+    if (props.has("csrf")) {
+      const raw = this.evalStatic(field("csrf"), at, stack);
+      if (raw === FAIL) return FAIL;
+      if (raw !== "strict" && raw !== "same-origin-or-absent") {
+        return this.diag("EC007", at, field("csrf"),
+          `route csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(raw)}`,
+          "omit csrf for the strict default; relax only with the documented absent-header risk");
+      }
+      csrf = raw;
+    }
+
     return {
-      route: { method, path, params, auth, cache, budget, input, output, handler },
+      route: {
+        method, path, params, auth, cache, budget, input, output, handler,
+        ...(status === undefined || status === 200 ? {} : { status }),
+        ...(errorShape === undefined ? {} : { errorShape }),
+        ...(csrf === undefined ? {} : { csrf }),
+      },
       node: call,
       file,
     };
@@ -1367,11 +1442,36 @@ class Extractor {
     const configProps = this.objectProps(configDeref.expr, configDeref.file);
     if (configProps === FAIL) return this.finish(null);
     for (const key of configProps.keys()) {
-      if (key !== "routes") {
+      if (!["routes", "errorShape", "csrf"].includes(key)) {
         this.diag("EC003", configDeref.file, configDeref.expr,
-          `unknown defineApp field "${key}"`, "defineApp accepts exactly { routes }");
+          `unknown defineApp field "${key}"`,
+          "defineApp accepts { routes, errorShape?, csrf? }");
         return this.finish(null);
       }
+    }
+    let appErrorShape: ManifestErrorShape | undefined;
+    if (configProps.has("errorShape")) {
+      const raw = this.evalStatic(configProps.get("errorShape")!, configDeref.file, stack);
+      if (raw === FAIL) return this.finish(null);
+      if (raw !== "problem" && raw !== "error") {
+        this.diag("EC007", configDeref.file, configProps.get("errorShape")!,
+          `defineApp errorShape must be "problem" (RFC 9457) or "error" ({ error: code }), got ${JSON.stringify(raw)}`,
+          "omit errorShape for problem+json, or set \"error\" for the compact envelope");
+        return this.finish(null);
+      }
+      appErrorShape = raw;
+    }
+    let appCsrf: ManifestCsrfPolicy | undefined;
+    if (configProps.has("csrf")) {
+      const raw = this.evalStatic(configProps.get("csrf")!, configDeref.file, stack);
+      if (raw === FAIL) return this.finish(null);
+      if (raw !== "strict" && raw !== "same-origin-or-absent") {
+        this.diag("EC007", configDeref.file, configProps.get("csrf")!,
+          `defineApp csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(raw)}`,
+          "omit csrf for the strict default; relax only with the documented absent-header risk");
+        return this.finish(null);
+      }
+      appCsrf = raw;
     }
     const routesNode = configProps.get("routes");
     if (!routesNode) {
@@ -1428,10 +1528,28 @@ class Extractor {
     }
     if (this.diagnostics.length > 0) return this.finish(null);
 
+    // Resolve app defaults into effective per-route fields, omitting
+    // defaults so a manifest that declares none of the new fields is
+    // byte-identical to the pre-expressiveness manifest.
+    for (const { route } of parsed) {
+      const effectiveShape = route.errorShape ?? appErrorShape ?? "problem";
+      if (effectiveShape === (appErrorShape ?? "problem")) delete route.errorShape;
+      else route.errorShape = effectiveShape;
+      const effectiveCsrf = route.csrf ?? appCsrf ?? "strict";
+      if (effectiveCsrf === "strict" && appCsrf !== "same-origin-or-absent") {
+        delete route.csrf;
+      } else {
+        route.csrf = effectiveCsrf;
+      }
+    }
     const routes = parsed.map((p) => p.route).sort((a, b) =>
       a.path < b.path ? -1 : a.path > b.path ? 1
         : a.method < b.method ? -1 : a.method > b.method ? 1 : 0);
-    return this.finish({ version: 1, routes });
+    return this.finish({
+      version: 1,
+      routes,
+      ...(appErrorShape === "error" ? { errorShape: "error" as const } : {}),
+    });
   }
 
   private finish(manifest: Manifest | null): ExtractResult {

@@ -12,8 +12,11 @@
  *
  * Cache discipline: only public GET catalog routes carry a browser
  * cache policy; every authenticated or mutating route is cache:"none"
- * (enforced by the contract types, checker EC101). Password login is
- * not a route here and stays OFF by default (login.ts).
+ * (enforced by the contract types, checker EC101). Success statuses
+ * are declared where they differ from 200: inquiry/media creation is
+ * 201, product deletion is 204 with no body. Error shape and CSRF
+ * keep the safe defaults (RFC 9457 problem, strict). Password login
+ * is not a route here and stays OFF by default (login.ts).
  */
 import { defineApp, route, s } from "../../contract/src/index.js";
 import {
@@ -91,6 +94,7 @@ export const umkmApp = defineApp({
         }),
       },
       output: s.obj({ ok: s.bool() }),
+      status: 201,
       handler: createInquiry,
     }),
     route({
@@ -121,7 +125,8 @@ export const umkmApp = defineApp({
       cache: "none",
       budget: { internal: 60, external: 0, maxBytes: 16_384 },
       input: { params: s.obj({ id: s.str({ max: 64, min: 1 }) }) },
-      output: s.obj({ ok: s.bool() }),
+      output: s.obj({}),
+      status: 204,
       handler: deleteProduct,
     }),
     route({
@@ -139,6 +144,7 @@ export const umkmApp = defineApp({
         }),
       },
       output: s.obj({ mediaId: s.str({ max: 64 }), mime: s.enum(["image/jpeg", "image/png", "image/webp"]) }),
+      status: 201,
       handler: uploadMedia,
     }),
   ],

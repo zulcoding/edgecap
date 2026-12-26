@@ -239,7 +239,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ name: " Budi ", contact: "0812", message: " halo " }),
       });
-      expect(inquiry.status).toBe(200);
+      expect(inquiry.status).toBe(201);
       const honeypot = await dev.fetch("/api/inquiries", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -247,7 +247,8 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
           name: "Bot", contact: "bot", message: "spam", website: "https://spam.example",
         }),
       });
-      expect(honeypot.status).toBe(200);
+      // Honeypot fake-success keeps the declared 201: no oracle.
+      expect(honeypot.status).toBe(201);
       const inquiries = await dev.db
         .prepare("SELECT name, contact, message FROM inquiries")
         .all<{ name: string; contact: string; message: string }>();
@@ -311,7 +312,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       const upload = await dev.fetch("/api/admin/media", {
         method: "POST", headers: bearer(OWNER_TOKEN), body: mediaBody,
       });
-      expect(upload.status).toBe(200);
+      expect(upload.status).toBe(201);
       const uploadBody = (await upload.json()) as { mediaId: string; mime: string };
       expect(uploadBody.mime).toBe("image/png");
       const storedMedia = await dev.db
@@ -365,13 +366,16 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
         .first<{ n: number }>();
       expect(mediaCount?.n).toBe(1);
 
-      // --- DELETE owner: other owner's 404, own 200, repeat 404 ---
+      // --- DELETE owner: other owner's 404, own 204, repeat 404 ---
       expect((await dev.fetch("/api/admin/products/prod-2", {
         method: "DELETE", headers: bearer(OWNER_TOKEN),
       })).status).toBe(404);
-      expect((await dev.fetch("/api/admin/products/prod-1", {
+      const deleted = await dev.fetch("/api/admin/products/prod-1", {
         method: "DELETE", headers: bearer(OWNER_TOKEN),
-      })).status).toBe(200);
+      });
+      expect(deleted.status).toBe(204);
+      expect(await deleted.text()).toBe("");
+      expect(deleted.headers.get("content-type")).toBeNull();
       expect((await dev.fetch("/api/products/kopi-arabika")).status).toBe(404);
       expect((await dev.fetch("/api/admin/products/prod-1", {
         method: "DELETE", headers: bearer(OWNER_TOKEN),

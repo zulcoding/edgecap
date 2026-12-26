@@ -15,6 +15,8 @@ checker never reads files, executes config/SQL, or calls Cloudflare.
 | EC113 | error | Paid-plan configuration refused: paid account plan, or `limits.cpu_ms` above the Free 10ms. edgecap targets $0 Free only and never suggests an upgrade. |
 
 | EC114 | warning | Snapshot incomplete (unknown plan, or creating a D1 without known account total): Free qualification is UNVERIFIED, never presumed. |
+| EC115 | error | Invalid contract expressiveness declaration: route `status` outside 200/201/202/204, 204 with a body output schema (must be inline `s.obj({})`), unknown `errorShape`/`csrf` value, or an unknown route/`defineApp` field (a typo that would silently drop policy). Non-literal values are EC110 in safe mode. |
+| EC206 | warning | Relaxed CSRF declared (`csrf: "same-origin-or-absent"` on a route or app): cookie mutations with absent `Origin` and absent `Sec-Fetch-Site` are allowed, so a forged cross-site form post is indistinguishable from a non-browser client. Cross-site `Origin`/`Sec-Fetch-Site` is still rejected. The diagnostic carries a suggested fix (prefer strict). |
 
 `run_worker_first` modeling is a supported subset: exact paths or one trailing `/*` prefix, max 100 patterns. Other Cloudflare glob syntax (e.g. `/api*`, negative patterns) fails closed with EC108. A bare exact route `/api` needs an exact pattern; `/api/*` does not cover it.
 
@@ -26,7 +28,9 @@ dynamic import/eval, unsupplied transitive imports, unapproved packages,
 raw env/cache/Response/fetch bypass in edgecap handlers, non-literal
 route policy), EC111 body >64KiB / upload >256KiB aggregate wire >1MiB caps (a bounded `s.file` route may declare a wire budget up to the base64 ceiling of its file maxima + 4096-byte envelope per file, and no more); warnings EC201
 public GET no cache, EC202 external fetch unproven vs 50 subrequests,
-EC203 KV write vs 1,000/day, EC204 declared budget over Free limits.
+EC203 KV write vs 1,000/day, EC204 declared budget over Free limits,
+EC206 relaxed CSRF policy; EC115 invalid status/errorShape/csrf or
+204-with-body declarations.
 Diagnostics carry file:line:column + concrete fix. Static AST cannot
 prove arbitrary TypeScript safe, so safe mode fails closed on unproven
 constructs; Hono/raw fixtures catch the same quota traps standalone.

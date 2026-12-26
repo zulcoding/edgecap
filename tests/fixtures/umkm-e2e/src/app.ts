@@ -84,6 +84,7 @@ export default defineApp({
         }),
       },
       output: s.obj({ ok: s.bool() }),
+      status: 201,
       handler: createInquiry,
     }),
     route({

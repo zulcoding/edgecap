@@ -1,14 +1,27 @@
 /**
- * RFC 9457 problem descriptor returned by route handlers via `fail(...)`.
- * The generated Worker serializes this as `application/problem+json` with
- * `Cache-Control: no-store`; the contract itself performs no I/O.
- * Descriptors are branded so forged structural problem objects are not
- * accepted where a `FailResult` is expected.
+ * Typed failure descriptor returned by route handlers via `fail(...)`.
+ * The generated Worker serializes this as RFC 9457
+ * `application/problem+json` by default, or as `{ error: code, ... }`
+ * when the app/route declares `errorShape: "error"` (see route.ts);
+ * either way `Cache-Control: no-store` and the contract itself
+ * performs no I/O. Descriptors are branded so forged structural
+ * problem objects are not accepted where a `FailResult` is expected.
  */
 
 const failBrand: unique symbol = Symbol("edgecap.fail");
 
-export type ProblemStatus = 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 503;
+/**
+ * Handler failure statuses. Deliberately an allowlist, not `number`:
+ * every entry has a generated title and a coherent API meaning.
+ * 413/415 let media/body handlers report the true status instead of
+ * collapsing to 422; 405/406/408/410/412/428/431 cover the other
+ * standard client-error cases an API handler can legitimately decide,
+ * and 502/504 cover upstream failures. Teapot-style or redirect
+ * statuses stay inexpressible.
+ */
+export type ProblemStatus =
+  | 400 | 401 | 403 | 404 | 405 | 406 | 408 | 409 | 410 | 412
+  | 413 | 415 | 422 | 428 | 429 | 431 | 500 | 502 | 503 | 504;
 
 export interface ProblemBody<Status extends ProblemStatus, Code extends string> {
   readonly type: "about:blank";
@@ -30,11 +43,22 @@ const TITLES: Readonly<Record<ProblemStatus, string>> = {
   401: "Unauthorized",
   403: "Forbidden",
   404: "Not Found",
+  405: "Method Not Allowed",
+  406: "Not Acceptable",
+  408: "Request Timeout",
   409: "Conflict",
+  410: "Gone",
+  412: "Precondition Failed",
+  413: "Content Too Large",
+  415: "Unsupported Media Type",
   422: "Unprocessable Content",
+  428: "Precondition Required",
   429: "Too Many Requests",
+  431: "Request Header Fields Too Large",
   500: "Internal Server Error",
+  502: "Bad Gateway",
   503: "Service Unavailable",
+  504: "Gateway Timeout",
 };
 
 /**

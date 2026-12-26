@@ -3,12 +3,13 @@
 Zero-runtime TypeScript contract, compiler, quota simulator, and local-first
 dev stack for Cloudflare Free.
 
-> **Status: pre-alpha.** The `@edgecap/contract` package implements the
-> five declarative exports (`defineApp` / `route` / `s` / `fail` / `sql`)
-> with compile-time policy checks; the remaining packages are still stubs.
-> There is no checker/compiler/dev runtime, no deploy path, and no npm
-> packages yet. Product direction is conditional on benchmark + pilot
-> gates described in `docs/PRD.md`.
+> **Status: pre-alpha.** The contract, checker, compiler (manifest
+> extraction + deterministic Worker/validators/client emission), dev
+> preview, UMKM template, and CLI are implemented and tested locally;
+> deploy adapters are a mocked-first state machine. There is no live
+> Cloudflare deploy path qualified yet and no npm packages. Product
+> direction is conditional on benchmark + pilot gates described in
+> `docs/PRD.md`; nothing here authorizes live deploy/publish/spend.
 
 ## Why
 
@@ -18,6 +19,31 @@ unbounded request bodies, CPU overruns. edgecap aims to catch those at
 authoring time with a fail-closed checker, a zero-runtime contract, a
 deterministic compiler, and a zero-account local preview with quota
 simulation.
+
+## Contract expressiveness
+
+Defaults are the safe historical behavior; every relaxation is an
+explicit, checker-visible declaration:
+
+- `status: 201 | 202 | 204` on a route declares the success status
+  (omitted = 200). 204 requires `output: s.obj({})`, sends no body,
+  and the generated client resolves `undefined`. Redirects are not
+  expressible yet (no `Location` in the contract).
+- `errorShape: "error"` (per app in `defineApp`, overridable per
+  route) emits `{ error: code, detail?, diagnostics? }` as JSON for
+  handler `fail()`, validation, auth, and CSRF errors alike. The
+  default remains RFC 9457 `application/problem+json`. The generated
+  client's `EdgecapProblemError` parses both envelopes.
+- `csrf: "same-origin-or-absent"` (per app/route) relaxes the strict
+  cookie-mutation CSRF default: an absent `Origin` is allowed only
+  when `Sec-Fetch-Site` is absent/`same-origin`/`none`; cross-site
+  `Origin`/`Sec-Fetch-Site` is still rejected. With both headers
+  absent a forged cross-site form post is indistinguishable from a
+  non-browser client — that is the documented trade-off, and the
+  checker warns (EC206) wherever the relaxed policy is declared.
+- `fail()` accepts an audited status allowlist including 413/415
+  (plus 405/406/408/410/412/428/431/502/504), so media handlers
+  report the true status instead of collapsing to 422.
 
 ## Layout
 

@@ -193,3 +193,79 @@ type _Routes = Expect<Equal<(typeof app.routes)[number]["path"], "/health">>;
 defineApp({});
 // @ts-expect-error routes must be route(...) descriptors.
 defineApp({ routes: [{ method: "GET", path: "/x" }] });
+
+// --- expressiveness: status / errorShape / csrf / fail statuses ---
+route({
+  method: "POST",
+  path: "/created",
+  auth: "public",
+  cache: "none",
+  budget,
+  input: {},
+  output,
+  status: 201,
+  errorShape: "error",
+  csrf: "same-origin-or-absent",
+  handler,
+});
+route({
+  method: "DELETE",
+  path: "/gone",
+  auth: "session",
+  cache: "none",
+  budget,
+  input: {},
+  output: s.obj({}),
+  status: 204,
+  // 204 handler may return undefined (no body) or fail(...).
+  handler: () => undefined,
+});
+route({
+  method: "POST",
+  path: "/bad-status",
+  auth: "public",
+  cache: "none",
+  budget,
+  input: {},
+  output,
+  // @ts-expect-error redirect status is not expressible (no Location).
+  status: 301,
+  handler,
+});
+route({
+  method: "POST",
+  path: "/bad-shape",
+  auth: "public",
+  cache: "none",
+  budget,
+  input: {},
+  output,
+  // @ts-expect-error unknown error envelope.
+  errorShape: "envelope",
+  handler,
+});
+route({
+  method: "POST",
+  path: "/bad-csrf",
+  auth: "session",
+  cache: "none",
+  budget,
+  input: {},
+  output,
+  // @ts-expect-error CSRF cannot be switched off.
+  csrf: "off",
+  handler,
+});
+defineApp({
+  routes: [
+    route({ method: "GET", path: "/health2", auth: "public", cache: "none", budget, input: {}, output, handler }),
+  ],
+  errorShape: "error",
+  csrf: "strict",
+});
+// fail() audited statuses typecheck; others do not.
+fail(413, "media_too_large");
+fail(415, "media_unsupported");
+fail(410, "gone");
+// @ts-expect-error teapot is not a fail status.
+fail(418, "teapot");
