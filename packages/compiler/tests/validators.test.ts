@@ -248,6 +248,22 @@ describe("compiled validators", () => {
     expect(photo?.size).toBe(jpeg().length);
     expect([...(photo?.bytes ?? [])]).toEqual([...jpeg()]);
     expect(withPhoto({ name: "a.png", type: "image/png", data: b64(png()) }).ok).toBe(true);
+    // Near-boundary: exactly 262144 decoded bytes accepted (CPU
+    // regression guard: canonical check must stay O(1) tail, no
+    // whole-payload re-encode -- live spike 2026-12-26).
+    const maxJpeg = new Uint8Array(262144);
+    maxJpeg.set([0xff, 0xd8, 0xff]);
+    maxJpeg[262142] = 0xff; maxJpeg[262143] = 0xd9;
+    const maxVerdict = withPhoto({ name: "big.jpg", type: "image/jpeg", data: b64(maxJpeg) });
+    expect(maxVerdict.ok).toBe(true);
+    // Non-canonical padding bits rejected without re-encoding:
+    // pad=1 last char low 2 bits, pad=2 low 4 bits must be zero.
+    const canonical1 = b64(new Uint8Array([0xff, 0xd8])); // "/9g=" pad 1
+    const nonCanonical1 = canonical1.slice(0, -2) + "h=";
+    expect(withPhoto({ name: "a.jpg", type: "image/jpeg", data: nonCanonical1 }).ok).toBe(false);
+    const canonical2 = b64(new Uint8Array([0xff])); // "/w==" pad 2
+    const nonCanonical2 = canonical2.slice(0, -3) + "x==";
+    expect(withPhoto({ name: "a.jpg", type: "image/jpeg", data: nonCanonical2 }).ok).toBe(false);
 
     const cases: Array<[unknown, string]> = [
       [{ name: "a.jpg", type: "image/jpeg", data: b64(png()) }, "EC_VAL_FILE_MAGIC"],

@@ -540,17 +540,29 @@ function __edgecap_worker_jsonShapeRejected(text: string): boolean {
   let i = 0;
   const readString = (): string | null => {
     const start = i;
-    i++;
-    while (i < text.length) {
-      const ch = text[i] as string;
-      if (ch === "\\\\") { i += 2; continue; }
-      if (ch === '"') {
+    // Fast path: jump to the closing quote natively. Only strings
+    // containing escapes need the char scan, and only object KEYS
+    // need JSON.parse (duplicate detection); a 350KB base64 value
+    // string must not be copied/parsed here -- JSON.parse below
+    // validates it once. CPU: live spike 2026-12-26.
+    let end = text.indexOf('"', start + 1);
+    if (end === -1) return null;
+    if (text.slice(start + 1, end).includes("\\\\")) {
+      i = start + 1;
+      end = -1;
+      while (i < text.length) {
+        const ch = text[i] as string;
+        if (ch === "\\\\") { i += 2; continue; }
+        if (ch === '"') { end = i; break; }
         i++;
-        try { return JSON.parse(text.slice(start, i)) as string; } catch { return null; }
       }
-      i++;
+      if (end === -1) return null;
     }
-    return null;
+    i = end + 1;
+    let j = i;
+    while (j < text.length && " \\t\\n\\r".includes(text[j] as string)) j++;
+    if (text[j] !== ":") return "";
+    try { return JSON.parse(text.slice(start, i)) as string; } catch { return null; }
   };
   while (i < text.length) {
     const ch = text[i] as string;

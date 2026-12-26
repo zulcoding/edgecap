@@ -516,6 +516,34 @@ function __edgecap_validators_has(v: Record<string, unknown>, key: string): bool
 
 function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
   if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return null;
+  // Canonical form only, checked in O(1) at the tail: with one "="
+  // the last meaningful char carries 2 unused bits, with "==" it
+  // carries 4; both must be zero or the spelling is non-canonical.
+  // (Re-encoding the whole payload to compare cost ~19ms CPU at
+  // 256KiB in the 2026-12-26 live spike -- over the 10ms Free
+  // limit by itself. Alphabet/padding shape is proven by the regex
+  // above; atob below rejects anything else.)
+  const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  if (pad > 0) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const lastValue = alphabet.indexOf(data[data.length - pad - 1] as string);
+    if (lastValue < 0 || (lastValue & (pad === 1 ? 0b11 : 0b1111)) !== 0) return null;
+  }
+  // Native decode where the runtime offers it (workerd does):
+  // strict last-chunk handling also rejects non-canonical padding
+  // bits. The regex above already rejected whitespace/alternate
+  // alphabets that fromBase64 would otherwise forgive. Fallback
+  // keeps Node/local test parity.
+  const fromBase64 = (Uint8Array as unknown as {
+    fromBase64?: (data: string, options: { alphabet: string; lastChunkHandling: string }) => Uint8Array;
+  }).fromBase64;
+  if (typeof fromBase64 === "function") {
+    try {
+      return fromBase64(data, { alphabet: "base64", lastChunkHandling: "strict" });
+    } catch {
+      return null;
+    }
+  }
   let binary: string;
   try {
     binary = atob(data);
@@ -524,14 +552,7 @@ function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
   }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  // Canonical form only: re-encoding must reproduce the input, which
-  // rejects non-zero padding bits and alternate spellings.
-  let roundTrip = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    roundTrip += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(roundTrip) === data ? bytes : null;
+  return bytes;
 }
 
 function __edgecap_validators_startsWith(bytes: Uint8Array, prefix: number[]): boolean {
