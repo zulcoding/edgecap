@@ -85,8 +85,9 @@ export interface SourceCheckInput {
 
 /** JSON body cap on Free: streaming maxBytes must stay <= 64KiB. */
 export const MAX_JSON_BODY_BYTES = 64 * 1024;
-/** Upload cap v1: file schema max must stay <= 512KiB (template images <=256KiB). */
-export const MAX_UPLOAD_BYTES = 512 * 1024;
+/** Upload cap: contract MAX_FILE_BYTES 256KiB; compiler total body 1MiB. */
+export const MAX_UPLOAD_BYTES = 256 * 1024;
+export const MAX_TOTAL_BODY_BYTES = 1024 * 1024;
 /**
  * Bounded JSON envelope allowance per s.file field on the wire
  * ({name,type,data} keys, name <=255 chars, type, punctuation) on top
@@ -2192,7 +2193,7 @@ function checkEdgecapRoute(
       // base64 ceiling of the declared file maxima plus a bounded
       // envelope per file — and nothing more. A non-file route, a
       // computed/oversized file max, or any excess keeps EC111.
-      const wireCap = fileSchemaWireCap(props.get("input"), mod.imports);
+      const inputProps = objectProps(props.get("input")); const wireCap = fileSchemaWireCap(inputProps?.get("body"), mod.imports);
       if (wireCap === undefined || maxBytes > wireCap) {
         out.push(diag(sf, budget.get("maxBytes") ?? node, "EC111", "error",
           wireCap === undefined
@@ -2791,7 +2792,7 @@ function checkCall(
     const max = props ? literalNumber(props.get("max")) : undefined;
     if (max !== undefined && max > MAX_UPLOAD_BYTES) {
       out.push(diag(sf, node, "EC111", "error",
-        `s.file max=${max} exceeds the ${MAX_UPLOAD_BYTES}-byte (512KiB) v1 upload cap; large blobs in D1 burn rows/storage and CPU on Free.`,
+        `s.file max=${max} exceeds the ${MAX_UPLOAD_BYTES}-byte (256KiB) upload cap; large blobs in D1 burn rows/storage and CPU on Free.`,
         `Cap uploads at <=${MAX_UPLOAD_BYTES} bytes (template images <=262144); larger files stay on the Hostinger stack until R2 is approved.`));
     }
     if (safeMode && props && max === undefined) {
@@ -2968,7 +2969,7 @@ function fileSchemaWireCap(
   };
   walk(input, 1);
   if (malformed || files === 0) return undefined;
-  return ceiling + files * MAX_FILE_WIRE_ENVELOPE_BYTES;
+  return Math.min(ceiling + files * MAX_FILE_WIRE_ENVELOPE_BYTES, MAX_TOTAL_BODY_BYTES);
 }
 
 /**
@@ -3376,6 +3377,20 @@ function analyzeCapabilityBindings(
     depsLocals.clear();
   }
   if (fn.body === undefined || !ts.isBlock(fn.body)) return out;
+  // Direct ctx provenance: shadow/reassignment of ctx anywhere in handler disqualifies all capability.
+  {
+    let ctxBindings = 0;
+    const walkCtx = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && bindingNames(node.name).includes(ctxName)) ctxBindings++;
+      if (node !== fn && isFunctionLikeNode(node)) for (const param of (node as ts.FunctionLikeDeclaration).parameters) if (bindingNames(param.name).includes(ctxName)) ctxBindings++;
+      if (ts.isCatchClause(node) && node.variableDeclaration && bindingNames(node.variableDeclaration.name).includes(ctxName)) ctxBindings++;
+      ts.forEachChild(node, walkCtx);
+    };
+    walkCtx(fn.body);
+    if (ctxBindings > 0 || mod.mutatedNames.has(ctxName)) {
+      out.repoMethods = undefined; out.depsMethods = undefined; out.repositoryResolvers.clear(); return out;
+    }
+  }
 
   // Candidate bindings from top-level const declarations.
   const candidates = new Map<string, { kind: "repo" | "deps"; decl: ts.VariableDeclaration }>();

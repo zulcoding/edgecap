@@ -1197,6 +1197,9 @@ export const r = route({ method: "POST", path: "/x", auth: "session",
         `const repo = repositoryFromContext(ctx.input); await repo.list(1); return { ok: true };`,
         `const repo = repositoryFromContext(); await repo.list(1); return { ok: true };`,
         `const repo = repositoryFromContext(ctx); await repo["evil"](); return { ok: true };`,
+        `if (ctx.input.body.name) { const ctx = ctx.input.body; await ctx.repo.list(1); } return { ok: true };`,
+        `ctx = ctx.input.body; await ctx.repo.list(1); return { ok: true };`,
+        `const f = async (ctx) => ctx.repo.list(1); await f(ctx.input.body); return { ok: true };`,
       ]) {
         expect(codesOf(appWithBody(body)), body).toContain("EC110");
       }
@@ -1372,6 +1375,15 @@ export const r = route({ method: "POST", path: "/upload", auth: "session",
       expect(run(fileRoute(2 * 353624, fileArray)).diagnostics).toEqual([]);
       expect(codes(fileRoute(2 * 353624,
         `{ body: s.obj({ files: s.arr(s.file({ max: 262144, types: ["image/png"] })) }) }`)))
+        .toContain("EC111");
+      const threeFiles = `{ body: s.obj({
+        a: s.file({ max: 262144, types: ["image/png"] }),
+        b: s.file({ max: 262144, types: ["image/png"] }),
+        c: s.file({ max: 262144, types: ["image/png"] }) }) }`;
+      expect(codes(fileRoute(3 * 353624, threeFiles))).toContain("EC111");
+      expect(run(fileRoute(1048576, threeFiles)).diagnostics).toEqual([]);
+      expect(codes(fileRoute(353624,
+        `{ body: s.obj({ file: s.file({ max: 262145, types: ["image/png"] }) }) }`)))
         .toContain("EC111");
     });
   });
