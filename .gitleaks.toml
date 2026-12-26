@@ -2,3 +2,8 @@ title = "edgecap gitleaks config"
 
 [extend]
 useDefault = true
+
+[[allowlists]]
+description = "Benchmark pinned bundle/source SHA-256 hashes are public content hashes, not secrets"
+paths = ['''tests/benchmark/results\.json''']
+regexes = ['''"(bundle|source)Sha256": "[0-9a-f]{64}"''']
