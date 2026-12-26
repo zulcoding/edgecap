@@ -39,10 +39,10 @@ benchmark ini tidak mengisolasi nilai checker (B vs C seri).
 | Checker diagnostics | bersih 0 | bersih 0 | n/a |
 | Bundle byte | 64.242 | 59.484 | 57.842 |
 | LOC source (non-kosong) | 383 | 391 | 251 (JS) |
-| Katalog wall p50/p95 ms (n=30, shared) | 9,1 / 47,5 | 7,4 / 64,0 | 5,4 / 37,3 |
+| Katalog wall p50/p95 ms (n=30, shared, run R2 safety-inclusive di results.json) | 3,4 / 8,3 | 3,2 / 5,6 | 3,3 / 5,1 |
 | Safety probes independen S1–S5 | 5/5 | 5/5 | 5/5 |
 | KV writes / cache API / raw-env flags | 0 / 0 / tidak ada | 0 / 0 / tidak ada | 0 / 0 / tidak ada |
-| D1 queries sesi grader | lebih sedikit (mutasi tertolak CSRF) | 66 | 66 |
+| D1 queries sesi grader R2 (termasuk safety probes) | 62 | 82 | 82 |
 
 Grup lulus arm A: katalog, search, detail, admin status, CSRF
 origin-mismatch. Grup gagal arm A: inquiry (201), honeypot (201),
