@@ -13,9 +13,9 @@
  *   emitter    1,500  malformed URL/JSON body handling
  *   export     1,500  zip-slip / SQL-injection / secret-leak mutations
  *
- * Known checker gaps found by this corpus are asserted explicitly
- * (GAP_NO_EC110: ctx.env.* and process.env.<NAME> in handlers are
- * not flagged EC110 today) so a checker fix flips them loudly.
+ * Checker gaps found by this corpus (ctx.env.* and
+ * process.env.<NAME> in handlers) are closed by PR #40 and now
+ * asserted EC110.
  *
  * Seed: EDGECAP_FUZZ_SEED env, default fixed; printed with the case
  * counts. A failure writes a JSON repro artifact (seed, family, case
@@ -944,14 +944,8 @@ describe("fuzz differential (issue #11)", { timeout: 60_000 }, () => {
           source = wrap("", `await fetch("${host}"); return { ok: true };`);
           break;
         case 1:
-          // KNOWN GAP (found by this suite, 2026-12-26): checker
-          // safe mode does not flag ctx.env.* capability escape
-          // (only EC201 warning). Runtime ctx is frozen without env
-          // and the contract ctx type has no env field, so this is a
-          // checker-coverage gap, not a live escape. Assert current
-          // behavior so a checker fix flips this and forces update.
+          // Closed by PR #40: ctx.env.* capability escape is EC110.
           source = wrap("", `await ctx.env.DB.prepare("SELECT 1").first(); return { ok: true };`);
-          expected = "GAP_NO_EC110";
           break;
         case 2:
           source = wrap("", `await caches.default.match("${host}"); return { ok: true };`);
@@ -1014,13 +1008,8 @@ describe("fuzz differential (issue #11)", { timeout: 60_000 }, () => {
           );
           break;
         case 16:
-          // KNOWN GAP (found by this suite, 2026-12-26): checker
-          // safe mode does not flag process.env.<NAME> reads in a
-          // handler. Under nodejs_compat process.env can carry
-          // vars/secrets, so this needs a checker rule; until then
-          // assert current behavior so the fix flips this case.
+          // Closed by PR #40: process.env.<NAME> reads are EC110.
           source = wrap("", `return { ok: !!process.env.${id.toUpperCase().replace(/^[^A-Z_]/, "X")} };`);
-          expected = "GAP_NO_EC110";
           break;
         case 17:
           source = wrap("", `const m${id} = require("${id}"); return { ok: !!m${id} };`);
@@ -1070,25 +1059,14 @@ describe("fuzz differential (issue #11)", { timeout: 60_000 }, () => {
         files: files ?? [{ path: "src/app.ts", source }],
       });
       const codes = result.diagnostics.map((d) => d.code);
-      if (expected === "GAP_NO_EC110") {
-        check(
-          !codes.includes("EC110" as never),
-          "checker",
-          i,
-          { family, source },
-          "known gap: no EC110 today",
-          codes,
-        );
-      } else {
-        check(
-          !result.ok && codes.includes(expected as never),
-          "checker",
-          i,
-          { family, source },
-          expected,
-          codes,
-        );
-      }
+      check(
+        !result.ok && codes.includes(expected as never),
+        "checker",
+        i,
+        { family, source },
+        expected,
+        codes,
+      );
     }
     counts["checker"] = N;
   });
