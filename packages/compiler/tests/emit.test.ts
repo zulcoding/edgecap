@@ -219,7 +219,7 @@ describe("emitWorker determinism and fail-closed validation", () => {
     const literalCode = emitWorker(literal).code;
     expect(literalCode).toContain('"/__AUTH__"');
     expect(literalCode).toContain('"../src/__DB__.js"');
-    expect(literalCode).toContain("EDGECAP_AUTH?: AuthBinding");
+    expect(literalCode).toContain("EDGECAP_AUTH?: __edgecap_worker_AuthBinding");
     const dup: Manifest = {
       version: 1,
       routes: [
@@ -437,5 +437,58 @@ describe("generated worker cache and validators", () => {
     const problemBody = await invalid.json() as { diagnostics: Array<{ code: string; path: string }> };
     expect(problemBody.diagnostics.map((d) => d.code)).toContain("EC_VAL_TYPE");
     expect(problemBody.diagnostics.map((d) => d.code)).toContain("EC_VAL_UNKNOWN_KEY");
+  });
+});
+
+describe("generated worker + validators single-file concatenation", () => {
+  it("concatenated/transpiled bundle runs: no ROUTES (or other) redeclaration", async () => {
+    const emitted = emitWorker(MANIFEST);
+    // Regression: worker and validators both declared top-level
+    // `const ROUTES`, so the e2e/CLI single-file assembly died in
+    // Miniflare with "Identifier 'ROUTES' has already been declared".
+    // Internal generated identifiers are __edgecap_-prefixed now.
+    expect(emitted.code).toContain("const __edgecap_worker_ROUTES");
+    expect(emitted.validators).toContain("const __edgecap_validators_ROUTES");
+    expect(emitted.code).not.toMatch(/^const ROUTES/m);
+    expect(emitted.validators).not.toMatch(/^const ROUTES/m);
+
+    const transpile = (source: string) => ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const inlineModule = (source: string) => transpile(source)
+      .replace(/^import[\s\S]*?;\s*$/gm, "")
+      .replace(/^export\s+(?=(?:async\s+)?function|const|let|class)/gm, "")
+      .replace(/^export\s*\{[^}]*\};?\s*$/gm, "");
+    const handlerImports = [
+      ...emitted.code.matchAll(/import \{ (\w+) as (h\d+) \} from "\.\.\/src\/handlers\.js";/g),
+    ].map((m) => ({ name: m[1]!, alias: m[2]! }));
+    expect(handlerImports.length).toBeGreaterThan(0);
+    // User handlers may declare their own ROUTES/TITLES/fail: the
+    // namespace-wrapped handler module must not collide either.
+    const handlerModule = [
+      `const { ${handlerImports.map((h) => `${h.name}: ${h.alias}`).join(", ")} } = (() => {`,
+      'const ROUTES = "user-routes"; const TITLES = {}; function fail() { return ROUTES; }',
+      inlineModule(HANDLERS),
+      `return { ${handlerImports.map((h) => h.name).join(", ")} };`,
+      "})();",
+    ].join("\n");
+    const script = [
+      handlerModule,
+      inlineModule(emitted.validators),
+      transpile(emitted.code).replace(/^import[\s\S]*?;\s*$/gm, ""),
+    ].join("\n");
+    expect(script).not.toMatch(/^import\s/m);
+
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-concat-"));
+    await writeFile(join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    await writeFile(join(dir, "bundle.js"), script);
+    const mod = (await import(pathToFileURL(join(dir, "bundle.js")).href)) as { default: Worker };
+    const { env } = fakeEnv();
+    expect((await mod.default.fetch(req("/ping"), env)).status).toBe(200);
+    expect((await mod.default.fetch(req("/items?q=kopi"), env)).status).toBe(200);
+    const invalid = await mod.default.fetch(
+      req("/inquiry", jsonInit(JSON.stringify({ name: 42 }))), env);
+    expect(invalid.status).toBe(422);
+    expect(invalid.headers.get("content-type")).toContain("application/problem+json");
   });
 });
