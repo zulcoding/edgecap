@@ -53,9 +53,16 @@ and no fail-closed checker for these failure classes.
 5. **Template UMKM** (`@edgecap/template-umkm`): catalog/profile/inquiry/
    booking/admin CRUD, locked auth/media core, ID/EN i18n, zero CDN.
 6. **Deploy** (`@edgecap/deploy`): Temporary Accounts, OAuth, and token
-   fallback adapters behind a mocked-first state machine; ZIP export.
-   Live use is approval-gated per adapter (see sequencing).
-7. **CLI** (`@edgecap/cli`): thin unified commands + SDK surface.
+   fallback adapters behind a mocked-first state machine. The state
+   machine is implemented and tested against mocks only; live use of every
+   adapter is approval-gated (HOLD) per adapter (see sequencing). Deploy
+   does not own ZIP export.
+7. **Export** (`@edgecap/export`): separate local-only package for
+   deterministic app ZIP + sanitized database SQL export/import
+   (allowlisted tables only; sessions, hashes, tokens, and demo
+   credentials never exported). No remote push/pull.
+8. **CLI** (`@edgecap/cli`): thin unified commands + SDK surface; its
+   export/import commands wrap `@edgecap/export`, not `@edgecap/deploy`.
 
 ## Non-goals (v1)
 
