@@ -63,7 +63,7 @@
  *
  * EC111 file routes: budget.maxBytes may exceed the 64KiB JSON cap
  * only when the route input contains bounded `s.file({max})` schemas
- * (max <= 512KiB each, literal) and maxBytes stays within the base64
+ * (max <= 256KiB each, aggregate <=1MiB, literal) and maxBytes stays within the base64
  * wire ceiling of those files plus a bounded JSON envelope per file.
  * Any excess, a computed/oversized file max, or a file schema outside
  * the input keeps EC111.
@@ -3376,7 +3376,9 @@ function analyzeCapabilityBindings(
     out.depsMethods = undefined;
     depsLocals.clear();
   }
-  if (fn.body === undefined || !ts.isBlock(fn.body)) return out;
+  if (fn.body === undefined || !ts.isBlock(fn.body)) {
+    out.repoMethods = undefined; out.depsMethods = undefined; out.repositoryResolvers.clear(); return out;
+  }
   // Direct ctx provenance: shadow/reassignment of ctx anywhere in handler disqualifies all capability.
   {
     let ctxBindings = 0;

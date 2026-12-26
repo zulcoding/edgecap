@@ -24,7 +24,7 @@ interpolation, EC106 N+1 I/O in loop/map incl. 2-hop helper, EC109 KV
 session/GET/auth writes, EC110 safe-mode reject (`any`, suppressions,
 dynamic import/eval, unsupplied transitive imports, unapproved packages,
 raw env/cache/Response/fetch bypass in edgecap handlers, non-literal
-route policy), EC111 body >64KiB / upload >512KiB caps (a bounded `s.file` route may declare a wire budget up to the base64 ceiling of its file maxima + 4096-byte envelope per file, and no more); warnings EC201
+route policy), EC111 body >64KiB / upload >256KiB aggregate wire >1MiB caps (a bounded `s.file` route may declare a wire budget up to the base64 ceiling of its file maxima + 4096-byte envelope per file, and no more); warnings EC201
 public GET no cache, EC202 external fetch unproven vs 50 subrequests,
 EC203 KV write vs 1,000/day, EC204 declared budget over Free limits.
 Diagnostics carry file:line:column + concrete fix. Static AST cannot
