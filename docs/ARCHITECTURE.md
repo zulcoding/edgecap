@@ -9,9 +9,11 @@
   Dot R5 re-scored **design 100/100, plan 98/100** (2026-12-25 design review) with one P3 sequencing clarification, closed by the R5.1
   superseding acceptance criteria below. Gemini final on the R5.1 delta was
   still pending when this bootstrap landed; no Gemini pass is claimed here.
-- This repository is **pre-alpha**: package stubs only, no features, no
-  deploy path, no npm publish. Nothing here authorizes a live Cloudflare
-  deploy, domain, spend, or publish; each needs separate owner approval.
+- This repository is **pre-alpha**: local-first contract, checker,
+  compiler, dev, template, export, and CLI slices are implemented with
+  tests, but there is no authorized live deploy path and no npm publish.
+  Nothing here authorizes a live Cloudflare deploy, domain, OAuth, spend,
+  or publish; each needs separate owner approval.
 
 ## Package boundaries
 
@@ -22,7 +24,8 @@
 | `@edgecap/compiler` | manifest extraction + Worker/client emission | serve runtime HTTP |
 | `@edgecap/dev` | embedded Miniflare, local D1, quota HUD | hold credentials or require internet |
 | `@edgecap/template-umkm` | catalog/inquiry/admin template | depend on proprietary services |
-| `@edgecap/deploy` | Temporary/OAuth/token adapters, ZIP export | write secrets to disk or logs |
+| `@edgecap/deploy` | Temporary/OAuth/token adapters (deploy HOLD) | write secrets to disk or logs |
+| `@edgecap/export` | app ZIP + database SQL export/import | leak secret columns or accept unsafe paths |
 | `@edgecap/cli` | thin command surface | contain business logic |
 
 Trust model: AI-authored artifacts are untrusted and built/run isolated with
