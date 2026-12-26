@@ -1200,6 +1200,8 @@ export const r = route({ method: "POST", path: "/x", auth: "session",
         `if (ctx.input.body.name) { const ctx = ctx.input.body; await ctx.repo.list(1); } return { ok: true };`,
         `ctx = ctx.input.body; await ctx.repo.list(1); return { ok: true };`,
         `const f = async (ctx) => ctx.repo.list(1); await f(ctx.input.body); return { ok: true };`,
+        `function ctx() {} await ctx.repo.list(1); return { ok: true };`,
+        `class ctx {} await ctx.repo.list(1); return { ok: true };`,
       ]) {
         expect(codesOf(appWithBody(body)), body).toContain("EC110");
       }

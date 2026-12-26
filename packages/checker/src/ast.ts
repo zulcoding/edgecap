@@ -3386,6 +3386,7 @@ function analyzeCapabilityBindings(
       if (ts.isVariableDeclaration(node) && bindingNames(node.name).includes(ctxName)) ctxBindings++;
       if (node !== fn && isFunctionLikeNode(node)) for (const param of (node as ts.FunctionLikeDeclaration).parameters) if (bindingNames(param.name).includes(ctxName)) ctxBindings++;
       if (ts.isCatchClause(node) && node.variableDeclaration && bindingNames(node.variableDeclaration.name).includes(ctxName)) ctxBindings++;
+      if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node) || ts.isFunctionExpression(node) || ts.isClassExpression(node)) && node.name?.text === ctxName) ctxBindings++;
       ts.forEachChild(node, walkCtx);
     };
     walkCtx(fn.body);
