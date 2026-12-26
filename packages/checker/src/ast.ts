@@ -19,12 +19,17 @@
  * (auth + public cache) is nonsuppressible: suppression comments are
  * themselves EC110 and never silence EC101.
  *
- * Route qualification is inline-only (Dot PR26 R1): route() config and
- * handler must be an object literal / inline function in the call itself.
- * A named config object, aliased route(), or named/imported handler is
- * EC110, never silently unassessed — otherwise EC101/EC110 could be
- * bypassed by moving the policy or raw capability use one identifier
- * away. The same applies to Hono handlers, barrel `export ... from`
+ * Route config qualification is inline-only (Dot PR26 R1): route()
+ * config must be an object literal in the call itself; a named config
+ * object or aliased route() is EC110, never silently unassessed. The
+ * handler may be inline OR a named exported reference (identifier,
+ * imported named/default, or namespace member — the form the compiler
+ * extractor/emitter require) when its body resolves in the supplied
+ * sources; the resolved body is then visited with this route's
+ * auth/cache/budget context and the same capability/delegation rules
+ * as an inline handler. A handler whose body is not supplied,
+ * unresolvable, mutated, ambiguous, or dynamic is EC110 fail-closed.
+ * The same inline-only rule applies to Hono handlers, barrel `export ... from`
  * re-exports (checked like imports, exact canonical resolved path, no
  * same-suffix guessing, no root escape), and iteration callbacks: a
  * named local callback is proven from its body (I/O body = EC106),
@@ -102,10 +107,47 @@ interface RouteCtx {
   cacheNone: boolean | undefined;
   budgetExternal: number | undefined;
   handler: ts.Node | undefined;
-  /** Inline handler parameter names (ctx): no callable methods in contract. */
+  /** Handler parameter names (ctx): no callable methods in contract. */
   handlerParams?: Set<string>;
+  /** Named handler resolved to a supplied body, analyzed with this route. */
+  resolvedHandler?: ResolvedHandler;
   node: ts.Node;
   framework: "edgecap" | "hono";
+}
+
+type FunctionLike =
+  | ts.ArrowFunction
+  | ts.FunctionExpression
+  | ts.FunctionDeclaration
+  | ts.MethodDeclaration;
+
+interface ResolvedHandler {
+  mod: ModuleCtx;
+  fn: FunctionLike;
+}
+
+interface ExportEntry {
+  local?: string;
+  fn?: FunctionLike;
+  spec?: string;
+  original?: string;
+}
+
+interface ModuleCtx {
+  file: SourceFileInput;
+  sf: ts.SourceFile;
+  canon: string | undefined;
+  imports: ImportBindings;
+  delegates: LocalDelegates;
+  ioFunctions: Set<string>;
+  /** Top-level const/function declarations by name (handler candidates). */
+  functions: Map<string, FunctionLike>;
+  ambiguousFunctions: Set<string>;
+  exports: Map<string, ExportEntry>;
+  ambiguousExports: Set<string>;
+  starExports: string[];
+  /** Names assigned anywhere in the file: binding identity unproven. */
+  mutatedNames: Set<string>;
 }
 
 function diag(
@@ -240,11 +282,39 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
     }
   }
   const seenPaths = new Set<string>();
+  const modules: ModuleCtx[] = files.map(buildModule);
+  const modulesByCanon = new Map<string, ModuleCtx>();
+  for (const mod of modules) {
+    if (mod.canon !== undefined && !duplicatePaths.has(mod.canon)) {
+      modulesByCanon.set(mod.canon, mod);
+    }
+  }
+  // Handler bodies bound to a route are analyzed once per route with
+  // that route's context; the standalone pass skips them so diagnostics
+  // are neither duplicated nor downgraded to advisory warnings.
+  const resolvedHandlerFns = new Set<ts.Node>();
+  for (const mod of modules) {
+    const scan = (node: ts.Node, scopeDepth: number): void => {
+      if (ts.isCallExpression(node) && isEdgecapRouteCall(node, mod.imports)) {
+        const handler = objectProps(node.arguments[0])?.get("handler");
+        if (handler && !ts.isArrowFunction(handler) && !ts.isFunctionExpression(handler)) {
+          const resolved = resolveHandler(
+            mod, handler, modulesByCanon, duplicatePaths, scopeDepth);
+          if (resolved) resolvedHandlerFns.add(resolved.fn);
+        }
+      }
+      const childScope = scopeDepth + (increasesScope(node) ? 1 : 0);
+      ts.forEachChild(node, (child) => scan(child, childScope));
+    };
+    scan(mod.sf, 0);
+  }
+  const analyzingHandlers = new Set<ts.Node>();
 
-  for (const file of files) {
-    const sf = ts.createSourceFile(file.path, file.source, ts.ScriptTarget.Latest, true);
+  for (const mod of modules) {
+    const file = mod.file;
+    const sf = mod.sf;
     const routes: RouteCtx[] = [];
-    const canon = canonicalPath(file.path);
+    const canon = mod.canon;
     if (safeMode && canon === undefined) {
       diagnostics.push(diag(sf, sf, "EC110", "error",
         `Supplied path ${JSON.stringify(file.path)} escapes the checked root: its identity is UNPROVEN.`,
@@ -256,14 +326,19 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         "Supply each canonical file exactly once (one of .ts/.js, no ./ or ../ aliases of the same file)."));
     }
     if (canon !== undefined) seenPaths.add(canon);
-    const imports = collectImports(sf);
-    const delegates = collectLocalDelegates(sf);
-    const localFunctions = delegates.functions;
-    // Local functions whose body performs (or delegates to) I/O (N+1).
-    const ioFunctions = new Set<string>();
-    collectIoFunctions(sf, delegates, imports.unproven, ioFunctions);
 
-    const visit = (node: ts.Node, route: RouteCtx | undefined, inLoop: boolean): void => {
+    const visit = (
+      node: ts.Node, route: RouteCtx | undefined, inLoop: boolean,
+      mod: ModuleCtx, scopeDepth: number,
+    ): void => {
+      const sf = mod.sf;
+      const imports = mod.imports;
+      const delegates = mod.delegates;
+      const localFunctions = delegates.functions;
+      const ioFunctions = mod.ioFunctions;
+      // A named handler body is analyzed with its route context (below),
+      // never standalone where raw fetch/env would only warn.
+      if (route === undefined && resolvedHandlerFns.has(node)) return;
       // --- comments: suppressions are EC110 and never honored ---
       // (handled once per file below)
 
@@ -300,7 +375,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         if (aliased) {
           diagnostics.push(diag(sf, node, "EC110", "error",
             "Aliasing route/fetch/eval/Function/Response to another name is outside the supported subset: the alias would escape the rules that qualify the original.",
-            "Call route({...}) inline with a literal config and inline handler; use approved capabilities directly, never through an alias."));
+            "Call route({...}) inline with a literal config and an inline or named exported handler; use approved capabilities directly, never through an alias."));
         }
       }
       if (safeMode && ts.isBinaryExpression(node) &&
@@ -311,7 +386,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
           !(ts.isIdentifier(node.left) && node.left.text === node.right.text)) {
         diagnostics.push(diag(sf, node, "EC110", "error",
           "Assigning route/fetch/eval/Function/Response to another name is outside the supported subset: the alias would escape the rules that qualify the original.",
-          "Call route({...}) inline with a literal config and inline handler; use approved capabilities directly, never through an alias."));
+          "Call route({...}) inline with a literal config and an inline or named exported handler; use approved capabilities directly, never through an alias."));
       }
       // contract["route"](...) / globalThis["fetch"] style element access
       if (safeMode && ts.isElementAccessExpression(node)) {
@@ -332,7 +407,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         if (ctor !== undefined && (imports.routeNames.has(ctor) || ctor === "Proxy")) {
           diagnostics.push(diag(sf, node, "EC110", "error",
             `new ${ctor}(...) is outside the supported subset and cannot be statically qualified.`,
-            "Call route({...}) inline with a literal config and inline handler; do not wrap capabilities in a Proxy."));
+            "Call route({...}) inline with a literal config and an inline or named exported handler; do not wrap capabilities in a Proxy."));
         }
       }
       if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
@@ -371,7 +446,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
             imports.routeNames.has(node.expression.expression.text)) {
           diagnostics.push(diag(sf, node, "EC110", "error",
             `route.${name}(...) invokes the route constructor indirectly: auth/cache/budget policy is UNPROVEN.`,
-            "Call route({ method, path, auth, cache, budget, input, output, handler }) directly with a literal config and inline handler."));
+            "Call route({ method, path, auth, cache, budget, input, output, handler }) directly with a literal config and an inline or named exported handler."));
         }
         if (safeMode && ts.isPropertyAccessExpression(node.expression) &&
             ts.isIdentifier(node.expression.expression) &&
@@ -384,15 +459,21 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         // Requiring an object literal before calling checkEdgecapRoute let
         // route(config) skip EC101/EC110 entirely (Dot PR26 P1). A named,
         // computed, or missing config is now EC110 inside the check.
-        const isRouteCall =
-          (ts.isIdentifier(node.expression) && imports.routeNames.has(node.expression.text)) ||
-          (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "route" &&
-            // app.route("/sub", subApp) is a Hono mount, not edgecap route();
-            // the sub-app's own registrations are checked where defined.
-            !(node.arguments[0] && ts.isStringLiteral(node.arguments[0])));
-        if (isRouteCall) {
-          childRoute = checkEdgecapRoute(sf, node, diagnostics, safeMode);
+        if (isEdgecapRouteCall(node, imports)) {
+          childRoute = checkEdgecapRoute(
+            mod, node, diagnostics, safeMode, modulesByCanon, duplicatePaths, scopeDepth);
           routes.push(childRoute);
+          const resolved = childRoute.resolvedHandler;
+          if (resolved && !analyzingHandlers.has(resolved.fn)) {
+            analyzingHandlers.add(resolved.fn);
+            for (const param of resolved.fn.parameters) {
+              visit(param, childRoute, false, resolved.mod, scopeDepth + 1);
+            }
+            if (resolved.fn.body) {
+              visit(resolved.fn.body, childRoute, false, resolved.mod, scopeDepth + 1);
+            }
+            analyzingHandlers.delete(resolved.fn);
+          }
         }
         // --- Hono app.get/post/...("/path", handler) ---
         if (name && HTTP_METHODS.has(name) && ts.isPropertyAccessExpression(node.expression) &&
@@ -464,33 +545,33 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
           }
           const cb = node.arguments[0];
           if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
-            visit(node.expression, route, inLoop);
-            visit(cb, route, true);
-            for (const a of node.arguments.slice(1)) visit(a, route, inLoop);
+            visit(node.expression, route, inLoop, mod, scopeDepth);
+            visit(cb, route, true, mod, scopeDepth);
+            for (const a of node.arguments.slice(1)) visit(a, route, inLoop, mod, scopeDepth);
             return;
           }
           if (ts.isIdentifier(cb) && ioFunctions.has(cb.text)) {
             diagnostics.push(diag(sf, node, "EC106", "error",
               `I/O callback ${cb.text} passed to .${name}(...) runs once per item (N+1): one subrequest/row-scan per item burns D1 rows-read and subrequest quota on Free.`,
               "Batch it: one query with IN (...) / db.batch([...]), or a JOIN; then map results in memory."));
-            visit(node.expression, route, inLoop);
-            for (const a of node.arguments.slice(1)) visit(a, route, inLoop);
+            visit(node.expression, route, inLoop, mod, scopeDepth);
+            for (const a of node.arguments.slice(1)) visit(a, route, inLoop, mod, scopeDepth);
             return;
           }
           if (ts.isIdentifier(cb) && (localFunctions.has(cb.text) || PURE_GLOBALS.has(cb.text))) {
             // Proven: local body collected above has no I/O/imported call,
             // or a pure global conversion. Body already visited standalone.
-            visit(node.expression, route, inLoop);
-            for (const a of node.arguments.slice(1)) visit(a, route, inLoop);
+            visit(node.expression, route, inLoop, mod, scopeDepth);
+            for (const a of node.arguments.slice(1)) visit(a, route, inLoop, mod, scopeDepth);
             return;
           }
           if (safeMode) {
             diagnostics.push(diag(sf, node, "EC110", "error",
               `Callback passed to .${name}(...) is not an inline function or a proven local function: whether it performs I/O once per item (N+1) is UNPROVEN.`,
               "Inline the callback, define it locally in this file so its body can be proven, or batch the I/O outside the iteration."));
-            visit(node.expression, route, inLoop);
-            visit(cb, route, inLoop);
-            for (const a of node.arguments.slice(1)) visit(a, route, inLoop);
+            visit(node.expression, route, inLoop, mod, scopeDepth);
+            visit(cb, route, inLoop, mod, scopeDepth);
+            for (const a of node.arguments.slice(1)) visit(a, route, inLoop, mod, scopeDepth);
             return;
           }
         }
@@ -528,15 +609,25 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         }
       }
 
-      ts.forEachChild(node, (child) => visit(child, childRoute, childLoop));
+      const childScope = scopeDepth + (increasesScope(node) ? 1 : 0);
+      ts.forEachChild(node, (child) => visit(child, childRoute, childLoop, mod, childScope));
     };
-    visit(sf, undefined, false);
+    visit(sf, undefined, false, mod, 0);
     checkSuppressions(sf, file, diagnostics);
     void routes;
   }
 
   diagnostics.sort((a, b) => a.path.localeCompare(b.path) || a.code.localeCompare(b.code));
-  return { ok: diagnostics.every((d) => d.severity !== "error"), diagnostics };
+  // A named handler bound to several routes is analyzed per route; the
+  // identical diagnostic for the identical node is reported once.
+  const seenDiag = new Set<string>();
+  const deduped = diagnostics.filter((d) => {
+    const key = `${d.code}\0${d.path}\0${d.message}`;
+    if (seenDiag.has(key)) return false;
+    seenDiag.add(key);
+    return true;
+  });
+  return { ok: deduped.every((d) => d.severity !== "error"), diagnostics: deduped };
 }
 
 /**
@@ -574,11 +665,14 @@ interface ImportBindings {
   allowed: Set<string>;
   /** Local names that invoke the edgecap route constructor. */
   routeNames: Set<string>;
+  /** Local name -> import origin, for named-handler resolution. */
+  details: Map<string, { spec: string; original: string; namespace: boolean }>;
 }
 
 function collectImports(sf: ts.SourceFile): ImportBindings {
   const out: ImportBindings = {
     unproven: new Set(), allowed: new Set(), routeNames: new Set(["route"]),
+    details: new Map(),
   };
   for (const stmt of sf.statements) {
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
@@ -587,14 +681,15 @@ function collectImports(sf: ts.SourceFile): ImportBindings {
     const approved = ALLOWED_PACKAGES.has(pkg);
     const clause = stmt.importClause;
     if (!clause) continue;
-    const bind = (local: string, original: string): void => {
+    const bind = (local: string, original: string, namespace = false): void => {
       (approved ? out.allowed : out.unproven).add(local);
       if (original === "route") out.routeNames.add(local);
+      out.details.set(local, { spec, original, namespace });
     };
     if (clause.name) bind(clause.name.text, "default");
     const bindings = clause.namedBindings;
     if (bindings && ts.isNamespaceImport(bindings)) {
-      bind(bindings.name.text, "*");
+      bind(bindings.name.text, "*", true);
     } else if (bindings && ts.isNamedImports(bindings)) {
       for (const el of bindings.elements) {
         bind(el.name.text, el.propertyName ? el.propertyName.text : el.name.text);
@@ -718,6 +813,320 @@ function resolveAlias(name: string, delegates: LocalDelegates): string {
   return current;
 }
 
+/** Entering these nodes means identifiers may be shadowed by locals. */
+function increasesScope(node: ts.Node): boolean {
+  return ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) || ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node) || ts.isBlock(node) ||
+    ts.isCatchClause(node) || ts.isForStatement(node) ||
+    ts.isForOfStatement(node) || ts.isForInStatement(node);
+}
+
+function isEdgecapRouteCall(node: ts.CallExpression, imports: ImportBindings): boolean {
+  return (ts.isIdentifier(node.expression) && imports.routeNames.has(node.expression.text)) ||
+    (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "route" &&
+      // app.route("/sub", subApp) is a Hono mount, not edgecap route();
+      // the sub-app's own registrations are checked where defined.
+      !(node.arguments[0] && ts.isStringLiteral(node.arguments[0])));
+}
+
+function handlerParamNames(fn: FunctionLike): Set<string> {
+  const out = new Set<string>();
+  for (const param of fn.parameters) {
+    if (ts.isIdentifier(param.name)) out.add(param.name.text);
+    else for (const el of param.name.elements) {
+      if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) out.add(el.name.text);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolve a relative specifier against the importing file. Exact
+ * canonical path only; escaping the supplied root is reported, never
+ * clamped to a same-named supplied file.
+ */
+function resolveRelativeSpecifier(
+  sf: ts.SourceFile, spec: string,
+): { resolved: string | undefined; escapes: boolean; explicitExtension: boolean } {
+  const importer = canonicalPath(sf.fileName);
+  const dir = importer === undefined ? [] : importer.split("/").slice(0, -1);
+  const parts = [...dir];
+  let escapes = importer === undefined;
+  for (const seg of spec.split("/")) {
+    if (seg === "." || seg === "") continue;
+    else if (seg === "..") {
+      if (parts.length === 0) escapes = true;
+      else parts.pop();
+    } else parts.push(seg);
+  }
+  return {
+    resolved: escapes ? undefined : canonicalPath(parts.join("/")),
+    escapes,
+    explicitExtension:
+      /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|json)$/.test(spec.split("/").pop() ?? ""),
+  };
+}
+
+function buildModule(file: SourceFileInput): ModuleCtx {
+  const sf = ts.createSourceFile(file.path, file.source, ts.ScriptTarget.Latest, true);
+  const imports = collectImports(sf);
+  const delegates = collectLocalDelegates(sf);
+  const ioFunctions = new Set<string>();
+  collectIoFunctions(sf, delegates, imports.unproven, ioFunctions);
+  const { functions, ambiguous } = collectTopLevelFunctions(sf);
+  const { exports, ambiguousExports, starExports } = collectExports(sf);
+  return {
+    file, sf, canon: canonicalPath(file.path), imports, delegates, ioFunctions,
+    functions, ambiguousFunctions: ambiguous, exports, ambiguousExports,
+    starExports, mutatedNames: collectMutatedNames(sf),
+  };
+}
+
+/**
+ * Handler candidates: top-level function declarations and const-bound
+ * arrow/function expressions only. let/var bindings can be reassigned
+ * after registration, so they are not proven handler identity.
+ */
+function collectTopLevelFunctions(
+  sf: ts.SourceFile,
+): { functions: Map<string, FunctionLike>; ambiguous: Set<string> } {
+  const functions = new Map<string, FunctionLike>();
+  const ambiguous = new Set<string>();
+  const add = (name: string, fn: FunctionLike): void => {
+    if (functions.has(name) || ambiguous.has(name)) {
+      functions.delete(name);
+      ambiguous.add(name);
+    } else functions.set(name, fn);
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      add(stmt.name.text, stmt);
+    }
+    if (ts.isVariableStatement(stmt) &&
+        (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer &&
+            (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
+          add(decl.name.text, decl.initializer);
+        }
+      }
+    }
+  }
+  return { functions, ambiguous };
+}
+
+function collectExports(sf: ts.SourceFile): {
+  exports: Map<string, ExportEntry>;
+  ambiguousExports: Set<string>;
+  starExports: string[];
+} {
+  const exports = new Map<string, ExportEntry>();
+  const ambiguousExports = new Set<string>();
+  const starExports: string[] = [];
+  const add = (name: string, entry: ExportEntry): void => {
+    if (exports.has(name) || ambiguousExports.has(name)) {
+      exports.delete(name);
+      ambiguousExports.add(name);
+    } else exports.set(name, entry);
+  };
+  const hasModifier = (node: ts.Node, kind: ts.SyntaxKind): boolean =>
+    ts.canHaveModifiers(node) &&
+    (ts.getModifiers(node) ?? []).some((m) => m.kind === kind);
+  for (const stmt of sf.statements) {
+    const exported = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+    const isDefault = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword);
+    if (exported && ts.isFunctionDeclaration(stmt) && stmt.body) {
+      if (isDefault) {
+        add("default", stmt.name ? { local: stmt.name.text } : { fn: stmt });
+      } else if (stmt.name) add(stmt.name.text, { local: stmt.name.text });
+    } else if (exported && ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name)) add(decl.name.text, { local: decl.name.text });
+      }
+    } else if (ts.isExportDeclaration(stmt)) {
+      const spec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
+        ? stmt.moduleSpecifier.text : undefined;
+      if (!stmt.exportClause && spec !== undefined) {
+        starExports.push(spec); // export * from "..."
+      } else if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+          const original = el.propertyName ? el.propertyName.text : el.name.text;
+          add(el.name.text, spec !== undefined ? { spec, original } : { local: original });
+        }
+      } else if (stmt.exportClause && ts.isNamespaceExport(stmt.exportClause)) {
+        // export * as ns from "...": a namespace object, not a handler.
+        add(stmt.exportClause.name.text, spec !== undefined ? { spec, original: "*" } : { original: "*" });
+      }
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      const expr = stmt.expression;
+      if (ts.isIdentifier(expr)) add("default", { local: expr.text });
+      else if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+        add("default", { fn: expr });
+      } else add("default", {}); // unproven default export shape
+    }
+  }
+  return { exports, ambiguousExports, starExports };
+}
+
+/** Every identifier rebound by an assignment target, incl. destructuring. */
+function collectAssignmentTargetNames(node: ts.Node, out: Set<string>): void {
+  if (ts.isIdentifier(node)) {
+    out.add(node.text);
+  } else if (ts.isParenthesizedExpression(node)) {
+    collectAssignmentTargetNames(node.expression, out);
+  } else if (ts.isObjectLiteralExpression(node)) {
+    // ({ handler } = obj) / ({ x: handler } = obj) / ({ handler = d } = obj)
+    for (const prop of node.properties) {
+      if (ts.isPropertyAssignment(prop)) {
+        collectAssignmentTargetNames(prop.initializer, out);
+      } else if (ts.isShorthandPropertyAssignment(prop)) {
+        out.add(prop.name.text);
+      } else if (ts.isSpreadAssignment(prop)) {
+        collectAssignmentTargetNames(prop.expression, out);
+      }
+    }
+  } else if (ts.isArrayLiteralExpression(node)) {
+    // [handler] = [evil] / [...handler] = evil
+    for (const el of node.elements) collectAssignmentTargetNames(el, out);
+  } else if (ts.isSpreadElement(node)) {
+    collectAssignmentTargetNames(node.expression, out);
+  } else if (ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    // Destructuring default: [handler = fallback] / ({ x: handler = f })
+    collectAssignmentTargetNames(node.left, out);
+  }
+  // Property/element targets (handler.foo = ...) mutate a property,
+  // not the handler binding identity itself.
+}
+
+/** Names whose binding is assigned after declaration anywhere in file. */
+function collectMutatedNames(sf: ts.SourceFile): Set<string> {
+  const out = new Set<string>();
+  const walk = (node: ts.Node): void => {
+    if (ts.isBinaryExpression(node) &&
+        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      collectAssignmentTargetNames(node.left, out);
+    }
+    // for (handler of [...]) / for ({ handler } of [...]) rebinds an
+    // existing binding; a declaration list would shadow instead.
+    if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+        !ts.isVariableDeclarationList(node.initializer)) {
+      collectAssignmentTargetNames(node.initializer, out);
+    }
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+        (node.operator === ts.SyntaxKind.PlusPlusToken ||
+          node.operator === ts.SyntaxKind.MinusMinusToken) &&
+        ts.isIdentifier(node.operand)) {
+      out.add(node.operand.text);
+    }
+    if (ts.isDeleteExpression(node) && ts.isIdentifier(node.expression)) {
+      out.add(node.expression.text);
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(sf);
+  return out;
+}
+
+function resolveImportedHandler(
+  from: ModuleCtx, spec: string, original: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): ResolvedHandler | undefined {
+  if (!spec.startsWith(".")) return undefined; // package body not supplied
+  const { resolved, escapes, explicitExtension } = resolveRelativeSpecifier(from.sf, spec);
+  if (escapes || resolved === undefined) return undefined;
+  const canon = modulesByCanon.has(resolved) ? resolved
+    : !explicitExtension && modulesByCanon.has(`${resolved}/index`)
+      ? `${resolved}/index` : undefined;
+  if (canon === undefined || duplicatePaths.has(canon)) return undefined;
+  const target = modulesByCanon.get(canon);
+  return target
+    ? resolveExportedHandler(target, original, modulesByCanon, duplicatePaths, seen)
+    : undefined;
+}
+
+function resolveLocalHandler(
+  mod: ModuleCtx, local: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): ResolvedHandler | undefined {
+  if (mod.mutatedNames.has(local) || mod.ambiguousFunctions.has(local)) return undefined;
+  const fn = mod.functions.get(local);
+  if (fn) return { mod, fn };
+  const detail = mod.imports.details.get(local);
+  if (detail && !detail.namespace) {
+    return resolveImportedHandler(
+      mod, detail.spec, detail.original, modulesByCanon, duplicatePaths, seen);
+  }
+  return undefined;
+}
+
+function resolveExportedHandler(
+  mod: ModuleCtx, name: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): ResolvedHandler | undefined {
+  const key = `${mod.canon ?? mod.file.path}#${name}`;
+  if (seen.has(key) || mod.ambiguousExports.has(name)) return undefined;
+  seen.add(key);
+  const entry = mod.exports.get(name);
+  if (entry) {
+    if (entry.fn) return { mod, fn: entry.fn };
+    if (entry.local !== undefined) {
+      return resolveLocalHandler(mod, entry.local, modulesByCanon, duplicatePaths, seen);
+    }
+    if (entry.spec !== undefined && entry.original !== undefined && entry.original !== "*") {
+      return resolveImportedHandler(
+        mod, entry.spec, entry.original, modulesByCanon, duplicatePaths, seen);
+    }
+    return undefined;
+  }
+  if (name === "default") return undefined; // star re-exports carry no default
+  const found: ResolvedHandler[] = [];
+  for (const spec of mod.starExports) {
+    const resolved = resolveImportedHandler(
+      mod, spec, name, modulesByCanon, duplicatePaths, new Set(seen));
+    if (resolved && !found.some((f) => f.fn === resolved.fn)) found.push(resolved);
+  }
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/**
+ * Resolve a route handler reference to a supplied function body.
+ * Supported: top-level identifier (local const/function or imported
+ * named/default, incl. barrel re-export chains) and namespace member
+ * (handlers.listProducts / handlers["listProducts"]) from a supplied
+ * relative module. Everything else — computed, aliased through a
+ * variable, call result, package import, unsupplied file, mutated or
+ * ambiguous binding, or a reference inside a nested scope where the
+ * name could be shadowed — is unproven and returns undefined.
+ */
+function resolveHandler(
+  mod: ModuleCtx, expr: ts.Expression,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  scopeDepth: number,
+): ResolvedHandler | undefined {
+  if (scopeDepth > 0) return undefined;
+  let node: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  if (ts.isIdentifier(node)) {
+    return resolveLocalHandler(mod, node.text, modulesByCanon, duplicatePaths, new Set());
+  }
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    const member = accessedName(node);
+    if (member === undefined || !ts.isIdentifier(node.expression)) return undefined;
+    const detail = mod.imports.details.get(node.expression.text);
+    if (!detail || !detail.namespace) return undefined;
+    return resolveImportedHandler(
+      mod, detail.spec, member, modulesByCanon, duplicatePaths, new Set());
+  }
+  return undefined;
+}
+
 function checkImport(
   sf: ts.SourceFile, node: ts.Node, spec: string,
   knownPaths: Set<string>, safeMode: boolean, out: Diagnostic[],
@@ -740,23 +1149,10 @@ function checkImport(
     // EXACT canonical supplied path (or its /index). A same-named file in
     // another directory never satisfies the import, and escaping the
     // supplied root is rejected rather than clamped.
-    const importer = canonicalPath(sf.fileName);
-    const dir = importer === undefined ? [] : importer.split("/").slice(0, -1);
-    const parts = [...dir];
-    let escapes = importer === undefined;
-    for (const seg of spec.split("/")) {
-      if (seg === "." || seg === "") continue;
-      else if (seg === "..") {
-        if (parts.length === 0) escapes = true;
-        else parts.pop();
-      } else parts.push(seg);
-    }
-    const resolved = escapes ? undefined : canonicalPath(parts.join("/"));
+    const { resolved, escapes, explicitExtension } = resolveRelativeSpecifier(sf, spec);
     // Directory-index resolution only for extensionless specifiers: an
     // explicit "./helper.js" names that file, and a supplied
     // helper/index.ts is a different module that must not satisfy it.
-    const explicitExtension =
-      /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|json)$/.test(spec.split("/").pop() ?? "");
     if (resolved === undefined ||
         (!knownPaths.has(resolved) &&
           (explicitExtension || !knownPaths.has(`${resolved}/index`)))) {
@@ -783,8 +1179,11 @@ function handlerTextHasCache(sf: ts.SourceFile, handler: ts.Node | undefined): b
 }
 
 function checkEdgecapRoute(
-  sf: ts.SourceFile, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
+  mod: ModuleCtx, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  scopeDepth: number,
 ): RouteCtx {
+  const sf = mod.sf;
   const props = objectProps(node.arguments[0]);
   const ctx: RouteCtx = {
     method: undefined, auth: undefined, cacheNone: undefined,
@@ -793,7 +1192,7 @@ function checkEdgecapRoute(
   if (!props) {
     if (safeMode) out.push(diag(sf, node, "EC110", "error",
       "route() config is not an inline static object literal (named config object, spread, computed, or missing): auth/cache/budget policy is UNPROVEN and EC101 cannot be assessed.",
-      "Write route({ method, path, auth, cache, budget, input, output, handler }) inline with literal policy fields and an inline handler; do not pass a named config object."));
+      "Write route({ method, path, auth, cache, budget, input, output, handler }) inline with literal policy fields and an inline or named exported handler; do not pass a named config object."));
     return ctx;
   }
   const method = literalString(props.get("method"));
@@ -835,25 +1234,28 @@ function checkEdgecapRoute(
       "route() method/path/auth/cache/input/output must be static literals in safe mode (method GET|HEAD|POST|PUT|PATCH|DELETE, path \"/...\", auth \"public\"|\"session\"|{role:\"admin\"}, cache \"none\"|{browser:<seconds>}); a computed or malformed policy cannot be proven (unknown = reject).",
       "Use literal method:\"GET\", path:\"/api/...\", auth:\"public\"|\"session\"|{role:\"admin\"}, cache:\"none\"|{browser:60}, with input/output schemas present."));
   }
-  // Named/imported/member handler references are never visited with this
-  // route context: raw env/caches/Response/fetch in their declaration
-  // would otherwise receive a green result (Dot PR26 P1).
-  if (ctx.handler && (ts.isArrowFunction(ctx.handler) || ts.isFunctionExpression(ctx.handler))) {
-    ctx.handlerParams = new Set();
-    for (const param of ctx.handler.parameters) {
-      if (ts.isIdentifier(param.name)) ctx.handlerParams.add(param.name.text);
-      else for (const el of param.name.elements) {
-        if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
-          ctx.handlerParams.add(el.name.text);
-        }
-      }
+  // Inline handler, or a named exported reference whose body resolves in
+  // the supplied sources (the extractor/emitter form). The resolved body
+  // is visited with this route context by the caller, so raw
+  // env/caches/Response/fetch in its declaration cannot false-pass
+  // (Dot PR26 P1). Anything unresolvable/dynamic is EC110 fail-closed.
+  const inlineHandler = ctx.handler &&
+    (ts.isArrowFunction(ctx.handler) || ts.isFunctionExpression(ctx.handler))
+    ? ctx.handler : undefined;
+  if (inlineHandler) {
+    ctx.handlerParams = handlerParamNames(inlineHandler);
+  } else if (ctx.handler) {
+    const resolved = resolveHandler(
+      mod, ctx.handler as ts.Expression, modulesByCanon, duplicatePaths, scopeDepth);
+    if (resolved) {
+      ctx.resolvedHandler = resolved;
+      ctx.handlerParams = handlerParamNames(resolved.fn);
     }
   }
-  if (safeMode && !(ctx.handler &&
-      (ts.isArrowFunction(ctx.handler) || ts.isFunctionExpression(ctx.handler)))) {
+  if (safeMode && !inlineHandler && !ctx.resolvedHandler) {
     out.push(diag(sf, ctx.handler ?? node, "EC110", "error",
-      "route() handler must be an inline function in safe mode; a named, imported, shorthand, or computed handler reference is never visited with route context, so raw capability use in its declaration is UNPROVEN.",
-      "Inline the handler: handler: async (ctx) => { ... } inside the route({...}) literal."));
+      "route() handler must be an inline function or a named exported handler whose body is supplied and resolvable (identifier, imported named/default, or namespace member from a supplied file) in safe mode; an unsupplied, unresolvable, mutated, or computed handler reference cannot be visited with route context, so raw capability use in its declaration is UNPROVEN.",
+      "Inline the handler (handler: async (ctx) => { ... }) or export it by name from a supplied file (export async function listProducts(ctx) { ... }) and reference it directly; include every transitive file in checkSourceFiles({ files })."));
   }
   // EC101 nonsuppressible
   if (ctx.auth !== undefined && ctx.auth !== "public" && ctx.cacheNone === false) {
@@ -1215,7 +1617,8 @@ function checkCall(
   // the local body transitively touches no raw capability. Imported or
   // unresolved delegation is EC110; approved contract calls (fail/sql/s)
   // and pure globals are exempt.
-  if (safeMode && route?.framework === "edgecap" && ts.isIdentifier(node.expression)) {
+  if (safeMode && route?.framework === "edgecap" && ts.isIdentifier(node.expression) &&
+      !isFetchCall(node)) {
     const callee = node.expression.text;
     if (!imports.allowed.has(callee) && !imports.routeNames.has(callee) &&
         !PURE_GLOBALS.has(callee)) {
