@@ -97,20 +97,33 @@ describe("template static app (GAP-5)", () => {
     const files = Object.entries(suppliedSources()).map(([path, source]) => ({ path, source }));
     const checked = checkSourceFiles({ files });
     const errors = checked.diagnostics.filter((d) => d.severity === "error");
-    // Conditional until PR #37 merges, pinned exact baseline tuples
-    // (Dot R1 P3): 6 named-handler EC110s at the route handler lines
-    // in src/app.ts + 1 EC111 media wire budget. Any new, moved, or
+    // PR #37 merged: named handlers accepted; remaining pinned tuples
+    // are ctx.repo/adapter member-delegation EC110s in handlers.ts
+    // + 1 EC111 media wire budget. Any new, moved, or
     // extra diagnostic fails here instead of hiding in a generic
     // pattern; replace with zero once #37 + repository-capability
     // checker + EC111 file-route exemption land.
     expect(errors.map((d) => [d.code, d.path, d.line])).toEqual([
-      ["EC110", "src/app.ts:115:16", 115],
-      ["EC110", "src/app.ts:125:16", 125],
       ["EC111", "src/app.ts:135:54", 135],
-      ["EC110", "src/app.ts:142:16", 142],
-      ["EC110", "src/app.ts:65:16", 65],
-      ["EC110", "src/app.ts:75:16", 75],
-      ["EC110", "src/app.ts:94:16", 94],
+      ["EC110", "src/handlers.ts:149:16", 149],
+      ["EC110", "src/handlers.ts:155:15", 155],
+      ["EC110", "src/handlers.ts:161:15", 161],
+      ["EC110", "src/handlers.ts:171:16", 171],
+      ["EC110", "src/handlers.ts:173:21", 173],
+      ["EC110", "src/handlers.ts:179:16", 179],
+      ["EC110", "src/handlers.ts:196:9", 196],
+      ["EC110", "src/handlers.ts:197:9", 197],
+      ["EC110", "src/handlers.ts:201:16", 201],
+      ["EC110", "src/handlers.ts:207:16", 207],
+      ["EC110", "src/handlers.ts:213:25", 213],
+      ["EC110", "src/handlers.ts:232:16", 232],
+      ["EC110", "src/handlers.ts:234:25", 234],
+      ["EC110", "src/handlers.ts:240:16", 240],
+      ["EC110", "src/handlers.ts:244:22", 244],
+      ["EC110", "src/handlers.ts:253:25", 253],
+      ["EC110", "src/handlers.ts:254:9", 254],
+      ["EC110", "src/handlers.ts:255:19", 255],
+      ["EC110", "src/handlers.ts:260:16", 260],
     ]);
     expect(errors.find((d) => d.code === "EC111")!.message).toContain(
       "budget.maxBytes=353624",
