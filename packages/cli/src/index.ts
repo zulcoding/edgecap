@@ -338,9 +338,13 @@ async function inlineModule(
       throw new CliError(
         `cannot bundle: unsupported import "${imp.specifier}" in ${relPath} (relative src + contract sql/fail only)`,
       );
-    const depRel = posix(
-      resolve(dirname(join(app.dir, relPath)), imp.specifier).slice(app.dir.length + 1),
-    ).replace(/\.js$/, ".ts");
+    const depAbs = resolve(dirname(join(app.dir, relPath)), imp.specifier);
+    const srcRoot = join(app.dir, "src");
+    if (depAbs !== srcRoot && !depAbs.startsWith(srcRoot + sep))
+      throw new CliError(
+        `cannot bundle: relative import "${imp.specifier}" in ${relPath} escapes app src/`,
+      );
+    const depRel = posix(depAbs.slice(app.dir.length + 1)).replace(/\.js$/, ".ts");
     const isNew = !seen.has(depRel);
     const dep = await inlineModule(depRel, app, seen, [...stack, relPath]);
     if (isNew) depCodes.push(dep.code);

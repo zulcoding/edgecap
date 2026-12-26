@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  bundleWorker,
   runCli,
   startDevServer,
   type CliIo,
@@ -394,4 +395,16 @@ export const SUFFIX = "susu";
     expect(broken.err.join(" ")).toMatch(/no archive written/);
     expect(await exists(join(dir, "broken.zip"))).toBe(false);
   }, 60_000);
+  it("bundle refuses relative imports escaping app src/", async () => {
+    await expect(
+      bundleWorker({
+        dir: "/tmp/edgecap-app",
+        entry: "src/app.ts",
+        files: {
+          "src/app.ts": 'import { x } from "../../outside.js"; export const y = x;',
+          "src/handlers.ts": "export const h = 1;",
+        },
+      }),
+    ).rejects.toThrow(/escapes app src/);
+  });
 });
