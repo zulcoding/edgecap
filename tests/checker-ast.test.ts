@@ -731,4 +731,379 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
     });
 
   });
+
+  // Fuzz PR39 known gap: safe mode did not flag ctx.env.DB.prepare(...)
+  // or process.env.<NAME> in handlers (frozen runtime ctx mitigated,
+  // checker must still reject raw env reach). Flip of the fuzz
+  // known-gap assertion is pending PR39; these are the checker tests.
+  describe("raw env access gap (ctx.env / process.env)", () => {
+    const inline = (body: string, params = "ctx"): string => routeHead + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (${params}) => { ${body} } });`;
+
+    it("inline handler: ctx.env chain, element access, alias, destructuring EC110", () => {
+      for (const body of [
+        `await ctx.env.DB.prepare("SELECT 1").first(); return { ok: true };`,
+        `const v = ctx.env.SECRET; return { ok: v.length > 0 };`,
+        `const v = ctx["env"].SECRET; return { ok: v.length > 0 };`,
+        `const e = ctx.env; await e.DB.prepare("SELECT 1").first(); return { ok: true };`,
+        `const c = ctx; const v = c.env.SECRET; return { ok: v.length > 0 };`,
+        `const { env } = ctx; const v = env.SECRET; return { ok: v.length > 0 };`,
+        `const { env: e } = ctx; const v = e.SECRET; return { ok: v.length > 0 };`,
+        `const { DB } = ctx.env; await DB.prepare("SELECT 1").first(); return { ok: true };`,
+        `let env; ({ env } = ctx); return { ok: env.SECRET.length > 0 };`,
+        `return { ok: ctx?.env.SECRET.length > 0 };`,
+        `const k = "env"; return { ok: ctx[k].SECRET.length > 0 };`,
+        `const c = { ...ctx }; return { ok: c.env.SECRET.length > 0 };`,
+        `const { ...rest } = ctx; return { ok: rest.env.SECRET.length > 0 };`,
+        `return { ok: Object.values(ctx).length > 0 };`,
+        `const c = Object.assign({}, ctx); return { ok: c.env.SECRET.length > 0 };`,
+      ]) {
+        expect(codes(inline(body)), body).toContain("EC110");
+        expect(run(inline(body)).ok, body).toBe(false);
+      }
+      // Handler parameter destructuring env directly (incl. rename).
+      expect(codes(inline(`return { ok: env.SECRET.length > 0 };`, "{ env }")))
+        .toContain("EC110");
+      expect(codes(inline(`return { ok: e.SECRET.length > 0 };`, "{ env: e }")))
+        .toContain("EC110");
+      // Any handler-param name, not just ctx.
+      expect(codes(inline(`const v = c.env.SECRET; return { ok: v.length > 0 };`, "c")))
+        .toContain("EC110");
+    });
+
+    it("inline handler: process.env / globalThis.process.env / import.meta.env EC110", () => {
+      for (const body of [
+        `const v = process.env.SECRET_KEY; return { ok: v.length > 0 };`,
+        `const v = process["env"].SECRET_KEY; return { ok: v.length > 0 };`,
+        `const v = globalThis.process.env.SECRET_KEY; return { ok: v.length > 0 };`,
+        `const v = globalThis["process"]["env"].SECRET_KEY; return { ok: v.length > 0 };`,
+        `const v = import.meta.env.SECRET_KEY; return { ok: v.length > 0 };`,
+        `const { env } = process; return { ok: env.SECRET_KEY.length > 0 };`,
+      ]) {
+        expect(codes(inline(body)), body).toContain("EC110");
+        expect(run(inline(body)).ok, body).toBe(false);
+      }
+    });
+
+    it("named handler + transitive local helper delegation EC110", () => {
+      const named = (handlerSource: string): SourceFileInput[] => [
+        {
+          path: "src/app.ts",
+          source: routeHead + `import { listProducts } from "./handlers.js";
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler: listProducts });`,
+        },
+        { path: "src/handlers.ts", source: handlerSource },
+      ];
+      for (const src of [
+        `export async function listProducts(ctx) {
+           await ctx.env.DB.prepare("SELECT 1").first(); return { ok: true }; }`,
+        `export async function listProducts(ctx) {
+           return { ok: process.env.SECRET_KEY.length > 0 }; }`,
+        `async function load(c) { return c.env.DB.prepare("SELECT 1").first(); }
+         export async function listProducts(ctx) { await load(ctx); return { ok: true }; }`,
+        `async function inner(c) { return c.env.SECRET; }
+         async function load(c) { return inner(c); }
+         export async function listProducts(ctx) {
+           const v = await load(ctx); return { ok: v.length > 0 }; }`,
+        `const service = { async load(c) { return c.env.SECRET; } };
+         export async function listProducts(ctx) {
+           const v = await service.load(ctx); return { ok: v.length > 0 }; }`,
+        `async function load({ env }) { return env.SECRET; }
+         export async function listProducts(ctx) {
+           const v = await load(ctx); return { ok: v.length > 0 }; }`,
+        `async function load(c) { const { env } = c; return env.SECRET; }
+         export async function listProducts(ctx) {
+           const v = await load(ctx); return { ok: v.length > 0 }; }`,
+      ]) {
+        const r = checkSourceFiles({ files: named(src) });
+        expect(r.diagnostics.map((d) => d.code), src).toContain("EC110");
+        expect(r.ok, src).toBe(false);
+      }
+      // Same-file helper delegation from an inline handler.
+      const localHelper = routeHead + `
+async function load(c) { return c.env.DB.prepare("SELECT 1").first(); }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => { await load(ctx); return { ok: true }; } });`;
+      expect(codes(localHelper)).toContain("EC110");
+    });
+
+    it("approved capabilities and plain data env field pass", () => {
+      const okSrc = inline(
+        "const rows = await ctx.db.query(sql`SELECT id FROM products LIMIT ${50}`);" +
+        ` const config = { env: "prod" };
+          return { ok: rows.length >= 0 && config.env === "prod" && ctx.user === null };`);
+      const r = run(okSrc);
+      expect(r.diagnostics).toEqual([]);
+      expect(r.ok).toBe(true);
+      // Pure local helper over data (no env reach) still delegates clean.
+      const pureHelper = routeHead + `
+function label(row) { return row.name.trim().toUpperCase(); }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: { query: s.obj({ name: s.str({ max: 80 }) }) },
+  output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: label({ name: ctx.input.query.name }).length > 0 }) });`;
+      expect(run(pureHelper).diagnostics).toEqual([]);
+    });
+
+    // Dot PR40 P1: module-scope capture read by a handler later.
+    it("module-initialization process.env/import.meta.env EC110 (named + inline handler)", () => {
+      for (const decl of [
+        `const MODE = process.env.MODE;`,
+        `const MODE = process["env"].MODE;`,
+        `const MODE = globalThis.process.env.MODE;`,
+        `const MODE = import.meta.env.MODE;`,
+        `const { env } = process; const MODE = env.MODE;`,
+        `const { env: e } = process; const MODE = e.MODE;`,
+        `const { MODE } = process.env;`,
+        `const { env } = import.meta; const MODE = env.MODE;`,
+        `let MODE; ({ MODE } = process.env);`,
+      ]) {
+        const src = routeHead + decl + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: MODE === "prod" }) });`;
+        expect(codes(src), decl).toContain("EC110");
+        expect(run(src).ok, decl).toBe(false);
+      }
+      // Named exported handler reading the captured module constant.
+      const named = routeHead + `const MODE = process.env.MODE;
+export async function listProducts(ctx) { return { ok: MODE === "prod" }; }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }), handler: listProducts });`;
+      expect(codes(named)).toContain("EC110");
+      expect(run(named).ok).toBe(false);
+      // Plain module config data under a different name passes.
+      const plain = routeHead + `const config = { env: { MODE: "local" } };
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: config.env.MODE === "local" }) });`;
+      expect(run(plain).diagnostics).toEqual([]);
+    });
+
+    // Dot PR40 P2: schema/profile field named env is plain data.
+    it("ctx.input/ctx.user env field read + destructuring passes; direct ctx.env still EC110", () => {
+      for (const body of [
+        `return { ok: ctx.input.body.env === "prod" };`,
+        `return { ok: ctx.user.env === "prod" };`,
+        `const c = ctx; return { ok: c.input.body.env === "prod" };`,
+        `const { env } = ctx.input.body; return { ok: env === "prod" };`,
+        `const { env: mode } = ctx.input.body; return { ok: mode === "prod" };`,
+        `const { input: { body: { env } } } = ctx; return { ok: env === "prod" };`,
+        `const { user: { env } } = ctx; return { ok: env === "prod" };`,
+        `let env; ({ env } = ctx.input.body); return { ok: env === "prod" };`,
+      ]) {
+        expect(run(inline(body)).diagnostics, body).toEqual([]);
+      }
+      // Handler parameter destructuring the plain-data path.
+      expect(run(inline(`return { ok: env === "prod" };`,
+        "{ input: { body: { env } } }")).diagnostics).toEqual([]);
+      // Helper delegation over plain data, incl. parameter destructure.
+      const helper = routeHead + `
+function modeOf(c) { return c.input.body.env; }
+function modeParam({ input: { body: { env } } }) { return env; }
+function modeLocal(c) { const { env } = c.input.body; return env; }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: modeOf(ctx) === modeParam(ctx) && modeLocal(ctx).length > 0 }) });`;
+      expect(run(helper).diagnostics).toEqual([]);
+      // Capability env stays raw in every shape, renamed helper param too.
+      for (const body of [
+        `return { ok: ctx.env.SECRET.length > 0 };`,
+        `const { env: e } = ctx; return { ok: e.SECRET.length > 0 };`,
+        `const { db: { env } } = ctx; return { ok: env.SECRET.length > 0 };`,
+        `const { env } = ctx.db; return { ok: env.SECRET.length > 0 };`,
+      ]) {
+        expect(codes(inline(body)), body).toContain("EC110");
+        expect(run(inline(body)).ok, body).toBe(false);
+      }
+      const renamedHelper = routeHead + `
+function load({ env: e }) { return e.SECRET; }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: (await load(ctx)).length > 0 }) });`;
+      expect(codes(renamedHelper)).toContain("EC110");
+      expect(run(renamedHelper).ok).toBe(false);
+      const renamedMethod = routeHead + `
+const service = { load({ env: e }) { return e.SECRET; } };
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: (await service.load(ctx)).length > 0 }) });`;
+      expect(codes(renamedMethod)).toContain("EC110");
+      expect(run(renamedMethod).ok).toBe(false);
+    });
+
+    // Dot PR40 R2 P1: execution timing is not inferred — actual global
+    // env is rejected at any depth in supplied generated modules.
+    it("global env spelling/alias banned any depth; differently named config passes", () => {
+      const routeUsing = (decl: string, expr: string): string => routeHead + decl + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: ${expr} === "prod" }) });`;
+      for (const [decl, expr] of [
+        [`function readMode() { return process.env.MODE; }
+          const MODE = readMode();`, "MODE"],
+        [`const MODE = (() => process.env.MODE)();`, "MODE"],
+        [`const MODE = (() => import.meta.env.MODE)();`, "MODE"],
+        [`function readMode() { const { env } = process; return env.MODE; }
+          const MODE = readMode();`, "MODE"],
+        // Never called at all: policy is syntactic, not timing-based.
+        [`function readMode() { return process.env.MODE; }`, `"prod"`],
+        // Parameter named process is unknown provenance, not a shadow.
+        [`function readMode(process) { return process.env.MODE; }`, `readMode({ env: { MODE: "prod" } })`],
+      ] as const) {
+        const src = routeUsing(decl, expr);
+        expect(codes(src), decl).toContain("EC110");
+        expect(run(src).ok, decl).toBe(false);
+      }
+      // Safe subset (Dot R4): even a truly shadowed local named
+      // process/globalThis and aliasing it are banned spelling; plain
+      // config under a different name passes.
+      for (const [decl, expr] of [
+        [`const process = { env: { MODE: "prod" } };
+          const MODE = process.env.MODE;`, "MODE"],
+        [`function readMode() {
+            const process = { env: { MODE: "prod" } };
+            return process.env.MODE;
+          }
+          const MODE = readMode();`, "MODE"],
+        [`const config = { env: { MODE: "prod" } };
+          const process = config;
+          const MODE = process.env.MODE;`, "MODE"],
+        [`const p = process;
+          const MODE = p.env.MODE;`, "MODE"],
+        [`const p = globalThis.process;
+          const MODE = p.env.MODE;`, "MODE"],
+        [`let p; p = process;
+          const MODE = p.env.MODE;`, "MODE"],
+        // Dot R4 exact leak: unrelated helper local process aliased
+        // from plain config must not remap the genuine global, direct
+        // or destructuring.
+        [`const config = { env: { MODE: "local" } };
+          function unrelated() {
+            const process = config;
+            return process.env.MODE;
+          }
+          const MODE = process.env.MODE;`, "MODE"],
+        [`const config = { env: { MODE: "local" } };
+          function unrelated() {
+            const process = config;
+            return process.env.MODE;
+          }
+          const { env } = process;
+          const MODE = env.MODE;`, "MODE"],
+        [`const config = { process: { env: { MODE: "local" } } };
+          function unrelated() {
+            const globalThis = config;
+            return globalThis.process.env.MODE;
+          }
+          const MODE = globalThis.process.env.MODE;`, "MODE"],
+      ] as const) {
+        const src = routeUsing(decl, expr);
+        expect(codes(src), decl).toContain("EC110");
+        expect(run(src).ok, decl).toBe(false);
+      }
+      const plainConfig = routeUsing(
+        `const config = { env: { MODE: "prod" } };
+         const c = config;
+         function readMode() { return c.env.MODE; }
+         const MODE = readMode();`, "MODE");
+      expect(run(plainConfig).diagnostics).toEqual([]);
+      // Dot R3 P1: an unrelated helper/block local `process` must not
+      // shadow the genuine global read in another scope.
+      for (const [decl, expr] of [
+        [`function unrelated() {
+            const process = { env: { MODE: "local" } };
+            return process.env.MODE;
+          }
+          const MODE = process.env.MODE;`, "MODE"],
+        [`function unrelated() {
+            const process = { env: { MODE: "local" } };
+            return process.env.MODE;
+          }
+          const { env } = process;
+          const MODE = env.MODE;`, "MODE"],
+        [`function unrelated() {
+            const globalThis = { process: { env: { MODE: "local" } } };
+            return globalThis.process.env.MODE;
+          }
+          const MODE = globalThis.process.env.MODE;`, "MODE"],
+        // Sibling block scope does not enclose the global read.
+        [`function readMode() {
+            { const process = { env: { MODE: "local" } }; }
+            return process.env.MODE;
+          }
+          const MODE = readMode();`, "MODE"],
+        // Unknown alias provenance fails closed even with a local
+        // same-named object elsewhere in the file.
+        [`function unrelated() {
+            const process = { env: { MODE: "local" } };
+            return process.env.MODE;
+          }
+          const p = process;
+          const MODE = p.env.MODE;`, "MODE"],
+      ] as const) {
+        const src = routeUsing(decl, expr);
+        expect(codes(src), decl).toContain("EC110");
+        expect(run(src).ok, decl).toBe(false);
+      }
+    });
+
+    // Dot PR40 R2 P2: projected plain-data helper argument provenance.
+    it("projected input helper mode({env:label}) passes; raw ctx argument EC110", () => {
+      const withHelper = (helper: string, call: string): string => routeHead + helper + `
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => ({ ok: ${call} === "prod" }) });`;
+      for (const [helper, call] of [
+        [`function mode({ env: label }) { return label; }`, `mode(ctx.input.body)`],
+        [`function mode({ env }) { return env; }`, `mode(ctx.input.body)`],
+        [`function mode(body) { return body.env; }`, `mode(ctx.input.body)`],
+        [`function mode({ env: label }) { return label; }`, `mode(ctx.user)`],
+        [`const service = { mode({ env: label }) { return label; } };`,
+          `service.mode(ctx.input.body)`],
+        // Transitive: outer helper projects its ctx-shaped parameter.
+        [`function mode({ env: label }) { return label; }
+          function load(c) { return mode(c.input.body); }`, `load(ctx)`],
+      ] as const) {
+        expect(run(withHelper(helper, call)).diagnostics, helper + call).toEqual([]);
+      }
+      // Local variable initialized from the projection.
+      const localVar = routeHead + `
+function mode({ env: label }) { return label; }
+export const r = route({ method: "GET", path: "/x", auth: "public",
+  cache: { browser: 60 }, budget: { internal: 1, external: 0, maxBytes: 0 },
+  input: {}, output: s.obj({ ok: s.bool() }),
+  handler: async (ctx) => { const body = ctx.input.body; return { ok: mode(body) === "prod" }; } });`;
+      expect(run(localVar).diagnostics).toEqual([]);
+      for (const [helper, call] of [
+        [`function mode({ env: label }) { return label; }`, `mode(ctx)`],
+        [`function mode(body) { return body.env; }`, `mode(ctx)`],
+        [`const service = { mode({ env: label }) { return label; } };`,
+          `service.mode(ctx)`],
+        // Unknown argument provenance proves nothing.
+        [`function mode({ env: label }) { return label; }
+          function load(data) { return mode(data); }`, `load(ctx)`],
+      ] as const) {
+        const src = withHelper(helper, call);
+        expect(codes(src), helper + call).toContain("EC110");
+        expect(run(src).ok, helper + call).toBe(false);
+      }
+    });
+  });
 });

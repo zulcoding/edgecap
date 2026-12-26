@@ -584,17 +584,168 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         childLoop = true;
       }
 
+      // Aliasing a global is banned in the safe subset (Dot PR40 R4):
+      // const p = process / const p = globalThis.process / p = process
+      // would let a differently-named root reach env through file-global
+      // name-only alias tables. Plain config uses a different name and
+      // a plain initializer, never the global spelling.
+      if (safeMode) {
+        const aliasInit = ts.isVariableDeclaration(node) ? node.initializer
+          : ts.isBinaryExpression(node) &&
+              node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? node.right
+          : undefined;
+        if (aliasInit !== undefined) {
+          const init = unwrapExpression(aliasInit);
+          const aliasesGlobal =
+            (ts.isIdentifier(init) &&
+              ["process", "globalThis", "window", "self"].includes(init.text)) ||
+            ((ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) &&
+              ts.isIdentifier(unwrapExpression(init.expression)) &&
+              ["globalThis", "window", "self"].includes(
+                (unwrapExpression(init.expression) as ts.Identifier).text) &&
+              accessedName(init) === "process");
+          if (aliasesGlobal) {
+            diagnostics.push(diag(sf, node, "EC110", "error",
+              "Aliasing a global (process/globalThis) in a supplied generated module reaches raw env/bindings outside any route's auth/cache/budget proof.",
+              "Use a differently named plain config object or declare config/secrets as contract capabilities; never alias the global."));
+          }
+        }
+      }
+
+      // Actual global raw env at ANY depth (Dot PR40 P1 R1+R2): a
+      // top-level `const MODE = process.env.MODE`, a helper called once
+      // during module initialization, and an IIFE are the same secret
+      // reach as reading it inside the handler, and execution timing
+      // cannot be inferred syntactically. Supplied generated modules
+      // get no process.env/globalThis.process.env/import.meta.env
+      // spelling anywhere (safe subset, Dot R4); plain config data
+      // under a different name is fine. Inside an
+      // edgecap route the route-context rule below reports it instead.
+      if (safeMode && route?.framework !== "edgecap") {
+        const moduleEnvDiag = (at: ts.Node): void => {
+          diagnostics.push(diag(sf, at, "EC110", "error",
+            "Raw global env access (process.env/import.meta.env) in a supplied generated module captures bindings/secrets outside any route's auth/cache/budget proof, at module initialization, in a helper, or in an IIFE alike.",
+            "Declare config/secrets as contract capabilities or route input; raw process secrets belong in locked template/deploy code, not generated modules."));
+        };
+        if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+            isRawEnvAccess(node, new Set(), delegates, imports)) {
+          moduleEnvDiag(node);
+        }
+        if (ts.isVariableDeclaration(node) && node.initializer &&
+            ts.isObjectBindingPattern(node.name) &&
+            destructuringRawEnv(bindingPaths(node.name), node.initializer,
+              new Set(), delegates, imports)) {
+          moduleEnvDiag(node);
+        }
+        if (ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isObjectLiteralExpression(node.left) &&
+            destructuringRawEnv(assignedPaths(node.left), node.right,
+              new Set(), delegates, imports)) {
+          moduleEnvDiag(node);
+        }
+      }
+
       // Raw bypass inside edgecap route handler
       if (route?.framework === "edgecap" && safeMode) {
+        const rawEnvDiag = (at: ts.Node): void => {
+          diagnostics.push(diag(sf, at, "EC110", "error",
+            "Raw env access (ctx.env/process.env/import.meta.env, including aliasing or destructuring the binding) inside an edgecap route handler bypasses contract capabilities (auth/cache/budget proof) and can reach bindings/secrets the route never declared.",
+            "Use approved capabilities only (ctx.db, ctx.kv, ctx.input, ctx.user, sql tag, fail); raw bindings and process secrets belong in locked template/deploy code, not generated routes."));
+        };
+        // A local variable named env/caches bound to proven plain data
+        // (const { env } = ctx.input.body) is a schema field, not the
+        // raw binding; every other bare env/caches reach is raw.
+        const plainBoundEnvName = (id: ts.Identifier): boolean =>
+          (id.text === "env" || id.text === "caches") &&
+          isPlainBoundName(id, route.handlerParams, delegates, imports);
         if (((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
               ts.isIdentifier(node.expression) &&
-              (node.expression.text === "env" || node.expression.text === "caches")) ||
+              (node.expression.text === "env" || node.expression.text === "caches") &&
+              !plainBoundEnvName(node.expression)) ||
             (ts.isVariableDeclaration(node) && node.initializer &&
               ts.isIdentifier(node.initializer) &&
-              (node.initializer.text === "env" || node.initializer.text === "caches"))) {
+              (node.initializer.text === "env" || node.initializer.text === "caches") &&
+              !plainBoundEnvName(node.initializer))) {
           diagnostics.push(diag(sf, node, "EC110", "error",
             "Raw env/caches access (including aliasing or destructuring the binding) inside an edgecap route handler bypasses contract capabilities (auth/cache/budget proof).",
             "Use ctx.input/ctx.user and approved capabilities (sql tag, generated client); raw bindings belong in locked template code, not generated routes."));
+        } else if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+            isRawEnvAccess(node, route.handlerParams, delegates, imports)) {
+          rawEnvDiag(node);
+        }
+        // Computed key on the capability object itself: ctx[k] with
+        // k = "env" reaches the same binding without naming it.
+        if (ts.isElementAccessExpression(node) &&
+            !ts.isStringLiteral(node.argumentExpression) &&
+            !ts.isNumericLiteral(node.argumentExpression)) {
+          const recv = unwrapExpression(node.expression);
+          if (ts.isIdentifier(recv)) {
+            const root = resolveAlias(recv.text, delegates);
+            if (route.handlerParams?.has(recv.text) || route.handlerParams?.has(root) ||
+                root === "process" ||
+                ["globalThis", "window", "self"].includes(root)) {
+              rawEnvDiag(node);
+            }
+          }
+        }
+        // Enumerating/copying the capability object wholesale:
+        // Object.values(ctx) / Object.assign({}, ctx) can reach env
+        // without naming it.
+        if (ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.expression) &&
+            node.expression.expression.text === "Object" &&
+            ["values", "entries", "keys", "assign", "getOwnPropertyDescriptor",
+              "getOwnPropertyDescriptors"].includes(node.expression.name.text) &&
+            node.arguments.some((arg) => {
+              const unwrapped = unwrapExpression(arg);
+              if (!ts.isIdentifier(unwrapped)) return false;
+              const root = resolveAlias(unwrapped.text, delegates);
+              return route.handlerParams?.has(unwrapped.text) === true ||
+                route.handlerParams?.has(root) === true || root === "process" ||
+                ["globalThis", "window", "self"].includes(root);
+            })) {
+          rawEnvDiag(node);
+        }
+        // Destructuring the binding out: const { env } = ctx,
+        // const { env: e } = c, const { DB } = ctx.env, ({ env } = ctx),
+        // and a handler parameter that destructures env directly
+        // (handler: async ({ env: e }) => e.DB...). Path-aware: env under
+        // ctx.input/ctx.user is plain schema/profile data, not the binding.
+        if (ts.isVariableDeclaration(node) && node.initializer &&
+            ts.isObjectBindingPattern(node.name) &&
+            destructuringRawEnv(bindingPaths(node.name), node.initializer,
+              route.handlerParams, delegates, imports)) {
+          rawEnvDiag(node);
+        }
+        if (ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isObjectLiteralExpression(node.left) &&
+            destructuringRawEnv(assignedPaths(node.left), node.right,
+              route.handlerParams, delegates, imports)) {
+          rawEnvDiag(node);
+        }
+        if (ts.isParameter(node) && ts.isObjectBindingPattern(node.name) &&
+            pathsExtractRawEnv(bindingPaths(node.name), []) &&
+            (node.parent === route.handler || node.parent === route.resolvedHandler?.fn)) {
+          rawEnvDiag(node);
+        }
+        // Passing/returning the bare binding: helper(env), return env.
+        // (Receiver position env.DB is the access rule above; declaration
+        // alias const e = env is covered there too.)
+        if (ts.isIdentifier(node) && (node.text === "env" || node.text === "caches") &&
+            !plainBoundEnvName(node) &&
+            node.parent !== undefined &&
+            !((ts.isPropertyAccessExpression(node.parent) ||
+                ts.isElementAccessExpression(node.parent)) &&
+              node.parent.expression === node) &&
+            !(ts.isVariableDeclaration(node.parent) && node.parent.name === node) &&
+            !(ts.isVariableDeclaration(node.parent) && node.parent.initializer === node) &&
+            !ts.isBindingElement(node.parent) && !ts.isParameter(node.parent) &&
+            !ts.isShorthandPropertyAssignment(node.parent) &&
+            !("name" in node.parent && node.parent.name === node)) {
+          rawEnvDiag(node);
         }
         if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Response") {
           diagnostics.push(diag(sf, node, "EC110", "error",
@@ -702,12 +853,14 @@ function collectImports(sf: ts.SourceFile): ImportBindings {
 function collectLocalFunctions(sf: ts.SourceFile): Map<string, ts.Node> {
   const out = new Map<string, ts.Node>();
   const walk = (node: ts.Node): void => {
+    // Store the whole function node, not just the body: a renamed env
+    // parameter destructure (load({ env: e })) is part of the proof.
     if (ts.isFunctionDeclaration(node) && node.name && node.body) {
-      out.set(node.name.text, node.body);
+      out.set(node.name.text, node);
     }
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
         (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) {
-      out.set(node.name.text, node.initializer.body);
+      out.set(node.name.text, node.initializer);
     }
     ts.forEachChild(node, walk);
   };
@@ -748,11 +901,11 @@ function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
         ? `${prefix}.${prop.name.text}` : undefined;
       if (key === undefined) continue;
       if ((ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) && prop.body) {
-        out.objectMethods.set(key, prop.body);
+        out.objectMethods.set(key, prop);
       } else if (ts.isPropertyAssignment(prop)) {
         const init = prop.initializer;
         if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-          out.objectMethods.set(key, init.body);
+          out.objectMethods.set(key, init);
         } else if (ts.isObjectLiteralExpression(init)) {
           collectObject(key, init);
         } else if (ts.isIdentifier(init) && out.functions.has(init.text)) {
@@ -768,13 +921,13 @@ function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
       if ((ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member)) &&
           member.body && member.name &&
           (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) {
-        out.classMethods.set(`${className}.${member.name.text}`, member.body);
+        out.classMethods.set(`${className}.${member.name.text}`, member);
       }
       // Arrow-function class fields: load = async () => { ... }
       if (ts.isPropertyDeclaration(member) && member.initializer &&
           (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer)) &&
           member.name && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) {
-        out.classMethods.set(`${className}.${member.name.text}`, member.initializer.body);
+        out.classMethods.set(`${className}.${member.name.text}`, member.initializer);
       }
     }
   };
@@ -783,11 +936,28 @@ function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       const name = node.name.text;
       const init = node.initializer;
-      if (ts.isObjectLiteralExpression(init)) collectObject(name, init);
+      if (ts.isObjectLiteralExpression(init)) {
+        collectObject(name, init);
+        // const c = { ...ctx }: spread copy still reaches ctx.env.
+        for (const prop of init.properties) {
+          if (ts.isSpreadAssignment(prop) && ts.isIdentifier(prop.expression)) {
+            out.aliases.set(name, prop.expression.text);
+          }
+        }
+      }
       else if (ts.isIdentifier(init)) out.aliases.set(name, init.text);
       else if (ts.isNewExpression(init) && ts.isIdentifier(init.expression)) {
         out.instanceClass.set(name, init.expression.text);
       } else if (ts.isClassExpression(init)) collectClass(name, init.members);
+    }
+    // const { ...rest } = ctx: rest.env is still the raw binding.
+    if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) &&
+        node.initializer && ts.isIdentifier(node.initializer)) {
+      for (const el of node.name.elements) {
+        if (el.dotDotDotToken && ts.isIdentifier(el.name)) {
+          out.aliases.set(el.name.text, node.initializer.text);
+        }
+      }
     }
     // service.load = async () => { ... } after declaration
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -795,11 +965,650 @@ function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
         (ts.isArrowFunction(node.right) || ts.isFunctionExpression(node.right))) {
       out.objectNames.add(node.left.expression.text);
       out.objectMethods.set(
-        `${node.left.expression.text}.${node.left.name.text}`, node.right.body);
+        `${node.left.expression.text}.${node.left.name.text}`, node.right);
     }
     ts.forEachChild(node, walk);
   };
   walk(sf);
+  return out;
+}
+
+function unwrapExpression(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) ||
+      ts.isSatisfiesExpression(current) || ts.isNonNullExpression(current) ||
+      ts.isTypeAssertionExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+/**
+ * Is this access node the innermost raw `env` reach — `ctx.env`,
+ * `c.foo.env`, `ctx["env"]`, `process.env`, `globalThis.process.env`,
+ * `import.meta.env` — rather than an approved capability (`ctx.db`,
+ * `ctx.kv`, `ctx.input`, `ctx.user`)? Only the node whose accessed name
+ * is exactly "env" qualifies, so `ctx.env.DB.prepare(...)` reports once
+ * at `ctx.env`. Roots are alias-resolved (`const c = ctx; c.env`).
+ * `ctx.input...env` / `ctx.user...env` is validated plain data (a schema
+ * field literally named env), never the raw binding.
+ *
+ * With handlerParams (route context) the root must be a handler
+ * parameter or the process/global/import.meta env source; a plain data
+ * field (`config.env` on a local object) is not raw access. Without
+ * handlerParams (proving a delegated helper body, where parameter
+ * provenance is unknown) any `x.env` chain whose root is not proven
+ * local data / an approved import is raw: `load(ctx)` must not smuggle
+ * `ctx.env` past the route that qualified the delegation.
+ */
+function isRawEnvAccess(
+  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  handlerParams: Set<string> | undefined,
+  delegates: LocalDelegates,
+  imports: ImportBindings,
+  plainRoots: Set<string> = new Set(),
+): boolean {
+  if (accessedName(node) !== "env") return false;
+  const receiver = unwrapExpression(node.expression);
+  if (ts.isMetaProperty(receiver)) {
+    return receiver.keywordToken === ts.SyntaxKind.ImportKeyword &&
+      receiver.name.text === "meta"; // import.meta.env
+  }
+  const segments: (string | undefined)[] = [];
+  let cursor: ts.Expression = receiver;
+  while (ts.isPropertyAccessExpression(cursor) || ts.isElementAccessExpression(cursor)) {
+    segments.unshift(accessedName(cursor));
+    cursor = unwrapExpression(cursor.expression);
+  }
+  if (!ts.isIdentifier(cursor)) return false;
+  // Parameter proven plain data at the call site (mode(ctx.input.body)
+  // with function mode(body) { return body.env }): not the binding.
+  if (plainRoots.has(cursor.text)) return false;
+  // Safe subset (Dot PR40 R4): spelling a global env path is banned
+  // outright, decided BEFORE name-only alias resolution — delegates
+  // alias/object collections span every lexical scope, so an unrelated
+  // helper's local `process = config` alias must never remap the
+  // genuine module global, and a shadowed local named process/globalThis
+  // is not distinguished either. Plain config uses a different name
+  // (config.env passes below). Aliasing a global is banned at the
+  // declaration/assignment site (see visit).
+  if (cursor.text === "process" && segments.length === 0) return true;
+  if (["globalThis", "window", "self"].includes(cursor.text) &&
+      segments.length === 1 && segments[0] === "process") return true;
+  // Approved plain-data roots: ctx.input.body.env / ctx.user.env is a
+  // validated schema/profile field, not the raw binding (Dot PR40 P2).
+  if (segments[0] === "input" || segments[0] === "user") return false;
+  const root = resolveAlias(cursor.text, delegates);
+  if (handlerParams?.has(cursor.text) || handlerParams?.has(root)) return true;
+  const shadowedLocal = delegates.objectNames.has(root) ||
+    delegates.functions.has(root) || delegates.instanceClass.has(root) ||
+    imports.allowed.has(root);
+  // Alias root resolving to a global (const p = process; p.env): the
+  // alias declaration itself is banned, and this stays fail-closed
+  // unless the aliased name is a lexically proven plain shadow.
+  if (root === "process" && segments.length === 0 &&
+      !isShadowedGlobalName(cursor, delegates, imports)) return true;
+  if (["globalThis", "window", "self"].includes(root) &&
+      segments.length === 1 && segments[0] === "process" &&
+      !isShadowedGlobalName(cursor, delegates, imports)) return true;
+  if (handlerParams === undefined) return !shadowedLocal;
+  return false;
+}
+
+/** Leaf property paths a binding pattern extracts, e.g. {input:{body:{env}}} -> [["input","body","env"]]. Rest elements are alias-tracked elsewhere and excluded; a computed key is an undefined segment. */
+function bindingPaths(
+  pattern: ts.ObjectBindingPattern,
+  prefix: (string | undefined)[] = [],
+): (string | undefined)[][] {
+  const out: (string | undefined)[][] = [];
+  for (const el of pattern.elements) {
+    if (el.dotDotDotToken) continue;
+    const prop = el.propertyName
+      ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
+          ? el.propertyName.text : undefined)
+      : ts.isIdentifier(el.name) ? el.name.text : undefined;
+    const path = [...prefix, prop];
+    if (ts.isObjectBindingPattern(el.name)) out.push(...bindingPaths(el.name, path));
+    else out.push(path);
+  }
+  return out;
+}
+
+/** Leaf property paths an assignment destructuring extracts: ({input:{body:{env}}} = ctx). */
+function assignedPaths(
+  obj: ts.ObjectLiteralExpression,
+  prefix: (string | undefined)[] = [],
+): (string | undefined)[][] {
+  const out: (string | undefined)[][] = [];
+  for (const prop of obj.properties) {
+    if (ts.isSpreadAssignment(prop)) continue;
+    const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+      ? prop.name.text : undefined;
+    const path = [...prefix, name];
+    if (ts.isPropertyAssignment(prop) && ts.isObjectLiteralExpression(prop.initializer)) {
+      out.push(...assignedPaths(prop.initializer, path));
+    } else {
+      out.push(path);
+    }
+  }
+  return out;
+}
+
+/**
+ * Does an extracted path reach the raw env slot? The effective path is
+ * source segments + pattern path. Anything under an approved plain-data
+ * root (input/user) is schema/profile data, env field included. Else an
+ * `env` segment anywhere, or a computed key that could name env, is raw:
+ * {env} / {env:e} / {db:{env}} from ctx, {env} from ctx.db, {MODE} from
+ * process.env.
+ */
+function pathsExtractRawEnv(
+  paths: (string | undefined)[][],
+  sourceSegments: (string | undefined)[],
+): boolean {
+  return paths.some((path) => {
+    const effective = [...sourceSegments, ...path];
+    if (effective[0] === "input" || effective[0] === "user") return false;
+    return effective.includes("env") || effective.includes(undefined);
+  });
+}
+
+interface SourceChain {
+  rootText: string;
+  root: string;
+  rootNode: ts.Identifier | undefined;
+  segments: (string | undefined)[];
+  meta: boolean;
+}
+
+function sourceChain(source: ts.Expression, delegates: LocalDelegates): SourceChain | undefined {
+  const unwrapped = unwrapExpression(source);
+  if (ts.isMetaProperty(unwrapped)) {
+    return { rootText: "import.meta", root: "import.meta", rootNode: undefined, segments: [], meta: true };
+  }
+  const segments: (string | undefined)[] = [];
+  let cursor: ts.Expression = unwrapped;
+  while (ts.isPropertyAccessExpression(cursor) || ts.isElementAccessExpression(cursor)) {
+    segments.unshift(accessedName(cursor));
+    cursor = unwrapExpression(cursor.expression);
+  }
+  if (!ts.isIdentifier(cursor)) return undefined;
+  return {
+    rootText: cursor.text,
+    // Global spelling is never remapped through the file-global alias
+    // table (Dot PR40 R4 destructuring leak).
+    root: ["process", "globalThis", "window", "self"].includes(cursor.text)
+      ? cursor.text
+      : resolveAlias(cursor.text, delegates),
+    rootNode: cursor,
+    segments,
+    meta: false,
+  };
+}
+
+/**
+ * Does destructuring `paths` out of `source` reach raw env?
+ * `const { env } = ctx`, `const { env: e } = c`, `({ env } = ctx)`,
+ * `const { DB } = ctx.env`, `const { env } = process` are raw;
+ * `const { env } = ctx.input.body` and
+ * `const { input: { body: { env } } } = ctx` are plain data.
+ */
+function destructuringRawEnv(
+  paths: (string | undefined)[][],
+  source: ts.Expression,
+  handlerParams: Set<string> | undefined,
+  delegates: LocalDelegates,
+  imports: ImportBindings,
+  plainRoots: Set<string> = new Set(),
+): boolean {
+  const chain = sourceChain(source, delegates);
+  if (chain === undefined) return false;
+  if (chain.meta) return pathsExtractRawEnv(paths, []);
+  if (plainRoots.has(chain.rootText)) return false;
+  // Global spelling destructuring is banned outright (safe subset);
+  // only an alias root may claim a lexically proven plain shadow.
+  if ((chain.root === "process" ||
+        ["globalThis", "window", "self"].includes(chain.root)) &&
+      chain.rootText !== chain.root &&
+      chain.rootNode !== undefined &&
+      isShadowedGlobalName(chain.rootNode, delegates, imports)) return false;
+  const shadowedLocal = delegates.objectNames.has(chain.root) ||
+    delegates.functions.has(chain.root) || delegates.instanceClass.has(chain.root) ||
+    imports.allowed.has(chain.root);
+  if (handlerParams?.has(chain.rootText) || handlerParams?.has(chain.root)) {
+    return pathsExtractRawEnv(paths, chain.segments);
+  }
+  if (chain.root === "process" ||
+      ["globalThis", "window", "self"].includes(chain.root)) {
+    return pathsExtractRawEnv(paths, chain.segments);
+  }
+  // Helper-body mode: unknown provenance root (a parameter the handler
+  // may have filled with ctx) is raw unless proven local data/approved.
+  if (handlerParams === undefined && !shadowedLocal) {
+    return pathsExtractRawEnv(paths, chain.segments);
+  }
+  return false;
+}
+
+/** Path of the binding element that binds `name`, if any. */
+function bindingPathForName(
+  pattern: ts.ObjectBindingPattern,
+  name: string,
+  prefix: (string | undefined)[] = [],
+): (string | undefined)[] | undefined {
+  for (const el of pattern.elements) {
+    const prop = el.propertyName
+      ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
+          ? el.propertyName.text : undefined)
+      : ts.isIdentifier(el.name) ? el.name.text : undefined;
+    const path = [...prefix, prop];
+    if (ts.isIdentifier(el.name) && el.name.text === name) return path;
+    if (ts.isObjectBindingPattern(el.name)) {
+      const nested = bindingPathForName(el.name, name, path);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
+/** Path of the assignment target that binds `name`, if any. */
+function assignedPathForName(
+  obj: ts.ObjectLiteralExpression,
+  name: string,
+  prefix: (string | undefined)[] = [],
+): (string | undefined)[] | undefined {
+  for (const prop of obj.properties) {
+    if (ts.isSpreadAssignment(prop)) continue;
+    const propName = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+      ? prop.name.text : undefined;
+    const path = [...prefix, propName];
+    if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === name) return path;
+    if (ts.isPropertyAssignment(prop)) {
+      if (ts.isIdentifier(prop.initializer) && prop.initializer.text === name) return path;
+      if (ts.isObjectLiteralExpression(prop.initializer)) {
+        const nested = assignedPathForName(prop.initializer, name, path);
+        if (nested !== undefined) return nested;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Is identifier `name` (env/caches) bound in an enclosing scope to proven
+ * plain data — `const { env } = ctx.input.body`, handler parameter
+ * `{ input: { body: { env } } }`, `const env = config.env` — rather than
+ * the raw binding? The first enclosing scope that binds the name decides;
+ * a raw binding there (parameter `env`, `const { env } = ctx`) is not
+ * plain. This keeps the bare-identifier rule from flagging a schema
+ * field that happens to be named env.
+ */
+function isPlainBoundName(
+  node: ts.Identifier,
+  handlerParams: Set<string> | undefined,
+  delegates: LocalDelegates,
+  imports: ImportBindings,
+): boolean {
+  const name = node.text;
+  const initializerIsRaw = (init: ts.Expression): boolean => {
+    const unwrapped = unwrapExpression(init);
+    if (ts.isIdentifier(unwrapped)) {
+      return ["env", "caches", "process", "globalThis", "window", "self"]
+        .includes(unwrapped.text);
+    }
+    return (ts.isPropertyAccessExpression(unwrapped) ||
+        ts.isElementAccessExpression(unwrapped)) &&
+      isRawEnvAccess(unwrapped, handlerParams, delegates, imports);
+  };
+  // Returns true/false when this scope binds `name`, undefined otherwise.
+  const scopeBinding = (scope: ts.Node): boolean | undefined => {
+    let result: boolean | undefined;
+    const consider = (plain: boolean): void => {
+      if (result === undefined) result = plain;
+    };
+    if (isFunctionLikeNode(scope)) {
+      const fn = scope as ts.FunctionLikeDeclaration;
+      for (const param of fn.parameters) {
+        if (ts.isIdentifier(param.name) && param.name.text === name) consider(false);
+        if (ts.isObjectBindingPattern(param.name)) {
+          const path = bindingPathForName(param.name, name);
+          if (path !== undefined) consider(!pathsExtractRawEnv([path], []));
+        }
+      }
+    }
+    const walk = (n: ts.Node): void => {
+      if (result !== undefined) return;
+      if (n !== scope && isFunctionLikeNode(n)) return; // nested scope decides itself
+      if (ts.isVariableDeclaration(n)) {
+        if (ts.isIdentifier(n.name) && n.name.text === name && n.initializer) {
+          consider(!initializerIsRaw(n.initializer));
+        } else if (ts.isObjectBindingPattern(n.name) && n.initializer &&
+            bindingPathForName(n.name, name) !== undefined) {
+          consider(!destructuringRawEnv(bindingPaths(n.name), n.initializer,
+            handlerParams, delegates, imports));
+        }
+      }
+      if (ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isObjectLiteralExpression(n.left) &&
+          assignedPathForName(n.left, name) !== undefined) {
+        consider(!destructuringRawEnv(assignedPaths(n.left), n.right,
+          handlerParams, delegates, imports));
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(scope);
+    return result;
+  };
+  let cursor: ts.Node | undefined = node.parent;
+  while (cursor !== undefined) {
+    if (isFunctionLikeNode(cursor) || ts.isSourceFile(cursor)) {
+      const bound = scopeBinding(cursor);
+      if (bound !== undefined) return bound;
+    }
+    cursor = cursor.parent;
+  }
+  return false;
+}
+
+/**
+ * Is this `process`/`globalThis`/`window`/`self` identifier shadowed by a
+ * proven plain LEXICAL binding (`const process = { env: { MODE: "x" } }`
+ * in an enclosing block/function/module scope, an approved-package
+ * import, a local function/class of that name) rather than the actual
+ * global? Resolution walks enclosing scopes only: a same-named binding
+ * in an unrelated helper or sibling block does not shadow, a parameter
+ * of that name / unproven import (node:process) / unknown initializer
+ * (const process = getProcess()) is bound but NOT a proven shadow, and
+ * unknown alias provenance fails closed. Alias chains recurse through
+ * the initializer identifier's own lexical scope (const p = process
+ * where that process is the plain object).
+ */
+function isShadowedGlobalName(
+  node: ts.Identifier,
+  delegates: LocalDelegates,
+  imports: ImportBindings,
+  seen: Set<string> = new Set(),
+): boolean {
+  const name = node.text;
+  if (seen.has(name)) return false;
+  seen.add(name);
+  const initializerIsPlainShadow = (init: ts.Expression): boolean => {
+    const unwrapped = unwrapExpression(init);
+    if (ts.isObjectLiteralExpression(unwrapped) || ts.isArrayLiteralExpression(unwrapped) ||
+        ts.isStringLiteral(unwrapped) || ts.isNumericLiteral(unwrapped)) return true;
+    if (ts.isIdentifier(unwrapped)) {
+      if (["process", "globalThis", "window", "self"].includes(unwrapped.text)) {
+        return isShadowedGlobalName(unwrapped, delegates, imports, seen);
+      }
+      if (["env", "caches"].includes(unwrapped.text)) return false;
+      return delegates.objectNames.has(unwrapped.text) ||
+        delegates.functions.has(unwrapped.text) ||
+        delegates.instanceClass.has(unwrapped.text) ||
+        imports.allowed.has(unwrapped.text);
+    }
+    if (ts.isPropertyAccessExpression(unwrapped) || ts.isElementAccessExpression(unwrapped)) {
+      const chain = sourceChain(unwrapped, delegates);
+      if (chain === undefined || chain.meta) return false;
+      if (chain.segments[0] === "input" || chain.segments[0] === "user") return true;
+      if (chain.segments.includes("env") || chain.segments.includes(undefined)) return false;
+      return delegates.objectNames.has(chain.root) || imports.allowed.has(chain.root);
+    }
+    return false; // call/new/conditional: unknown provenance, fail closed
+  };
+  // Binding declared directly in a statement list (one lexical block):
+  // true = proven plain shadow, false = bound but unproven, undefined =
+  // not bound here. Nested blocks/functions are separate scopes.
+  const statementListBinding = (
+    statements: readonly ts.Statement[],
+  ): boolean | undefined => {
+    for (const stmt of statements) {
+      if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+        const clause = stmt.importClause;
+        const bound: string[] = [];
+        if (clause.name) bound.push(clause.name.text);
+        if (clause.namedBindings) {
+          if (ts.isNamespaceImport(clause.namedBindings)) bound.push(clause.namedBindings.name.text);
+          else for (const el of clause.namedBindings.elements) bound.push(el.name.text);
+        }
+        if (bound.includes(name)) return imports.allowed.has(name);
+      }
+      if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+          stmt.name?.text === name) return true;
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name) && decl.name.text === name) {
+            return decl.initializer !== undefined &&
+              initializerIsPlainShadow(decl.initializer);
+          }
+          if (ts.isObjectBindingPattern(decl.name) &&
+              bindingPathForName(decl.name, name) !== undefined) {
+            return false; // destructured provenance unknown for a global name
+          }
+        }
+      }
+    }
+    return undefined;
+  };
+  // `var` hoists to the enclosing function/module: scan that body for var
+  // declarations of this name outside nested functions.
+  const varBinding = (scope: ts.Node): boolean | undefined => {
+    let result: boolean | undefined;
+    const walk = (n: ts.Node): void => {
+      if (result !== undefined) return;
+      if (n !== scope && isFunctionLikeNode(n)) return;
+      if (ts.isVariableDeclarationList(n) &&
+          (n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
+        for (const decl of n.declarations) {
+          if (ts.isIdentifier(decl.name) && decl.name.text === name) {
+            result = decl.initializer !== undefined &&
+              initializerIsPlainShadow(decl.initializer);
+            return;
+          }
+        }
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(scope);
+    return result;
+  };
+  let cursor: ts.Node | undefined = node.parent;
+  while (cursor !== undefined) {
+    if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor) ||
+        ts.isCaseBlock(cursor)) {
+      const bound = ts.isCaseBlock(cursor)
+        ? cursor.clauses.reduce<boolean | undefined>(
+            (acc, clause) => acc ?? statementListBinding(clause.statements), undefined)
+        : statementListBinding(cursor.statements);
+      if (bound !== undefined) return bound;
+      if (ts.isSourceFile(cursor)) {
+        const varBound = varBinding(cursor);
+        if (varBound !== undefined) return varBound;
+      }
+    } else if (isFunctionLikeNode(cursor)) {
+      const fn = cursor as ts.FunctionLikeDeclaration;
+      if ((ts.isFunctionExpression(cursor)) && cursor.name?.text === name) return true;
+      for (const param of fn.parameters) {
+        if (bindingNames(param.name).includes(name)) return false;
+      }
+      const varBound = varBinding(cursor);
+      if (varBound !== undefined) return varBound;
+    } else if (ts.isClassExpression(cursor) && cursor.name?.text === name) {
+      return true;
+    } else if (ts.isCatchClause(cursor) && cursor.variableDeclaration &&
+        bindingNames(cursor.variableDeclaration.name).includes(name)) {
+      return false;
+    } else if ((ts.isForStatement(cursor) || ts.isForOfStatement(cursor) ||
+        ts.isForInStatement(cursor)) && cursor.initializer &&
+        ts.isVariableDeclarationList(cursor.initializer)) {
+      for (const decl of cursor.initializer.declarations) {
+        if (bindingNames(decl.name).includes(name)) {
+          return decl.initializer !== undefined &&
+            initializerIsPlainShadow(decl.initializer);
+        }
+      }
+    }
+    cursor = cursor.parent;
+  }
+  return false;
+}
+
+/** Parameter bindings proven plain data by the call-site argument. */
+interface PlainParams {
+  names: Set<string>;
+  patterns: Set<ts.Node>;
+}
+
+function bindingNames(pattern: ts.BindingName, out: string[] = []): string[] {
+  if (ts.isIdentifier(pattern)) out.push(pattern.text);
+  else for (const el of pattern.elements) {
+    if (ts.isBindingElement(el)) bindingNames(el.name, out);
+  }
+  return out;
+}
+
+/**
+ * Conservative plain-data argument provenance for helper delegation
+ * (Dot PR40 P2 R2): mode(ctx.input.body) / mode(ctx.user) / a local
+ * variable initialized from those / an object or array literal of plain
+ * values proves the callee parameter is validated data, so
+ * mode({ env: label }) is a schema field read. mode(ctx), mode(ctx.env),
+ * mode(ctx.db), an unknown identifier/call result prove nothing.
+ * Inside a helper (handlerParams undefined) an input/user projection of
+ * an unknown parameter (c.input.body) is still the approved shape.
+ */
+function isPlainDataArgument(
+  arg: ts.Expression,
+  handlerParams: Set<string> | undefined,
+  delegates: LocalDelegates,
+  imports: ImportBindings,
+  outerPlainRoots: Set<string>,
+  depth = 0,
+): boolean {
+  if (depth > 8) return false;
+  const node = unwrapExpression(arg);
+  if (ts.isStringLiteral(node) || ts.isNumericLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node) ||
+      node.kind === ts.SyntaxKind.TrueKeyword ||
+      node.kind === ts.SyntaxKind.FalseKeyword ||
+      node.kind === ts.SyntaxKind.NullKeyword) return true;
+  if (ts.isObjectLiteralExpression(node)) {
+    return node.properties.every((prop) => {
+      if (ts.isSpreadAssignment(prop)) {
+        return isPlainDataArgument(prop.expression, handlerParams, delegates, imports,
+          outerPlainRoots, depth + 1);
+      }
+      if (ts.isPropertyAssignment(prop)) {
+        return isPlainDataArgument(prop.initializer, handlerParams, delegates, imports,
+          outerPlainRoots, depth + 1);
+      }
+      if (ts.isShorthandPropertyAssignment(prop)) {
+        return isPlainDataArgument(prop.name, handlerParams, delegates, imports,
+          outerPlainRoots, depth + 1);
+      }
+      return false; // method/getter value: not plain data
+    });
+  }
+  if (ts.isArrayLiteralExpression(node)) {
+    return node.elements.every((el) =>
+      isPlainDataArgument(el, handlerParams, delegates, imports, outerPlainRoots, depth + 1));
+  }
+  if (ts.isConditionalExpression(node)) {
+    return isPlainDataArgument(node.whenTrue, handlerParams, delegates, imports,
+        outerPlainRoots, depth + 1) &&
+      isPlainDataArgument(node.whenFalse, handlerParams, delegates, imports,
+        outerPlainRoots, depth + 1);
+  }
+  if (ts.isBinaryExpression(node) &&
+      [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken,
+        ts.SyntaxKind.AmpersandAmpersandToken].includes(node.operatorToken.kind)) {
+    return isPlainDataArgument(node.left, handlerParams, delegates, imports,
+        outerPlainRoots, depth + 1) &&
+      isPlainDataArgument(node.right, handlerParams, delegates, imports,
+        outerPlainRoots, depth + 1);
+  }
+  if (ts.isIdentifier(node)) {
+    if (outerPlainRoots.has(node.text)) return true;
+    if (node.text === "undefined") return true;
+    if ((node.text === "env" || node.text === "caches") &&
+        isPlainBoundName(node, handlerParams, delegates, imports)) return true;
+    if (handlerParams?.has(node.text)) return false; // ctx itself
+    if (imports.allowed.has(node.text)) return true;
+    if (imports.unproven.has(node.text)) return false;
+    // Local variable: provenance is its initializer, first binding scope.
+    let cursor: ts.Node | undefined = node.parent;
+    while (cursor !== undefined) {
+      if (isFunctionLikeNode(cursor) || ts.isSourceFile(cursor)) {
+        let found: boolean | undefined;
+        const walk = (n: ts.Node): void => {
+          if (found !== undefined) return;
+          if (n !== cursor && isFunctionLikeNode(n)) return;
+          if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) &&
+              n.name.text === node.text) {
+            found = n.initializer !== undefined &&
+              isPlainDataArgument(n.initializer, handlerParams, delegates, imports,
+                outerPlainRoots, depth + 1);
+            return;
+          }
+          if (ts.isVariableDeclaration(n) && ts.isObjectBindingPattern(n.name) &&
+              n.initializer && bindingPathForName(n.name, node.text) !== undefined) {
+            const path = bindingPathForName(n.name, node.text)!;
+            found = !pathsExtractRawEnv([path], []) &&
+              isPlainDataArgument(n.initializer, handlerParams, delegates, imports,
+                outerPlainRoots, depth + 1);
+            return;
+          }
+          ts.forEachChild(n, walk);
+        };
+        if (isFunctionLikeNode(cursor)) {
+          const fn = cursor as ts.FunctionLikeDeclaration;
+          for (const param of fn.parameters) {
+            if (bindingNames(param.name).includes(node.text)) found = false;
+          }
+        }
+        if (found === undefined) walk(cursor);
+        if (found !== undefined) return found;
+      }
+      cursor = cursor.parent;
+    }
+    return false;
+  }
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    const chain = sourceChain(node, delegates);
+    if (chain === undefined || chain.meta) return false;
+    if (outerPlainRoots.has(chain.rootText)) return true;
+    if (chain.segments[0] === "input" || chain.segments[0] === "user") {
+      return !["process", "globalThis", "window", "self"].includes(chain.root) &&
+        !imports.unproven.has(chain.root);
+    }
+    if (chain.segments.includes("env") || chain.segments.includes(undefined) ||
+        ["db", "kv", "caches"].includes(chain.segments[0] ?? "")) return false;
+    if (handlerParams?.has(chain.rootText) || handlerParams?.has(chain.root)) return false;
+    return delegates.objectNames.has(chain.root) ||
+      delegates.instanceClass.has(chain.root) || imports.allowed.has(chain.root);
+  }
+  return false;
+}
+
+/** Which callee parameters this call site proves are plain data. */
+function provenPlainParams(
+  fn: ts.Node,
+  args: readonly ts.Expression[],
+  handlerParams: Set<string> | undefined,
+  delegates: LocalDelegates,
+  imports: ImportBindings,
+  outerPlainRoots: Set<string> = new Set(),
+): PlainParams {
+  const out: PlainParams = { names: new Set(), patterns: new Set() };
+  if (!isFunctionLikeNode(fn)) return out;
+  const params = (fn as ts.FunctionLikeDeclaration).parameters;
+  params.forEach((param, i) => {
+    const arg = args[i];
+    if (arg === undefined) return;
+    if (!isPlainDataArgument(arg, handlerParams, delegates, imports, outerPlainRoots)) return;
+    for (const name of bindingNames(param.name)) out.names.add(name);
+    if (ts.isObjectBindingPattern(param.name)) out.patterns.add(param);
+  });
   return out;
 }
 
@@ -811,6 +1620,14 @@ function resolveAlias(name: string, delegates: LocalDelegates): string {
     current = delegates.aliases.get(current)!;
   }
   return current;
+}
+
+/** Function-like nodes: their children run at call time, not module init. */
+function isFunctionLikeNode(node: ts.Node): boolean {
+  return ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) || ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node);
 }
 
 /** Entering these nodes means identifiers may be shadowed by locals. */
@@ -1364,7 +2181,7 @@ function collectIoFunctions(
 function isProvenMemberCall(
   node: ts.CallExpression, delegates: LocalDelegates,
   imports: ImportBindings, handlerParams: Set<string> | undefined,
-  seen: Set<string>,
+  seen: Set<string>, outerPlainRoots: Set<string> = new Set(),
 ): boolean {
   const expr = node.expression;
   if (!ts.isPropertyAccessExpression(expr) && !ts.isElementAccessExpression(expr)) {
@@ -1377,7 +2194,9 @@ function isProvenMemberCall(
 
   const provenBody = (key: string, body: ts.Node | undefined): boolean =>
     body !== undefined && !seen.has(key) &&
-    !bodyTouchesRawCapability(body, delegates, imports, new Set([...seen, key]));
+    !bodyTouchesRawCapability(body, delegates, imports, new Set([...seen, key]),
+      provenPlainParams(body, node.arguments, handlerParams, delegates, imports,
+        outerPlainRoots));
 
   if (ts.isIdentifier(receiver)) {
     const root = resolveAlias(receiver.text, delegates);
@@ -1442,7 +2261,7 @@ function isProvenMemberCall(
     }
     // s.str({...}).optional(): approved schema builder chain
     if ((ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) &&
-        isProvenMemberCall(receiver, delegates, imports, handlerParams, seen)) {
+        isProvenMemberCall(receiver, delegates, imports, handlerParams, seen, outerPlainRoots)) {
       let root: ts.Expression = inner.expression;
       while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
         root = root.expression;
@@ -1463,11 +2282,15 @@ function isProvenMemberCall(
         ? prop.name.text : undefined;
       if (propName !== method) continue;
       if ((ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) && prop.body) {
-        return !bodyTouchesRawCapability(prop.body, delegates, imports, seen);
+        return !bodyTouchesRawCapability(prop, delegates, imports, seen,
+          provenPlainParams(prop, node.arguments, handlerParams, delegates, imports,
+            outerPlainRoots));
       }
       if (ts.isPropertyAssignment(prop) &&
           (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) {
-        return !bodyTouchesRawCapability(prop.initializer.body, delegates, imports, seen);
+        return !bodyTouchesRawCapability(prop.initializer, delegates, imports, seen,
+          provenPlainParams(prop.initializer, node.arguments, handlerParams, delegates,
+            imports, outerPlainRoots));
       }
       return false;
     }
@@ -1500,16 +2323,72 @@ function isProvenMemberCall(
 function bodyTouchesRawCapability(
   body: ts.Node, delegates: LocalDelegates,
   imports: ImportBindings, seen: Set<string>,
+  plain: PlainParams = { names: new Set(), patterns: new Set() },
 ): boolean {
   const localFunctions = delegates.functions;
   let found = false;
-  const inner = (n: ts.Node): void => {
+  const inner = (n: ts.Node, plainRoots: Set<string>): void => {
     if (found) return;
+    // A nested function parameter shadowing a proven-plain name loses
+    // that provenance inside the nested scope.
+    let childPlainRoots = plainRoots;
+    if (n !== body && isFunctionLikeNode(n)) {
+      const shadowed = new Set<string>();
+      for (const param of (n as ts.FunctionLikeDeclaration).parameters) {
+        for (const name of bindingNames(param.name)) shadowed.add(name);
+      }
+      if ([...shadowed].some((name) => plainRoots.has(name))) {
+        childPlainRoots = new Set([...plainRoots].filter((name) => !shadowed.has(name)));
+      }
+    }
     if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) &&
         ts.isIdentifier(n.expression) &&
-        (n.expression.text === "env" || n.expression.text === "caches")) found = true;
+        (n.expression.text === "env" || n.expression.text === "caches") &&
+        !plainRoots.has(n.expression.text) &&
+        !isPlainBoundName(n.expression, undefined, delegates, imports)) found = true;
+    // ctx.env / process.env / import.meta.env inside a delegated helper:
+    // parameter provenance is unknown here, so any env chain not rooted
+    // in proven local data or an approved import is raw (load(ctx) must
+    // not smuggle the binding past the qualifying route).
+    if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) &&
+        isRawEnvAccess(n, undefined, delegates, imports, plainRoots)) found = true;
+    // Computed key on a ctx-shaped parameter: load(ctx) + c[k] ("env").
+    if (ts.isElementAccessExpression(n) &&
+        !ts.isStringLiteral(n.argumentExpression) &&
+        !ts.isNumericLiteral(n.argumentExpression) &&
+        ts.isIdentifier(unwrapExpression(n.expression)) &&
+        !plainRoots.has((unwrapExpression(n.expression) as ts.Identifier).text) &&
+        ["ctx", "c", "process", "globalThis", "window", "self"]
+          .includes(resolveAlias((unwrapExpression(n.expression) as ts.Identifier).text, delegates))) {
+      found = true;
+    }
     if (ts.isVariableDeclaration(n) && n.initializer && ts.isIdentifier(n.initializer) &&
-        (n.initializer.text === "env" || n.initializer.text === "caches")) found = true;
+        (n.initializer.text === "env" || n.initializer.text === "caches") &&
+        !plainRoots.has(n.initializer.text) &&
+        !isPlainBoundName(n.initializer, undefined, delegates, imports)) found = true;
+    if (ts.isVariableDeclaration(n) && n.initializer &&
+        ts.isObjectBindingPattern(n.name) &&
+        destructuringRawEnv(bindingPaths(n.name), n.initializer,
+          undefined, delegates, imports, plainRoots)) found = true;
+    // Helper signature included (whole function node stored): renamed
+    // env parameter load({ env: e }) is raw unless the call site proves
+    // plain data (mode(ctx.input.body)); load({ input: { body: { env } } })
+    // is plain data by shape.
+    if (ts.isParameter(n) && ts.isObjectBindingPattern(n.name) &&
+        !plain.patterns.has(n) &&
+        pathsExtractRawEnv(bindingPaths(n.name), [])) found = true;
+    if (ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Object" &&
+        ["values", "entries", "keys", "assign", "getOwnPropertyDescriptor",
+          "getOwnPropertyDescriptors"].includes(n.expression.name.text) &&
+        n.arguments.some((arg) => {
+          const unwrapped = unwrapExpression(arg);
+          return ts.isIdentifier(unwrapped) && !plainRoots.has(unwrapped.text) &&
+            ["ctx", "c", "process", "globalThis", "window", "self"]
+              .includes(resolveAlias(unwrapped.text, delegates));
+        })) found = true;
     if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) &&
         n.expression.text === "Response") found = true;
     if (ts.isCallExpression(n)) {
@@ -1521,20 +2400,23 @@ function bodyTouchesRawCapability(
         if (imports.unproven.has(target)) found = true;
         else if (localFunctions.has(target) && !seen.has(target)) {
           seen.add(target);
-          if (bodyTouchesRawCapability(localFunctions.get(target)!, delegates, imports, seen)) {
+          const targetFn = localFunctions.get(target)!;
+          if (bodyTouchesRawCapability(targetFn, delegates, imports, seen,
+              provenPlainParams(targetFn, n.arguments, undefined, delegates, imports,
+                plainRoots))) {
             found = true;
           }
         } else if (!localFunctions.has(target) && !imports.allowed.has(target) &&
             !imports.routeNames.has(target) && !PURE_GLOBALS.has(target)) {
           found = true; // unresolved identifier delegation inside helper
         }
-      } else if (!isProvenMemberCall(n, delegates, imports, undefined, seen)) {
+      } else if (!isProvenMemberCall(n, delegates, imports, undefined, seen, plainRoots)) {
         found = true; // unproven member delegation inside helper
       }
     }
-    ts.forEachChild(n, inner);
+    ts.forEachChild(n, (child) => inner(child, childPlainRoots));
   };
-  inner(body);
+  inner(body, plain.names);
   return found;
 }
 
@@ -1627,7 +2509,8 @@ function checkCall(
         out.push(diag(sf, node, "EC110", "error",
           `Edgecap handler delegates to ${callee}(...), which is imported or unresolved: raw env/caches/Response/fetch use inside it is UNPROVEN under this route's auth/cache/budget policy.`,
           "Inline the logic in the handler, define a local helper in this file with no raw capability use, or use approved contract capabilities (ctx, sql tag, fail)."));
-      } else if (bodyTouchesRawCapability(body, delegates, imports, new Set([callee]))) {
+      } else if (bodyTouchesRawCapability(body, delegates, imports, new Set([callee]),
+          provenPlainParams(body, node.arguments, route.handlerParams, delegates, imports))) {
         out.push(diag(sf, node, "EC110", "error",
           `Edgecap handler delegates to local helper ${callee}(...), whose body touches raw env/caches/Response/fetch or an imported helper: that use is not qualified by this route's auth/cache/budget policy.`,
           "Move the raw capability use out of the handler path; use ctx.input/ctx.user and approved capabilities (sql tag, fail) in the handler itself."));
