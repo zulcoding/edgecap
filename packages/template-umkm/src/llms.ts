@@ -75,7 +75,7 @@ ${pages}
 - src/factory.ts createUmkmApp wrapper · src/login.ts login service
 - src/schema.ts migration 0001 (locked) · src/queries.ts all SQL
 - src/auth.ts KDF/session/throttle · src/media.ts image validation
-- src/search.ts prefix ranges · src/i18n.ts id/en strings
+- src/search.ts prefix ranges + page clamp · src/i18n.ts id/en strings
 - src/ui.ts escaped SSR pages · src/assets.ts CSS/JS as data
 - src/llms.ts this file's generator; regenerate LLMS.md after edits
 

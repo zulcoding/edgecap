@@ -7,10 +7,10 @@
  * (injected `ctx.repo` from the createUmkmApp wrapper/tests, else the
  * D1 adapter over `ctx.db`); neither present fails closed 503.
  *
- * Pure helpers (page clamp, name normalization, prefix range) are
- * local copies of queries.ts/search.ts semantics so checker safe mode
- * can prove handler delegation from this file's bodies; the static
- * test pins their behavior against the canonical modules.
+ * Pure helpers (page clamp, name normalization, prefix range) are the
+ * canonical search.ts implementations, imported directly:
+ * checker safe mode proves imported delegation from the supplied
+ * bodies, so no local copies drift from the canonical semantics.
  */
 import { fail } from "../../contract/src/index.js";
 import { mediaSha256, validateMedia } from "./media.js";
@@ -20,6 +20,7 @@ import {
   type ProductRow,
   type UmkmCapabilityContext,
 } from "./repository.js";
+import { clampPageSize, normalizeName, prefixRange } from "./search.js";
 
 type NoParams = Record<string, never>;
 
@@ -100,36 +101,6 @@ export type UploadMediaContext = UmkmCapabilityContext<
     };
   }
 >;
-
-/** Mirror of queries.clampPageSize (MAX_PAGE_SIZE 50, default 20). */
-function clampPageSize(requested: number | undefined): number {
-  if (requested === undefined || !Number.isFinite(requested)) return 20;
-  return Math.min(50, Math.max(1, Math.floor(requested)));
-}
-
-/** Mirror of search.normalizeName. */
-function normalizeName(value: string): string {
-  return value
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim()
-    .replace(/\s+/g, " ");
-}
-
-/** Mirror of search.prefixRange: half-open [lo, hi) or null. */
-function prefixRange(prefix: string): readonly [string, string] | null {
-  const lo = normalizeName(prefix);
-  if (lo.length === 0) return null;
-  const chars = [...lo];
-  let end = chars.length;
-  while (end > 0 && chars[end - 1] === "\uffff") end--;
-  if (end === 0) return null;
-  const last = chars[end - 1] as string;
-  const hi =
-    chars.slice(0, end - 1).join("") + String.fromCodePoint((last.codePointAt(0) as number) + 1);
-  return [lo, hi] as const;
-}
 
 function toOut(row: ProductRow) {
   return {

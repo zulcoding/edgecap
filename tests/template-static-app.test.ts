@@ -4,20 +4,17 @@
  * fixture needed for the template routes. Local only: no live
  * Cloudflare, deploy, publish, or OAuth anywhere in this path.
  *
- * Checker dependency, stated honestly: on current main, checker safe
- * mode still requires inline handlers (EC110 per named route); PR #37
- * (feat/checker-named-handler-form, open at writing) teaches it named
- * exported handlers with supplied bodies. The checker assertion below
- * is therefore conditional: every error must be EC110 of the
- * handler-form / capability-delegation family, plus exactly one
- * EC111 for the media route budget (353624 wire streaming cap for the
- * bounded file schema; checker EC111 has no file-route exemption
- * yet, its own fix text allows uploads <=512KiB via file schema).
- * No EC101 cache, EC103 SQL, EC106 N+1, or EC109 KV errors. When #37
- * merges, the named-handler EC110s disappear; the remaining EC110s
- * are `ctx.repo.*` / adapter-factory member delegation, which needs
- * a checker capability allowlist for the repository ctx — tracked
- * as the follow-up, not hidden here.
+ * Checker safe mode is zero-diagnostic on the actual template graph
+ * (app/handlers/repository/media/search supplied): named
+ * handlers resolve with supplied bodies, repository/deps delegation
+ * is proven through the governed capability shape
+ * (repositoryFromContext + verified D1 factory methods, verified
+ * defaultUmkmDeps), imported pure helpers (search/media) are
+ * proven from their supplied bodies, and the media route budget is
+ * within the EC111 bounded file-route wire cap (base64 ceiling of
+ * the 262144-byte s.file max + 4096-byte envelope = 353624).
+ * Runtime HTTP+D1 proof for all six routes lives in
+ * tests/template-umkm-runtime.test.ts (Miniflare, local only).
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -42,7 +39,7 @@ const templateSrc = join(process.cwd(), "packages/template-umkm/src");
  *  bundler alias would (same as the e2e harness). */
 function suppliedSources(): Record<string, string> {
   const files: Record<string, string> = {};
-  for (const name of ["app.ts", "handlers.ts", "repository.ts", "media.ts"]) {
+  for (const name of ["app.ts", "handlers.ts", "repository.ts", "media.ts", "search.ts"]) {
     files[`src/${name}`] = readFileSync(join(templateSrc, name), "utf8").replaceAll(
       "../../contract/src/index.js",
       "@edgecap/contract",
@@ -93,42 +90,14 @@ describe("template static app (GAP-5)", () => {
     }
   });
 
-  it("checker safe mode: no errors beyond the EC110 handler-form family (PR #37 dependency)", () => {
+  it("checker safe mode: actual template graph is zero-diagnostic", () => {
     const files = Object.entries(suppliedSources()).map(([path, source]) => ({ path, source }));
     const checked = checkSourceFiles({ files });
-    const errors = checked.diagnostics.filter((d) => d.severity === "error");
-    // PR #37 merged: named handlers accepted; remaining pinned tuples
-    // are ctx.repo/adapter member-delegation EC110s in handlers.ts
-    // + 1 EC111 media wire budget. Any new, moved, or
-    // extra diagnostic fails here instead of hiding in a generic
-    // pattern; replace with zero once #37 + repository-capability
-    // checker + EC111 file-route exemption land.
-    expect(errors.map((d) => [d.code, d.path, d.line])).toEqual([
-      ["EC111", "src/app.ts:135:54", 135],
-      ["EC110", "src/handlers.ts:149:16", 149],
-      ["EC110", "src/handlers.ts:155:15", 155],
-      ["EC110", "src/handlers.ts:161:15", 161],
-      ["EC110", "src/handlers.ts:171:16", 171],
-      ["EC110", "src/handlers.ts:173:21", 173],
-      ["EC110", "src/handlers.ts:179:16", 179],
-      ["EC110", "src/handlers.ts:196:9", 196],
-      ["EC110", "src/handlers.ts:197:9", 197],
-      ["EC110", "src/handlers.ts:201:16", 201],
-      ["EC110", "src/handlers.ts:207:16", 207],
-      ["EC110", "src/handlers.ts:213:25", 213],
-      ["EC110", "src/handlers.ts:232:16", 232],
-      ["EC110", "src/handlers.ts:234:25", 234],
-      ["EC110", "src/handlers.ts:240:16", 240],
-      ["EC110", "src/handlers.ts:244:22", 244],
-      ["EC110", "src/handlers.ts:253:25", 253],
-      ["EC110", "src/handlers.ts:254:9", 254],
-      ["EC110", "src/handlers.ts:255:19", 255],
-      ["EC110", "src/handlers.ts:260:16", 260],
-    ]);
-    expect(errors.find((d) => d.code === "EC111")!.message).toContain(
-      "budget.maxBytes=353624",
-    );
-    expect(checked.diagnostics.filter((d) => d.severity === "warning")).toEqual([]);
+    // No EC110 delegation, no EC111 media wire budget, no warnings:
+    // governed repository/deps capability + proven imported helpers +
+    // bounded file-route wire cap close the former pinned tuples.
+    expect(checked.diagnostics).toEqual([]);
+    expect(checked.ok).toBe(true);
   });
 
   it("createUmkmApp wrapper injects repo/deps into the same named handlers", async () => {
@@ -194,8 +163,7 @@ describe("template static app (GAP-5)", () => {
       ],
     });
     // Bound params only: search range + clamped limit ride in params,
-    // never interpolated into query text. Local prefix/clamp copies
-    // stay behavior-identical to search.ts/queries.ts semantics.
+    // never interpolated into query text (canonical search.ts helpers, imported by handlers).
     expect(queries).toHaveLength(1);
     expect(queries[0]!.query).not.toContain("kopi");
     const range = prefixRange("Köpi")!;
