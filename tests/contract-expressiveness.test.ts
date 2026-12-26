@@ -323,6 +323,17 @@ describe("extractor: expressiveness fields + back-compat manifest bytes", () => 
     expect(() =>
       emitWorker({ version: 1, errorShape: "envelope" as never, routes: MANIFEST.routes }),
     ).toThrow(/errorShape/);
+    // Explicit null is forged, not "use the default": only an absent
+    // field defaults, in emitter and client alike.
+    expect(() => emitWorker(forged({ status: null as never }))).toThrow(/status/);
+    expect(() => emitWorker(forged({ errorShape: null as never }))).toThrow(/errorShape/);
+    expect(() => emitWorker(forged({ csrf: null as never }))).toThrow(/csrf/);
+    expect(() => emitClient(forged({ status: null as never }))).toThrow(/status/);
+    expect(() => emitClient(forged({ errorShape: null as never }))).toThrow(/errorShape/);
+    expect(() => emitClient(forged({ csrf: null as never }))).toThrow(/csrf/);
+    expect(() =>
+      emitWorker({ version: 1, errorShape: null as never, routes: MANIFEST.routes }),
+    ).toThrow(/errorShape/);
   });
 });
 
@@ -647,5 +658,134 @@ describe("template-umkm: declared statuses + honest media fail", () => {
     const truncatedPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
     await expect(upload(ctxFor(truncatedPng, "image/png")))
       .resolves.toMatchObject({ status: 415 });
+  });
+});
+
+describe("generated Worker: file validation wire status + warm-cache status", () => {
+  const b64 = (bytes: number[]) => Buffer.from(bytes).toString("base64");
+  const PNG_HEAD = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  const PNG_TAIL = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
+  const uploadManifest: Manifest = {
+    version: 1,
+    routes: [
+      mroute({
+        method: "POST", path: "/upload", auth: "session", status: 201,
+        budget: { internal: 10, external: 0, maxBytes: 4096 },
+        input: {
+          body: obj({
+            file: { kind: "file", max: 20, types: ["image/png"] } as ManifestSchema,
+          }),
+        },
+        handler: { file: "src/handlers.ts", name: "mutate" },
+      }),
+    ],
+  };
+  const upload = (worker: Worker, file: unknown, headers: Record<string, string> = {}) =>
+    worker.fetch(req("/upload", jsonPost({ file }, { ...cookie, origin: "https://shop.example", ...headers })), env);
+
+  it("decoded oversize 413, bad type/magic 415, zero/malformed 422, auth before body", async () => {
+    const worker = await materialize(uploadManifest);
+    const exact = [...PNG_HEAD, ...PNG_TAIL]; // 20 bytes = max, valid magic
+    expect(exact.length).toBe(20);
+    const ok = await upload(worker, { name: "a.png", type: "image/png", data: b64(exact) });
+    expect(ok.status).toBe(201);
+
+    // One decoded byte over the cap, wire form well inside budget.
+    const over = await upload(worker, {
+      name: "a.png", type: "image/png", data: b64([...PNG_HEAD, 0, ...PNG_TAIL]),
+    });
+    expect(over.status).toBe(413);
+    const overBody = (await over.json()) as { code: string; diagnostics: Array<{ code: string }> };
+    expect(overBody.code).toBe("payload_too_large");
+    expect(overBody.diagnostics.map((d) => d.code)).toContain("EC_VAL_FILE_TOO_LARGE");
+
+    const magic = await upload(worker, {
+      name: "a.png", type: "image/png", data: b64([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0xff, 0xd9]),
+    });
+    expect(magic.status).toBe(415);
+    const magicBody = (await magic.json()) as { code: string; diagnostics: Array<{ code: string }> };
+    expect(magicBody.code).toBe("unsupported_media_type");
+    expect(magicBody.diagnostics.map((d) => d.code)).toContain("EC_VAL_FILE_MAGIC");
+
+    const type = await upload(worker, { name: "a.gif", type: "image/gif", data: b64(exact) });
+    expect(type.status).toBe(415);
+    const typeBody = (await type.json()) as { diagnostics: Array<{ code: string }> };
+    expect(typeBody.diagnostics.map((d) => d.code)).toContain("EC_VAL_FILE_TYPE");
+
+    const zero = await upload(worker, { name: "a.png", type: "image/png", data: "" });
+    expect(zero.status).toBe(422);
+    const malformed = await upload(worker, { name: "a.png", type: "image/png", data: "!!!" });
+    expect(malformed.status).toBe(422);
+
+    // Auth runs before the body: unauthenticated oversize is 401,
+    // never 413, and the handler is not reached.
+    const unauth = await worker.fetch(
+      req("/upload", jsonPost({ file: { name: "a.png", type: "image/png", data: b64([...PNG_HEAD, 0, ...PNG_TAIL]) } })),
+      env,
+    );
+    expect(unauth.status).toBe(401);
+  });
+
+  it("warm previous-generation edge cache cannot override declared status (GET+HEAD)", async () => {
+    const store = new Map<string, Response>();
+    (globalThis as Record<string, unknown>)["caches"] = {
+      default: {
+        match: async (key: Request) => store.get(key.url)?.clone(),
+        put: async (key: Request, res: Response) => { store.set(key.url, res); },
+      },
+    };
+    try {
+      const cache = { browser: 60, edgeApi: true } as const;
+      const v1: Manifest = {
+        version: 1,
+        routes: [mroute({
+          method: "GET", path: "/thing", cache,
+          handler: { file: "src/handlers.ts", name: "plain" },
+        })],
+      };
+      const w1 = await materialize(v1);
+      const warm = await w1.fetch(req("/thing"), env);
+      expect(warm.status).toBe(200);
+      await expect(warm.json()).resolves.toEqual({ ok: true });
+      expect(store.size).toBe(1);
+
+      // Next deployment declares 204 for the same URL: the warm 200
+      // body must not answer GET or HEAD-fallback.
+      const v2: Manifest = {
+        version: 1,
+        routes: [mroute({
+          method: "GET", path: "/thing", cache, status: 204, output: obj({}),
+          handler: { file: "src/handlers.ts", name: "deleteItem" },
+        })],
+      };
+      // deleteItem with no params returns undefined: a valid 204.
+      const w2 = await materialize(v2);
+      const get204 = await w2.fetch(req("/thing"), env);
+      expect(get204.status).toBe(204);
+      expect(await get204.text()).toBe("");
+      const head204 = await w2.fetch(req("/thing", { method: "HEAD" }), env);
+      expect(head204.status).toBe(204);
+      expect(await head204.text()).toBe("");
+
+      // And 201: warm 200 entry is a miss, handler status wins, and
+      // the stored entry is overwritten with the declared status.
+      const v3: Manifest = {
+        version: 1,
+        routes: [mroute({
+          method: "GET", path: "/thing", cache, status: 201,
+          handler: { file: "src/handlers.ts", name: "plain" },
+        })],
+      };
+      const w3 = await materialize(v3);
+      const get201 = await w3.fetch(req("/thing"), env);
+      expect(get201.status).toBe(201);
+      await expect(get201.json()).resolves.toEqual({ ok: true });
+      expect([...store.values()][0]?.status).toBe(201);
+      const head201 = await w3.fetch(req("/thing", { method: "HEAD" }), env);
+      expect(head201.status).toBe(201);
+      expect(await head201.text()).toBe("");
+    } finally {
+      delete (globalThis as Record<string, unknown>)["caches"];
+    }
   });
 });

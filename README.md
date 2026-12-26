@@ -43,7 +43,12 @@ explicit, checker-visible declaration:
   checker warns (EC206) wherever the relaxed policy is declared.
 - `fail()` accepts an audited status allowlist including 413/415
   (plus 405/406/408/410/412/428/431/502/504), so media handlers
-  report the true status instead of collapsing to 422.
+  report the true status instead of collapsing to 422. Generated
+  file validation does the same on the wire: decoded oversize is
+  413 (`payload_too_large`), unsupported/mismatched media type is
+  415 (`unsupported_media_type`), other validation stays 422, and
+  a warm edge-cache entry whose status differs from the route's
+  declared status is treated as a miss, never served.
 
 ## Layout
 

@@ -65,9 +65,13 @@ Images only, <= 256 KiB: JPEG/PNG/WebP sniffed from magic bytes (declared
 MIME must match), header-parsed dimensions capped at 8192px per side and
 16.7M pixels, trailing-data polyglots rejected (PNG ends at IEND, JPEG
 at EOI, WebP RIFF size exact). No SVG/PDF/GIF/AVIF in v1. Oversize is
-413 and unsupported/corrupt is 415 on the wire: the handler returns
-`fail(validation.status, validation.code)`, and the streaming body
-cap may reject an oversized wire body as 413 before the handler runs.
+413 and unsupported/corrupt is 415 on the wire at every layer: the
+generated file validator maps decoded oversize to 413 and
+unsupported/mismatched type or magic to 415 before the handler (zero
+length/malformed base64 stays 422, auth still runs before the body),
+the handler returns `fail(validation.status, validation.code)` for
+deeper media checks, and the streaming body cap may reject an
+oversized wire body as 413 before validation.
 Inquiry creation and media upload declare `status: 201`; product
 deletion declares `status: 204` with `output: s.obj({})` and no body.
 Error shape and CSRF keep the defaults (RFC 9457 problem, strict). This is header validation,

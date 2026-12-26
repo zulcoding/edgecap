@@ -193,7 +193,7 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
     } else if (handler.name !== "default" && !IDENT.test(handler.name)) {
       issues.push(`${label}: handler name "${handler.name}" is not an identifier`);
     }
-    const status = route.status ?? 200;
+    const status = route.status === undefined ? 200 : route.status;
     if (status !== 200 && status !== 201 && status !== 202 && status !== 204) {
       issues.push(`${label}: status must be one of 200, 201, 202, 204, got ${JSON.stringify(route.status)}`);
     }
@@ -202,11 +202,12 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
          Object.keys(route.output.shape).length !== 0)) {
       issues.push(`${label}: status 204 requires output s.obj({}) (no body)`);
     }
-    const errorShape = route.errorShape ?? manifest.errorShape ?? "problem";
+    const errorShape = route.errorShape !== undefined ? route.errorShape
+      : manifest.errorShape !== undefined ? manifest.errorShape : "problem";
     if (errorShape !== "problem" && errorShape !== "error") {
       issues.push(`${label}: errorShape must be "problem" or "error", got ${JSON.stringify(route.errorShape)}`);
     }
-    const csrf = route.csrf ?? "strict";
+    const csrf = route.csrf === undefined ? "strict" : route.csrf;
     if (csrf !== "strict" && csrf !== "same-origin-or-absent") {
       issues.push(`${label}: csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(route.csrf)}`);
     }
@@ -848,7 +849,11 @@ async function __edgecap_worker_dispatchMatched(
   const cacheKey = edgeCacheable ? new Request(__edgecap_worker_canonicalUrl(url, route, segments, query)) : null;
   if (cacheStore && cacheKey) {
     const hit = await cacheStore.match(cacheKey);
-    if (hit) {
+    // A warm entry from a previous deployment whose declared status
+    // differs (e.g. cached 200 body, route now 204/201) must never
+    // override the current contract: treat it as a miss and let the
+    // handler answer (the put below overwrites the stale entry).
+    if (hit && hit.status === route.status) {
       const out = new Response(method === "HEAD" ? null : hit.body, hit);
       __edgecap_worker_securityHeaders(out.headers);
       return out;
@@ -876,6 +881,16 @@ async function __edgecap_worker_dispatchMatched(
       if (/^[A-Z0-9_]+$/.test(diagnostic.code) && diagnostic.path.length > 0) {
         diagnostics.push(diagnostic);
       }
+    }
+    // File validation carries its true HTTP status: decoded oversize
+    // is 413, unsupported/mismatched media type is 415 (413 wins when
+    // both); every other validation failure stays 422. Diagnostics
+    // ride along in whichever envelope the route declared.
+    if (diagnostics.some((d) => d.code === "EC_VAL_FILE_TOO_LARGE")) {
+      throw new __edgecap_worker_HttpProblem(413, "payload_too_large", diagnostics);
+    }
+    if (diagnostics.some((d) => d.code === "EC_VAL_FILE_TYPE" || d.code === "EC_VAL_FILE_MAGIC")) {
+      throw new __edgecap_worker_HttpProblem(415, "unsupported_media_type", diagnostics);
     }
     throw new __edgecap_worker_HttpProblem(422, "validation_failed", diagnostics);
   }

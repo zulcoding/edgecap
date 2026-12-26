@@ -326,8 +326,9 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
         method: "POST", headers: bearer(OWNER_TOKEN), body: mediaBody,
       });
       expect(((await reupload.json()) as { mediaId: string }).mediaId).toBe(uploadBody.mediaId);
-      // Capacity: decoded file over 262144 is validator-rejected (422)
-      // while its wire form still fits the streaming cap...
+      // Capacity: decoded file over 262144 is validator-rejected as
+      // true 413 (not collapsed to 422) while its wire form still
+      // fits the streaming cap, and stores nothing...
       const oversized = JSON.stringify({
         file: {
           name: "big.png", type: "image/png",
@@ -337,7 +338,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       expect(oversized.length).toBeLessThanOrEqual(353624);
       expect((await dev.fetch("/api/admin/media", {
         method: "POST", headers: bearer(OWNER_TOKEN), body: oversized,
-      })).status).toBe(422);
+      })).status).toBe(413);
       // ...and a body over the wire cap streams to 413 before validation.
       const fatWire = JSON.stringify({
         file: {
@@ -349,7 +350,8 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       expect((await dev.fetch("/api/admin/media", {
         method: "POST", headers: bearer(OWNER_TOKEN), body: fatWire,
       })).status).toBe(413);
-      // Corrupt media (valid base64, not an image) is rejected, stores nothing.
+      // Corrupt media (valid base64, not an image) is true 415
+      // (magic mismatch), stores nothing.
       const corrupt = await dev.fetch("/api/admin/media", {
         method: "POST",
         headers: bearer(OWNER_TOKEN),
@@ -360,7 +362,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
           },
         }),
       });
-      expect(corrupt.status).toBe(422);
+      expect(corrupt.status).toBe(415);
       const mediaCount = await dev.db
         .prepare("SELECT COUNT(*) AS n FROM media_blobs")
         .first<{ n: number }>();
