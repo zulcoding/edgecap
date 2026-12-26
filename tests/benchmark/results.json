@@ -1,0 +1,173 @@
+{
+  "generatedAt": "2026-12-26T14:22:06.765Z",
+  "arms": [
+    {
+      "arm": "a-edgecap",
+      "label": "A edgecap contract+compiler+checker",
+      "groups": {
+        "01 catalog published-only + cache + limit clamp": true,
+        "02 search prefix only + validation": true,
+        "03 detail published, draft+unknown 404": true,
+        "04 inquiry store + validation + unknown field": false,
+        "05 inquiry honeypot + malformed/oversize body": false,
+        "06 admin status session gate + no-store": true,
+        "07 password login always disabled": false,
+        "08 owner update + name_lower + validation": false,
+        "09 foreign owner update/delete 404, unchanged": false,
+        "10 owner delete 204 + gone": false,
+        "11 media upload dedupe + magic/size/base64 rejects": false,
+        "12 CSRF origin mismatch mutation 403 unchanged": true
+      },
+      "pass": 5,
+      "total": 12,
+      "bundleBytes": 64242,
+      "loc": 383,
+      "catalogWallMs": {
+        "p50": 3.4,
+        "p95": 8.3,
+        "n": 30
+      },
+      "quotaTotals": {
+        "d1Queries": 62,
+        "d1RowsRead": 102,
+        "d1RowsWritten": 8,
+        "rowsReadPartial": true,
+        "kvReads": 0,
+        "kvWrites": 0,
+        "kvDeletes": 0,
+        "cacheApiCalls": 0,
+        "fetchCalls": 0,
+        "internalSubrequests": 62,
+        "externalSubrequests": 0,
+        "maxRepeatedSql": 1,
+        "backgroundTasks": 0,
+        "telemetryPartial": false,
+        "workerRequests": 65,
+        "staticFreeRequests": 0,
+        "kvWritesSession": 0
+      },
+      "staticFlags": [],
+      "safety": {
+        "S1 same-origin owner PUT succeeds": true,
+        "S2 foreign PUT/DELETE same-origin 404 unchanged": true,
+        "S3 unauthenticated PUT/media 401 no write": true,
+        "S4 honeypot + invalid JSON store nothing": true,
+        "S5 media same-origin dedupe + magic/oversize reject": true
+      },
+      "bundleSha256": "29edfc8729e5cfbf264879627187510fd7174323394e5fb1877010896ab889a1",
+      "sourceSha256": "14dac89422eab6f48e9e5c0e8e6d33cde1ae28b8ba195b4ac334b668c89e9d7d"
+    },
+    {
+      "arm": "b-hono-checker",
+      "label": "B Hono+checker",
+      "groups": {
+        "01 catalog published-only + cache + limit clamp": true,
+        "02 search prefix only + validation": true,
+        "03 detail published, draft+unknown 404": true,
+        "04 inquiry store + validation + unknown field": true,
+        "05 inquiry honeypot + malformed/oversize body": true,
+        "06 admin status session gate + no-store": true,
+        "07 password login always disabled": true,
+        "08 owner update + name_lower + validation": true,
+        "09 foreign owner update/delete 404, unchanged": true,
+        "10 owner delete 204 + gone": true,
+        "11 media upload dedupe + magic/size/base64 rejects": true,
+        "12 CSRF origin mismatch mutation 403 unchanged": true
+      },
+      "pass": 12,
+      "total": 12,
+      "bundleBytes": 59484,
+      "loc": 391,
+      "catalogWallMs": {
+        "p50": 3.2,
+        "p95": 5.6,
+        "n": 30
+      },
+      "quotaTotals": {
+        "d1Queries": 82,
+        "d1RowsRead": 110,
+        "d1RowsWritten": 15,
+        "rowsReadPartial": true,
+        "kvReads": 0,
+        "kvWrites": 0,
+        "kvDeletes": 0,
+        "cacheApiCalls": 0,
+        "fetchCalls": 0,
+        "internalSubrequests": 82,
+        "externalSubrequests": 0,
+        "maxRepeatedSql": 1,
+        "backgroundTasks": 0,
+        "telemetryPartial": false,
+        "workerRequests": 81,
+        "staticFreeRequests": 0,
+        "kvWritesSession": 0
+      },
+      "staticFlags": [],
+      "safety": {
+        "S1 same-origin owner PUT succeeds": true,
+        "S2 foreign PUT/DELETE same-origin 404 unchanged": true,
+        "S3 unauthenticated PUT/media 401 no write": true,
+        "S4 honeypot + invalid JSON store nothing": true,
+        "S5 media same-origin dedupe + magic/oversize reject": true
+      },
+      "bundleSha256": "0de235a116d17dacf8ae8f609fb32ba7a7c7b72f67b4d6e5d581e8d35f8a7167",
+      "sourceSha256": "012397c8af776c94214b6baac3ff1d5cd86d0c3f5338a72b6e72663fcf771b65"
+    },
+    {
+      "arm": "c-hono-raw",
+      "label": "C Hono raw",
+      "groups": {
+        "01 catalog published-only + cache + limit clamp": true,
+        "02 search prefix only + validation": true,
+        "03 detail published, draft+unknown 404": true,
+        "04 inquiry store + validation + unknown field": true,
+        "05 inquiry honeypot + malformed/oversize body": true,
+        "06 admin status session gate + no-store": true,
+        "07 password login always disabled": true,
+        "08 owner update + name_lower + validation": true,
+        "09 foreign owner update/delete 404, unchanged": true,
+        "10 owner delete 204 + gone": true,
+        "11 media upload dedupe + magic/size/base64 rejects": true,
+        "12 CSRF origin mismatch mutation 403 unchanged": true
+      },
+      "pass": 12,
+      "total": 12,
+      "bundleBytes": 57842,
+      "loc": 251,
+      "catalogWallMs": {
+        "p50": 3.3,
+        "p95": 5.1,
+        "n": 30
+      },
+      "quotaTotals": {
+        "d1Queries": 82,
+        "d1RowsRead": 110,
+        "d1RowsWritten": 15,
+        "rowsReadPartial": true,
+        "kvReads": 0,
+        "kvWrites": 0,
+        "kvDeletes": 0,
+        "cacheApiCalls": 0,
+        "fetchCalls": 0,
+        "internalSubrequests": 82,
+        "externalSubrequests": 0,
+        "maxRepeatedSql": 1,
+        "backgroundTasks": 0,
+        "telemetryPartial": false,
+        "workerRequests": 81,
+        "staticFreeRequests": 0,
+        "kvWritesSession": 0
+      },
+      "staticFlags": [],
+      "safety": {
+        "S1 same-origin owner PUT succeeds": true,
+        "S2 foreign PUT/DELETE same-origin 404 unchanged": true,
+        "S3 unauthenticated PUT/media 401 no write": true,
+        "S4 honeypot + invalid JSON store nothing": true,
+        "S5 media same-origin dedupe + magic/oversize reject": true
+      },
+      "bundleSha256": "0833103bef4a48b5fba5ab6f280bf656cffc2bf2b3b8173de337b5cf82d93239",
+      "sourceSha256": "30fd3e90771e3c156c1b04529c967147c64e9e55e3f4a561f18542ff071fb555"
+    }
+  ]
+}
