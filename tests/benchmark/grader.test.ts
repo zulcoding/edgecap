@@ -49,6 +49,7 @@ interface ArmResult {
   pass: number; total: number; bundleBytes: number; loc: number;
   catalogWallMs: { p50: number; p95: number; n: number };
   quotaTotals: unknown; staticFlags: string[];
+  safety: Record<string, boolean>; bundleSha256: string; sourceSha256: string;
 }
 const results: ArmResult[] = [];
 const handles = new Map<string, DevHandle>();
@@ -82,6 +83,7 @@ beforeAll(async () => {
       arm: arm.id, label: arm.label, groups: {}, pass: 0, total: 12,
       bundleBytes: Buffer.byteLength(script), loc: 0,
       catalogWallMs: { p50: 0, p95: 0, n: 0 }, quotaTotals: null, staticFlags: [],
+      safety: {}, bundleSha256: sha(script), sourceSha256: "",
     });
   }
 }, 120_000);
@@ -106,13 +108,13 @@ afterAll(async () => {
     r.quotaTotals = h.quota().totals;
     // LOC + static flags from source
     const srcDir = join(root, "tests/benchmark/arms", arm.id, "src");
-    let loc = 0; const flags = new Set<string>();
+    let loc = 0; const flags = new Set<string>(); const srcTexts: string[] = [];
     const walk = async (d: string): Promise<void> => {
       for (const e of await readdir(d, { withFileTypes: true })) {
         const p = join(d, e.name);
         if (e.isDirectory()) await walk(p);
         else if (/\.(ts|js|mjs)$/.test(e.name)) {
-          const text = await readFile(p, "utf8");
+          const text = await readFile(p, "utf8"); srcTexts.push(e.name + "\0" + text);
           loc += text.split("\n").filter((l) => l.trim()).length;
           if (/\.KV\.put|KV\.put\(/.test(text)) flags.add("kv-write");
           if (/caches\./.test(text)) flags.add("cache-api");
@@ -124,9 +126,25 @@ afterAll(async () => {
     };
     await walk(srcDir).catch(() => undefined);
     r.loc = loc; r.staticFlags = [...flags];
+    r.sourceSha256 = sha(srcTexts.sort().join("\0"));
     await h.dispose();
   }
   for (const d of dirs) await rm(d, { recursive: true, force: true });
+  if (process.env.BENCH_WRITE !== "1") {
+    // Pinned deterministic vector: bundle/source hash + group/safety
+    // outcomes must match committed results.json (timing/quota excluded).
+    const committed = JSON.parse(await readFile(
+      join(root, "tests/benchmark/results.json"), "utf8")) as { arms: ArmResult[] };
+    for (const r of results) {
+      const c = committed.arms.find((x) => x.arm === r.arm);
+      if (!c) throw new Error(`results.json missing arm ${r.arm}`);
+      const pick = (x: ArmResult) => JSON.stringify({
+        groups: x.groups, safety: x.safety,
+        bundleSha256: x.bundleSha256, sourceSha256: x.sourceSha256 });
+      if (pick(r) !== pick(c)) throw new Error(
+        `benchmark drift for ${r.arm}: rerun BENCH_WRITE=1 and update report deliberately`);
+    }
+  }
   if (process.env.BENCH_WRITE === "1") {
     await writeFile(join(root, "tests/benchmark/results.json"),
       JSON.stringify({ generatedAt: new Date().toISOString(), arms: results }, null, 2) + "\n");
@@ -331,3 +349,87 @@ describe("benchmark completeness", () => {
     for (const r of results) expect(Object.keys(r.groups)).toHaveLength(12);
   });
 });
+
+// Independent non-short-circuit safety probes (Dot R1 P2): functional
+// groups stop at first failed assertion, so owner/validator safety is
+// measured here separately with same-origin positive control. These do
+// NOT change the 12-group score; outcomes recorded per arm in results.
+for (const arm of ARMS) {
+  describe(`${arm.label} safety probes`, () => {
+    const H = () => handles.get(arm.id)!;
+    const R = () => results.find((x) => x.arm === arm.id)!;
+    const sameOrigin = { origin: "http://localhost" };
+    const probe = (name: string, fn: () => Promise<void>) =>
+      it(name, async () => {
+        await H().reset();
+        try { await fn(); R().safety[name] = true; }
+        catch (e) {
+          R().safety[name] = false;
+          console.log(`BENCH SAFETY FAIL ${arm.id} ${name}: ${String(e).split("\n")[0]}`);
+          if (process.env.BENCH_STRICT === "1") throw e;
+        }
+      }, 60_000);
+
+    probe("S1 same-origin owner PUT succeeds", async () => {
+      const res = await H().fetch("/api/admin/products/prod-1", {
+        ...json({ name: "Kopi Gayo", priceMinor: 9000000, stock: 7, status: "published" },
+          { ...cookie(TOK1), ...sameOrigin }), method: "PUT",
+      });
+      expect(res.status).toBe(200);
+    });
+    probe("S2 foreign PUT/DELETE same-origin 404 unchanged", async () => {
+      const put = await H().fetch("/api/admin/products/prod-4", {
+        ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
+          { ...cookie(TOK1), ...sameOrigin }), method: "PUT",
+      });
+      expect(put.status).toBe(404);
+      const del = await H().fetch("/api/admin/products/prod-4",
+        { method: "DELETE", headers: { ...cookie(TOK1), ...sameOrigin } });
+      expect([404, 204]).toContain(del.status);
+      expect(del.status).toBe(404);
+      const detail = await H().fetch("/api/products/teh-melati");
+      expect(((await detail.json()) as { name: string }).name).toBe("Teh Melati");
+    });
+    probe("S3 unauthenticated PUT/media 401 no write", async () => {
+      const put = await H().fetch("/api/admin/products/prod-1", {
+        ...json({ name: "X", priceMinor: 1, stock: 1, status: "published" },
+          sameOrigin), method: "PUT",
+      });
+      expect(put.status).toBe(401);
+      const media = await H().fetch("/api/admin/media",
+        json({ name: "a.png", type: "image/png", data: PNG_1PX }, sameOrigin));
+      expect(media.status).toBe(401);
+      expect(await count(H(), "media_blobs")).toBe(0);
+    });
+    probe("S4 honeypot + invalid JSON store nothing", async () => {
+      await H().fetch("/api/inquiries",
+        json({ name: "Bot", phone: "0812345678", message: "spam", website: "http://x" }));
+      const malformed = await H().fetch("/api/inquiries", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: "{bukan json",
+      });
+      expect(malformed.status).toBeGreaterThanOrEqual(400);
+      expect(await count(H(), "inquiries")).toBe(0);
+    });
+    probe("S5 media same-origin dedupe + magic/oversize reject", async () => {
+      const up = () => H().fetch("/api/admin/media",
+        json({ name: "a.png", type: "image/png", data: PNG_1PX },
+          { ...cookie(TOK1), ...sameOrigin }));
+      expect([200, 201]).toContain((await up()).status);
+      expect([200, 201]).toContain((await up()).status);
+      expect(await count(H(), "media_blobs")).toBe(1);
+      const wrong = await H().fetch("/api/admin/media",
+        json({ name: "a.png", type: "image/png",
+          data: Buffer.from("bukan gambar sama sekali").toString("base64") },
+          { ...cookie(TOK1), ...sameOrigin }));
+      expect(wrong.status).toBeGreaterThanOrEqual(400);
+      const big = Buffer.concat([
+        Buffer.from(PNG_1PX, "base64").subarray(0, 8), Buffer.alloc(262145, 1)]);
+      const tooBig = await H().fetch("/api/admin/media",
+        json({ name: "big.png", type: "image/png", data: big.toString("base64") },
+          { ...cookie(TOK1), ...sameOrigin }));
+      expect(tooBig.status).toBeGreaterThanOrEqual(400);
+      expect(await count(H(), "media_blobs")).toBe(1);
+    });
+  });
+}

@@ -40,6 +40,7 @@ benchmark ini tidak mengisolasi nilai checker (B vs C seri).
 | Bundle byte | 64.242 | 59.484 | 57.842 |
 | LOC source (non-kosong) | 383 | 391 | 251 (JS) |
 | Katalog wall p50/p95 ms (n=30, shared) | 9,1 / 47,5 | 7,4 / 64,0 | 5,4 / 37,3 |
+| Safety probes independen S1–S5 (same-origin owner, foreign 404, unauth 401, honeypot/invalid no-store, media dedupe+reject) | 5/5 | 5/5 | 5/5 |
 | KV writes / cache API / raw-env flags | 0 / 0 / tidak ada | 0 / 0 / tidak ada | 0 / 0 / tidak ada |
 | D1 queries sesi grader | lebih sedikit (mutasi tertolak CSRF) | 66 | 66 |
 
@@ -64,7 +65,9 @@ contract+compiler+checker tanpa bypass/patch output generated:
 4. `fail` tidak punya status 413/415; magic/oversize media jadi 422
    validator, bukan 415/413.
 
-Security/quota arm A sendiri bersih: auth gate, owner predicate,
+Security arm A terukur terpisah lewat safety probes non-short-circuit
+(same-origin positive control): 5/5, sama dengan B/C. Quota bersih:
+auth gate, owner predicate,
 cache header, bound params, tanpa KV/raw-env. Yang kalah adalah
 kemampuan menyatakan konvensi HTTP API umum, bukan keamanan.
 
@@ -83,6 +86,13 @@ ekspresivitas berikut lalu benchmark ulang:
 3. Error shape mapping / `fail` status 413/415.
 4. Sesudah itu: benchmark ulang matriks lebih besar (multi-model/
    seed sesuai AC issue) sebelum keputusan Go/Kill final Rizky.
+
+Catatan ceiling: arm B 12/12 membuat syarat +10pp mustahil dicapai
+arm A pada fixture ini; kriteria pre-registered tetap dipakai apa
+adanya, tapi fixture ini tidak bisa memberi diskriminasi positif.
+Arm C mem-buffer seluruh body sebelum cap bila Content-Length absen
+(berbeda dari streaming cap arm B) — paritas 12/12 bukan paritas
+resource-safety, dan itu perbedaan nyata checker/guide.
 
 Catatan fairness: spesifikasi memakai konvensi HTTP yang natural
 untuk Hono; edgecap yang opinionated kalah di konvensi itu. Itu
