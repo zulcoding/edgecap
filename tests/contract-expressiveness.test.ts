@@ -86,6 +86,7 @@ const MANIFEST: Manifest = {
       output: obj({ id: str, name: str }),
       handler: { file: "src/handlers.ts", name: "createItem" },
     }),
+    mroute({ method: "GET", path: "/items", handler: { file: "src/handlers.ts", name: "plain" } }),
     mroute({
       method: "DELETE", path: "/items/:id", auth: "session", status: 204,
       input: { params: obj({ id: str }) },
@@ -392,8 +393,9 @@ describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () 
     expect(Array.isArray(invalidBody["diagnostics"])).toBe(true);
     const method = await worker.fetch(req("/items", jsonPost({ name: "method" })), env);
     expect(method.status).toBe(405);
-    expect(method.headers.get("allow")).toContain("POST");
-    expect(method.headers.get("allow")).toContain("OPTIONS");
+    // Handler 405 Allow names sibling methods on the same path
+    // (GET /items exists beside POST /items), plus HEAD/OPTIONS.
+    expect(method.headers.get("allow")).toBe("GET, HEAD, OPTIONS, POST");
     const boom = await worker.fetch(req("/items", jsonPost({ name: "boom" })), env);
     expect(boom.status).toBe(500);
     expect(await boom.text()).not.toContain("hunter2");

@@ -926,9 +926,25 @@ async function __edgecap_worker_dispatchMatched(
       return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
     }
     const detail = result.body["detail"];
-    // A handler-decided 405 still owes an Allow header (RFC 9110).
+    // A handler-decided 405 still owes an Allow header (RFC 9110)
+    // naming every sibling method on the same path shape, not just
+    // this route: /items/:id and /items/:name are the same resource.
     const extra = status === 405
-      ? { allow: [route.method, ...(route.method === "GET" ? ["HEAD"] : []), "OPTIONS"].sort().join(", ") }
+      ? { allow: (() => {
+          const methods = new Set<string>();
+          for (const sibling of __edgecap_worker_ROUTES) {
+            const sameShape = sibling.segments.length === route.segments.length &&
+              sibling.segments.every((segment, i) => {
+                const other = route.segments[i] as string;
+                return segment.startsWith(":") === other.startsWith(":") &&
+                  (segment.startsWith(":") || segment === other);
+              });
+            if (sameShape) methods.add(sibling.method);
+          }
+          if (methods.has("GET")) methods.add("HEAD");
+          methods.add("OPTIONS");
+          return [...methods].sort().join(", ");
+        })() }
       : undefined;
     return __edgecap_worker_problem(status, code, extra,
       typeof detail === "string" && detail.length <= 256 ? detail : undefined,
