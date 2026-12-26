@@ -38,6 +38,35 @@
  * likewise proven only for approved contract/schema receivers, bounded
  * pure receivers/data methods, and local object/class methods whose
  * bodies touch no raw capability.
+ *
+ * Two governed capability delegations extend that proof without any
+ * name-only suppression (PR #41): (1) an identifier call from a handler
+ * to a function imported from a supplied module is proven exactly like
+ * a local helper — its resolved body must transitively touch no raw
+ * capability; an unsupplied, mutated, ambiguous, or raw-touching body
+ * stays EC110. (2) The repository capability: `repositoryFromContext(ctx)`
+ * is proven only when the imported/local declaration has the exact
+ * governed shape (injected `ctx.repo`, else a factory over `ctx.db`,
+ * else null) AND every method of the factory's returned object literal
+ * is proven to use only the bound-params db capability
+ * (query/first/run + sql tag) and pure/local-proven helpers. A handler
+ * variable bound once from that call (or `ctx.repo` itself, when the
+ * handler module imports the governed declaration) may then call only
+ * method names present in that verified factory object; any other
+ * method, alias, reassignment, or shadowed binding is EC110, and a
+ * repository call inside a loop is EC106. `ctx.deps` is governed the
+ * same way through a verified `defaultUmkmDeps` object literal
+ * (exactly now/newId, proven bodies). The injected `ctx.repo`/`ctx.deps`
+ * themselves are host-supplied capabilities like `ctx.db`: the checker
+ * governs which methods may be called, the host must supply a
+ * conforming implementation (the template wrapper does).
+ *
+ * EC111 file routes: budget.maxBytes may exceed the 64KiB JSON cap
+ * only when the route input contains bounded `s.file({max})` schemas
+ * (max <= 256KiB each, aggregate <=1MiB, literal) and maxBytes stays within the base64
+ * wire ceiling of those files plus a bounded JSON envelope per file.
+ * Any excess, a computed/oversized file max, or a file schema outside
+ * the input keeps EC111.
  */
 import ts from "typescript";
 import type { CheckResult, Diagnostic, DiagnosticCode } from "./index.js";
@@ -56,8 +85,16 @@ export interface SourceCheckInput {
 
 /** JSON body cap on Free: streaming maxBytes must stay <= 64KiB. */
 export const MAX_JSON_BODY_BYTES = 64 * 1024;
-/** Upload cap v1: file schema max must stay <= 512KiB (template images <=256KiB). */
-export const MAX_UPLOAD_BYTES = 512 * 1024;
+/** Upload cap: contract MAX_FILE_BYTES 256KiB; compiler total body 1MiB. */
+export const MAX_UPLOAD_BYTES = 256 * 1024;
+export const MAX_TOTAL_BODY_BYTES = 1024 * 1024;
+/**
+ * Bounded JSON envelope allowance per s.file field on the wire
+ * ({name,type,data} keys, name <=255 chars, type, punctuation) on top
+ * of the canonical base64 ceiling 4*ceil(max/3). EC111 file-route
+ * budget.maxBytes must stay within ceiling + this allowance per file.
+ */
+export const MAX_FILE_WIRE_ENVELOPE_BYTES = 4096;
 /** Cloudflare Free external subrequests per invocation. */
 export const FREE_EXTERNAL_SUBREQUESTS = 50;
 /** Cloudflare Free internal (D1/KV/R2) subrequests per invocation. */
@@ -100,6 +137,27 @@ const PURE_GLOBALS = new Set([
   "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI",
   "structuredClone", "atob", "btoa",
 ]);
+/** Bounded numeric DataView getters (header parsing; no capability). */
+const DATA_VIEW_GETTERS = new Set([
+  "getInt8", "getUint8", "getInt16", "getUint16", "getInt32", "getUint32",
+  "getFloat32", "getFloat64", "getBigInt64", "getBigUint64",
+]);
+
+/** Governed repository/deps capability bindings proven for one handler. */
+interface CapabilityBindings {
+  /** First handler parameter name (the capability ctx), if an identifier. */
+  ctxName: string | undefined;
+  /** Verified factory method names for direct ctx.repo.* calls. */
+  repoMethods: Set<string> | undefined;
+  /** Verified method names for direct ctx.deps.* calls (now/newId). */
+  depsMethods: Set<string> | undefined;
+  /** Local const name -> verified repository method names. */
+  repoVars: Map<string, Set<string>>;
+  /** Local const name -> verified deps method names. */
+  depsVars: Map<string, Set<string>>;
+  /** Local names that resolve to the governed repositoryFromContext. */
+  repositoryResolvers: Set<string>;
+}
 
 interface RouteCtx {
   method: string | undefined;
@@ -111,8 +169,22 @@ interface RouteCtx {
   handlerParams?: Set<string>;
   /** Named handler resolved to a supplied body, analyzed with this route. */
   resolvedHandler?: ResolvedHandler;
+  /** Governed repository/deps bindings for this handler body. */
+  capability?: CapabilityBindings;
   node: ts.Node;
   framework: "edgecap" | "hono";
+}
+
+/**
+ * Cross-module proof context for one checkSourceFiles call: supplied
+ * modules by canonical path plus caches for governed capability
+ * verification (repository factory / deps object literal).
+ */
+interface CapabilityProof {
+  modulesByCanon: Map<string, ModuleCtx>;
+  duplicatePaths: Set<string>;
+  repositoryCache: Map<string, Set<string> | null>;
+  depsCache: Map<string, Set<string> | null>;
 }
 
 type FunctionLike =
@@ -289,6 +361,10 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
       modulesByCanon.set(mod.canon, mod);
     }
   }
+  const proof: CapabilityProof = {
+    modulesByCanon, duplicatePaths,
+    repositoryCache: new Map(), depsCache: new Map(),
+  };
   // Handler bodies bound to a route are analyzed once per route with
   // that route's context; the standalone pass skips them so diagnostics
   // are neither duplicated nor downgraded to advisory warnings.
@@ -461,7 +537,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         // computed, or missing config is now EC110 inside the check.
         if (isEdgecapRouteCall(node, imports)) {
           childRoute = checkEdgecapRoute(
-            mod, node, diagnostics, safeMode, modulesByCanon, duplicatePaths, scopeDepth);
+            mod, node, diagnostics, safeMode, modulesByCanon, duplicatePaths, scopeDepth, proof);
           routes.push(childRoute);
           const resolved = childRoute.resolvedHandler;
           if (resolved && !analyzingHandlers.has(resolved.fn)) {
@@ -538,7 +614,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         // proven per-item and are EC110 in safe mode.
         if (name && ITERATION_METHODS.has(name) && node.arguments[0]) {
           if (safeMode && route?.framework === "edgecap" &&
-              !isProvenMemberCall(node, delegates, imports, route.handlerParams, new Set())) {
+              !isProvenMemberCall(node, delegates, imports, route.handlerParams, new Set(), new Set(), proof, mod)) {
             diagnostics.push(diag(sf, node, "EC110", "error",
               `Edgecap handler delegates to an unproven member call .${name}(...): a local/imported service method is not qualified by this route's auth/cache/budget policy.`,
               "Iterate plain data in the handler, define a proven pure local helper, or use approved contract capabilities (ctx, sql tag, fail)."));
@@ -576,7 +652,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
           }
         }
 
-        checkCall(sf, node, route, inLoop, ioFunctions, delegates, imports, safeMode, diagnostics);
+        checkCall(sf, node, route, inLoop, ioFunctions, delegates, imports, safeMode, diagnostics, proof, mod);
       }
 
       if (ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node) ||
@@ -886,6 +962,8 @@ interface LocalDelegates {
   instanceClass: Map<string, string>;
   /** variable -> aliased identifier `const svc = service` */
   aliases: Map<string, string>;
+  /** Local class declaration/expression names (builtin shadow guard). */
+  classNames: Set<string>;
 }
 
 function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
@@ -893,6 +971,7 @@ function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
     functions: collectLocalFunctions(sf),
     objectMethods: new Map(), objectNames: new Set(),
     classMethods: new Map(), instanceClass: new Map(), aliases: new Map(),
+    classNames: new Set(),
   };
   const collectObject = (prefix: string, obj: ts.ObjectLiteralExpression): void => {
     out.objectNames.add(prefix.split(".")[0]!);
@@ -917,6 +996,7 @@ function collectLocalDelegates(sf: ts.SourceFile): LocalDelegates {
     }
   };
   const collectClass = (className: string, members: readonly ts.ClassElement[]): void => {
+    out.classNames.add(className);
     for (const member of members) {
       if ((ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member)) &&
           member.body && member.name &&
@@ -1998,7 +2078,7 @@ function handlerTextHasCache(sf: ts.SourceFile, handler: ts.Node | undefined): b
 function checkEdgecapRoute(
   mod: ModuleCtx, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
-  scopeDepth: number,
+  scopeDepth: number, proof: CapabilityProof,
 ): RouteCtx {
   const sf = mod.sf;
   const props = objectProps(node.arguments[0]);
@@ -2074,6 +2154,15 @@ function checkEdgecapRoute(
       "route() handler must be an inline function or a named exported handler whose body is supplied and resolvable (identifier, imported named/default, or namespace member from a supplied file) in safe mode; an unsupplied, unresolvable, mutated, or computed handler reference cannot be visited with route context, so raw capability use in its declaration is UNPROVEN.",
       "Inline the handler (handler: async (ctx) => { ... }) or export it by name from a supplied file (export async function listProducts(ctx) { ... }) and reference it directly; include every transitive file in checkSourceFiles({ files })."));
   }
+  // Governed repository/deps capability bindings for this handler body
+  // (verified factory/deps declarations anchored in the handler module).
+  if (safeMode && (inlineHandler || ctx.resolvedHandler)) {
+    ctx.capability = analyzeCapabilityBindings(
+      ctx.resolvedHandler?.mod ?? mod,
+      ctx.resolvedHandler?.fn ?? inlineHandler!,
+      proof,
+    );
+  }
   // EC101 nonsuppressible
   if (ctx.auth !== undefined && ctx.auth !== "public" && ctx.cacheNone === false) {
     out.push(diag(sf, cacheNode ?? node, "EC101", "error",
@@ -2099,9 +2188,19 @@ function checkEdgecapRoute(
     const internal = literalNumber(budget.get("internal"));
     ctx.budgetExternal = external;
     if (maxBytes !== undefined && maxBytes > MAX_JSON_BODY_BYTES) {
-      out.push(diag(sf, budget.get("maxBytes") ?? node, "EC111", "error",
-        `budget.maxBytes=${maxBytes} exceeds the ${MAX_JSON_BODY_BYTES}-byte (64KiB) JSON body cap: oversized bodies burn the 10ms CPU/128MB isolate budget on Free.`,
-        `Cap JSON bodies at <=${MAX_JSON_BODY_BYTES} bytes with streaming enforcement; uploads go through the bounded file schema (<=${MAX_UPLOAD_BYTES} bytes).`));
+      // File-route semantics: a bounded s.file input travels as base64
+      // inside the JSON body, so the streaming wire cap may cover the
+      // base64 ceiling of the declared file maxima plus a bounded
+      // envelope per file — and nothing more. A non-file route, a
+      // computed/oversized file max, or any excess keeps EC111.
+      const inputProps = objectProps(props.get("input")); const wireCap = fileSchemaWireCap(inputProps?.get("body"), mod.imports);
+      if (wireCap === undefined || maxBytes > wireCap) {
+        out.push(diag(sf, budget.get("maxBytes") ?? node, "EC111", "error",
+          wireCap === undefined
+            ? `budget.maxBytes=${maxBytes} exceeds the ${MAX_JSON_BODY_BYTES}-byte (64KiB) JSON body cap: oversized bodies burn the 10ms CPU/128MB isolate budget on Free.`
+            : `budget.maxBytes=${maxBytes} exceeds the bounded file-route wire cap of ${wireCap} bytes (base64 ceiling of the s.file maxima + ${MAX_FILE_WIRE_ENVELOPE_BYTES}-byte JSON envelope per file): a larger streaming cap admits bodies the file schema can never accept.`,
+          `Cap JSON bodies at <=${MAX_JSON_BODY_BYTES} bytes with streaming enforcement; uploads go through the bounded file schema (<=${MAX_UPLOAD_BYTES} bytes) with budget.maxBytes within its base64 wire ceiling + envelope.`));
+      }
     }
     if (external !== undefined && external > FREE_EXTERNAL_SUBREQUESTS) {
       out.push(diag(sf, budget.get("external") ?? node, "EC204", "warning",
@@ -2182,6 +2281,7 @@ function isProvenMemberCall(
   node: ts.CallExpression, delegates: LocalDelegates,
   imports: ImportBindings, handlerParams: Set<string> | undefined,
   seen: Set<string>, outerPlainRoots: Set<string> = new Set(),
+  proof?: CapabilityProof, mod?: ModuleCtx,
 ): boolean {
   const expr = node.expression;
   if (!ts.isPropertyAccessExpression(expr) && !ts.isElementAccessExpression(expr)) {
@@ -2196,7 +2296,7 @@ function isProvenMemberCall(
     body !== undefined && !seen.has(key) &&
     !bodyTouchesRawCapability(body, delegates, imports, new Set([...seen, key]),
       provenPlainParams(body, node.arguments, handlerParams, delegates, imports,
-        outerPlainRoots));
+        outerPlainRoots), proof, mod);
 
   if (ts.isIdentifier(receiver)) {
     const root = resolveAlias(receiver.text, delegates);
@@ -2211,7 +2311,29 @@ function isProvenMemberCall(
     }
     const className = delegates.instanceClass.get(root);
     if (className !== undefined) {
+      // Bounded builtin instance: const view = new DataView(...) with a
+      // numeric getter. Proven from the lexical initializer, and only
+      // when no local/imported DataView shadows the builtin.
+      if (className === "DataView" && DATA_VIEW_GETTERS.has(method) &&
+          !delegates.classNames.has("DataView") &&
+          !delegates.functions.has("DataView") &&
+          !delegates.objectNames.has("DataView") &&
+          !imports.unproven.has("DataView") && !imports.allowed.has("DataView") &&
+          lexicalInitializerIsNew(receiver, "DataView")) {
+        return true;
+      }
       return provenBody(`${className}.${method}`, delegates.classMethods.get(`${className}.${method}`));
+    }
+    // Bounded builtin capability: crypto.randomUUID/getRandomValues,
+    // only when `crypto` is the unshadowed global (no lexical binding,
+    // local declaration, or import of that name in this module).
+    if (receiver.text === "crypto" &&
+        (method === "randomUUID" || method === "getRandomValues") &&
+        !delegates.functions.has("crypto") && !delegates.objectNames.has("crypto") &&
+        !delegates.classNames.has("crypto") &&
+        !imports.unproven.has("crypto") && !imports.allowed.has("crypto") &&
+        !lexicallyBound(receiver, "crypto")) {
+      return true;
     }
     if (delegates.classMethods.has(`${root}.${method}`)) {
       return provenBody(`${root}.${method}`, delegates.classMethods.get(`${root}.${method}`));
@@ -2248,6 +2370,15 @@ function isProvenMemberCall(
       return provenBody(key, delegates.objectMethods.get(key));
     }
     if (PURE_RECEIVERS.has(root)) return PURE_METHODS.has(method); // Math.PI.toFixed()
+    // Bounded builtin capability: crypto.subtle.digest(...) on the
+    // unshadowed global only (same guard as crypto.randomUUID above).
+    if (cursor.text === "crypto" && segments.length === 1 && segments[0] === "subtle" &&
+        method === "digest" &&
+        !delegates.functions.has("crypto") && !delegates.objectNames.has("crypto") &&
+        !delegates.classNames.has("crypto") &&
+        !lexicallyBound(cursor, "crypto")) {
+      return true;
+    }
     if (delegates.instanceClass.has(root) || delegates.functions.has(root)) return false;
     return PURE_METHODS.has(method); // plain data chain: user.profile.name.trim()
   }
@@ -2261,7 +2392,7 @@ function isProvenMemberCall(
     }
     // s.str({...}).optional(): approved schema builder chain
     if ((ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) &&
-        isProvenMemberCall(receiver, delegates, imports, handlerParams, seen, outerPlainRoots)) {
+        isProvenMemberCall(receiver, delegates, imports, handlerParams, seen, outerPlainRoots, proof, mod)) {
       let root: ts.Expression = inner.expression;
       while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
         root = root.expression;
@@ -2284,13 +2415,13 @@ function isProvenMemberCall(
       if ((ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) && prop.body) {
         return !bodyTouchesRawCapability(prop, delegates, imports, seen,
           provenPlainParams(prop, node.arguments, handlerParams, delegates, imports,
-            outerPlainRoots));
+            outerPlainRoots), proof, mod);
       }
       if (ts.isPropertyAssignment(prop) &&
           (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) {
         return !bodyTouchesRawCapability(prop.initializer, delegates, imports, seen,
           provenPlainParams(prop.initializer, node.arguments, handlerParams, delegates,
-            imports, outerPlainRoots));
+            imports, outerPlainRoots), proof, mod);
       }
       return false;
     }
@@ -2324,14 +2455,20 @@ function bodyTouchesRawCapability(
   body: ts.Node, delegates: LocalDelegates,
   imports: ImportBindings, seen: Set<string>,
   plain: PlainParams = { names: new Set(), patterns: new Set() },
+  proof?: CapabilityProof, mod?: ModuleCtx,
+  dbNames: Set<string> = new Set(),
 ): boolean {
   const localFunctions = delegates.functions;
   let found = false;
-  const inner = (n: ts.Node, plainRoots: Set<string>): void => {
+  const inner = (
+    n: ts.Node, plainRoots: Set<string>, childDbNames: Set<string>,
+  ): void => {
     if (found) return;
-    // A nested function parameter shadowing a proven-plain name loses
-    // that provenance inside the nested scope.
+    // A nested function parameter shadowing a proven-plain name (or the
+    // governed db capability name) loses that provenance inside the
+    // nested scope.
     let childPlainRoots = plainRoots;
+    let nestedDbNames = childDbNames;
     if (n !== body && isFunctionLikeNode(n)) {
       const shadowed = new Set<string>();
       for (const param of (n as ts.FunctionLikeDeclaration).parameters) {
@@ -2339,6 +2476,9 @@ function bodyTouchesRawCapability(
       }
       if ([...shadowed].some((name) => plainRoots.has(name))) {
         childPlainRoots = new Set([...plainRoots].filter((name) => !shadowed.has(name)));
+      }
+      if ([...shadowed].some((name) => childDbNames.has(name))) {
+        nestedDbNames = new Set([...childDbNames].filter((name) => !shadowed.has(name)));
       }
     }
     if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) &&
@@ -2390,33 +2530,70 @@ function bodyTouchesRawCapability(
               .includes(resolveAlias(unwrapped.text, delegates));
         })) found = true;
     if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) &&
-        n.expression.text === "Response") found = true;
+        ["Response", "Proxy", "Function"].includes(n.expression.text)) found = true;
+    // Tagged template inside a delegated body: only the approved
+    // contract tag (sql) is proven; a local/imported tag function is
+    // delegation the route cannot qualify.
+    if (ts.isTaggedTemplateExpression(n) &&
+        !(ts.isIdentifier(n.tag) && imports.allowed.has(n.tag.text))) found = true;
     if (ts.isCallExpression(n)) {
       if (isFetchCall(n)) found = true;
       const callee = calleeName(n);
       if (callee === "eval" || callee === "require") found = true;
       if (ts.isIdentifier(n.expression)) {
         const target = n.expression.text;
-        if (imports.unproven.has(target)) found = true;
-        else if (localFunctions.has(target) && !seen.has(target)) {
+        if (localFunctions.has(target) && !seen.has(target)) {
           seen.add(target);
           const targetFn = localFunctions.get(target)!;
           if (bodyTouchesRawCapability(targetFn, delegates, imports, seen,
               provenPlainParams(targetFn, n.arguments, undefined, delegates, imports,
-                plainRoots))) {
+                plainRoots), proof, mod, nestedDbNames)) {
             found = true;
+          }
+        } else if (!localFunctions.has(target) && proof !== undefined && mod !== undefined &&
+            imports.unproven.has(target) &&
+            !lexicallyBound(n.expression, target, false)) {
+          // Cross-module delegation, proven from the supplied body
+          // under the same standard as a local helper. Unsupplied,
+          // mutated, ambiguous, or raw-touching bodies fail closed.
+          const resolved = resolveLocalHandler(
+            mod, target, proof.modulesByCanon, proof.duplicatePaths, new Set());
+          const key = resolved
+            ? `${resolved.mod.canon ?? resolved.mod.file.path}#${target}` : undefined;
+          if (resolved === undefined || key === undefined) {
+            found = true;
+          } else if (!seen.has(key)) {
+            seen.add(key);
+            if (bodyTouchesRawCapability(
+                resolved.fn, resolved.mod.delegates, resolved.mod.imports, seen,
+                provenPlainParams(resolved.fn, n.arguments, undefined, delegates,
+                  imports, plainRoots),
+                proof, resolved.mod)) {
+              found = true;
+            }
           }
         } else if (!localFunctions.has(target) && !imports.allowed.has(target) &&
             !imports.routeNames.has(target) && !PURE_GLOBALS.has(target)) {
           found = true; // unresolved identifier delegation inside helper
         }
-      } else if (!isProvenMemberCall(n, delegates, imports, undefined, seen, plainRoots)) {
+      } else if (
+        // Governed db capability inside a verified repository factory
+        // method: db.query/first/run with bound-params sql descriptors
+        // only. Any other db method (prepare/exec/batch/...) is raw.
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        nestedDbNames.has(n.expression.expression.text) &&
+        ["query", "first", "run"].includes(n.expression.name.text)
+      ) {
+        // proven; arguments still visited below (sql tag, params)
+      } else if (!isProvenMemberCall(
+          n, delegates, imports, undefined, seen, plainRoots, proof, mod)) {
         found = true; // unproven member delegation inside helper
       }
     }
-    ts.forEachChild(n, (child) => inner(child, childPlainRoots));
+    ts.forEachChild(n, (child) => inner(child, childPlainRoots, nestedDbNames));
   };
-  inner(body, plain.names);
+  inner(body, plain.names, dbNames);
   return found;
 }
 
@@ -2424,6 +2601,7 @@ function checkCall(
   sf: ts.SourceFile, node: ts.CallExpression, route: RouteCtx | undefined,
   inLoop: boolean, ioFunctions: Set<string>, delegates: LocalDelegates,
   imports: ImportBindings, safeMode: boolean, out: Diagnostic[],
+  proof?: CapabilityProof, mod?: ModuleCtx,
 ): void {
   const localFunctions = delegates.functions;
   const name = calleeName(node);
@@ -2460,8 +2638,16 @@ function checkCall(
       "Write sql`SELECT ... WHERE id = ${id}` as a tagged template so values become bound parameters."));
   }
 
+  // Governed repository/deps capability call for this route, if any:
+  // repo.<verifiedMethod>(...) / ctx.repo.<verifiedMethod>(...) /
+  // deps.now|newId(...). Repository calls are I/O (EC106 in a loop);
+  // deps calls are bounded pure capability.
+  const capabilityKind = route?.framework === "edgecap"
+    ? capabilityCallKind(node, route) : undefined;
+
   // EC106 N+1: I/O (or transitive local I/O helper) inside loop/map/forEach
-  const provenIo = isIoCall(sf, node) || (name !== undefined && ioFunctions.has(name));
+  const provenIo = isIoCall(sf, node) || (name !== undefined && ioFunctions.has(name)) ||
+    capabilityKind === "repo";
   if (inLoop && provenIo) {
     out.push(diag(sf, node, "EC106", "error",
       `I/O call ${name ?? "fetch"} inside a loop/map (N+1${name && ioFunctions.has(name) ? ", via local helper" : ""}): one subrequest/row-scan per item burns D1 rows-read and subrequest quota on Free.`,
@@ -2473,7 +2659,13 @@ function checkCall(
   if (safeMode && inLoop && !provenIo && ts.isIdentifier(node.expression)) {
     const callee = node.expression.text;
     if (!localFunctions.has(callee) && !imports.allowed.has(callee) &&
-        !imports.routeNames.has(callee) && !PURE_GLOBALS.has(callee)) {
+        !imports.routeNames.has(callee) && !PURE_GLOBALS.has(callee) &&
+        // Inside an edgecap handler, an imported helper whose supplied
+        // body is proven raw-capability-free is I/O-free per item,
+        // exactly like a proven local helper. Outside a route the
+        // imported-callback policy is unchanged (EC110).
+        !(route?.framework === "edgecap" && proof !== undefined && mod !== undefined &&
+          provenImportedCall(mod, callee, node, route, delegates, imports, proof))) {
       out.push(diag(sf, node, "EC110", "error",
         `Call to ${callee}(...) inside a loop/iteration callback is UNPROVEN: an imported or unresolved helper may perform I/O once per item (N+1).`,
         "Batch the I/O outside the loop (IN (...) / db.batch / JOIN), or define the helper locally in this file so its body can be proven I/O-free."));
@@ -2489,31 +2681,52 @@ function checkCall(
         ts.isElementAccessExpression(node.expression)) &&
       !(name !== undefined && ITERATION_METHODS.has(name)) &&
       !isFetchCall(node) && isKvWrite(sf, node) === undefined &&
-      !isProvenMemberCall(node, delegates, imports, route?.handlerParams, new Set())) {
+      !isProvenMemberCall(node, delegates, imports, route?.handlerParams, new Set(), new Set(), proof, mod)) {
     out.push(diag(sf, node, "EC110", "error",
       `Member call .${name ?? "computed"}(...) inside a loop/iteration callback is UNPROVEN: an unresolved service/imported method may perform I/O once per item (N+1).`,
       "Batch the I/O outside the loop (IN (...) / db.batch / JOIN), define the method locally with a raw-capability-free body, or use bounded pure data methods inside the iteration."));
   }
-  // Inline edgecap handler delegating to a helper: the helper declaration
-  // is visited without route context, so delegation is only proven when
-  // the local body transitively touches no raw capability. Imported or
-  // unresolved delegation is EC110; approved contract calls (fail/sql/s)
-  // and pure globals are exempt.
+  // Edgecap handler delegating to a helper: the helper declaration is
+  // visited without route context, so delegation is only proven when
+  // the resolved body (local, or imported from a supplied module)
+  // transitively touches no raw capability. Unsupplied, mutated,
+  // ambiguous, or unresolved delegation is EC110; approved contract
+  // calls (fail/sql/s) and pure globals are exempt. The governed
+  // repositoryFromContext(ctx) call is proven by its verified shape
+  // (see analyzeCapabilityBindings), never by name alone.
   if (safeMode && route?.framework === "edgecap" && ts.isIdentifier(node.expression) &&
       !isFetchCall(node)) {
     const callee = node.expression.text;
     if (!imports.allowed.has(callee) && !imports.routeNames.has(callee) &&
         !PURE_GLOBALS.has(callee)) {
-      const body = localFunctions.get(callee);
-      if (body === undefined) {
-        out.push(diag(sf, node, "EC110", "error",
-          `Edgecap handler delegates to ${callee}(...), which is imported or unresolved: raw env/caches/Response/fetch use inside it is UNPROVEN under this route's auth/cache/budget policy.`,
-          "Inline the logic in the handler, define a local helper in this file with no raw capability use, or use approved contract capabilities (ctx, sql tag, fail)."));
-      } else if (bodyTouchesRawCapability(body, delegates, imports, new Set([callee]),
-          provenPlainParams(body, node.arguments, route.handlerParams, delegates, imports))) {
-        out.push(diag(sf, node, "EC110", "error",
-          `Edgecap handler delegates to local helper ${callee}(...), whose body touches raw env/caches/Response/fetch or an imported helper: that use is not qualified by this route's auth/cache/budget policy.`,
-          "Move the raw capability use out of the handler path; use ctx.input/ctx.user and approved capabilities (sql tag, fail) in the handler itself."));
+      const capability = route.capability;
+      if (capability?.repositoryResolvers.has(callee)) {
+        const arg = node.arguments[0];
+        const governed = !lexicallyBound(node.expression, callee, false) &&
+          node.arguments.length === 1 && arg !== undefined &&
+          ts.isIdentifier(unwrapExpression(arg)) &&
+          (unwrapExpression(arg) as ts.Identifier).text === capability.ctxName;
+        if (!governed) {
+          out.push(diag(sf, node, "EC110", "error",
+            `Governed repository resolver ${callee}(...) must be called exactly as ${callee}(ctx) with the handler capability context; any other argument is UNPROVEN.`,
+            `Write const repo = ${callee}(ctx); and call only verified repository methods on repo (or ctx.repo).`));
+        }
+      } else {
+        const body = localFunctions.get(callee);
+        if (body !== undefined) {
+          if (bodyTouchesRawCapability(body, delegates, imports, new Set([callee]),
+              provenPlainParams(body, node.arguments, route.handlerParams, delegates, imports),
+              proof, mod)) {
+            out.push(diag(sf, node, "EC110", "error",
+              `Edgecap handler delegates to local helper ${callee}(...), whose body touches raw env/caches/Response/fetch or an unproven helper: that use is not qualified by this route's auth/cache/budget policy.`,
+              "Move the raw capability use out of the handler path; use ctx.input/ctx.user and approved capabilities (sql tag, fail) in the handler itself."));
+          }
+        } else if (!(proof !== undefined && mod !== undefined &&
+            provenImportedCall(mod, callee, node, route, delegates, imports, proof))) {
+          out.push(diag(sf, node, "EC110", "error",
+            `Edgecap handler delegates to ${callee}(...), which is imported without a supplied proven body or unresolved: raw env/caches/Response/fetch use inside it is UNPROVEN under this route's auth/cache/budget policy.`,
+            "Inline the logic in the handler, define a local helper in this file with no raw capability use, supply the imported helper's source so its body can be proven, or use approved contract capabilities (ctx, sql tag, fail)."));
+        }
       }
     }
   }
@@ -2526,11 +2739,13 @@ function checkCall(
   if (safeMode && route?.framework === "edgecap" &&
       (ts.isPropertyAccessExpression(node.expression) ||
         ts.isElementAccessExpression(node.expression)) &&
-      !provenIo && !isFetchCall(node) && isKvWrite(sf, node) === undefined &&
-      !isProvenMemberCall(node, delegates, imports, route.handlerParams, new Set())) {
+      !provenIo && capabilityKind === undefined &&
+      !isFetchCall(node) && isKvWrite(sf, node) === undefined &&
+      !isProvenMemberCall(
+        node, delegates, imports, route.handlerParams, new Set(), new Set(), proof, mod)) {
     out.push(diag(sf, node, "EC110", "error",
-      "Edgecap handler delegates to an unproven member call: a local/imported service method declared outside the route may use raw env/caches/Response/fetch, which is not qualified by this route's auth/cache/budget policy.",
-      "Inline the logic in the handler, define a local object/class method in this file with no raw capability use, or use approved contract capabilities (ctx, sql tag, fail) and bounded pure data methods."));
+      "Edgecap handler delegates to an unproven member call: a local/imported service method declared outside the route may use raw env/caches/Response/fetch, which is not qualified by this route's auth/cache/budget policy. Repository/deps capability calls are proven only for verified method names on a governed binding (const repo = repositoryFromContext(ctx), ctx.repo, const deps = ctx.deps ?? defaultUmkmDeps, ctx.deps).",
+      "Inline the logic in the handler, define a local object/class method in this file with no raw capability use, use approved contract capabilities (ctx, sql tag, fail) and bounded pure data methods, or bind the governed repository/deps capability and call only its verified methods."));
   }
 
   // EC109 / EC203 KV writes
@@ -2577,7 +2792,7 @@ function checkCall(
     const max = props ? literalNumber(props.get("max")) : undefined;
     if (max !== undefined && max > MAX_UPLOAD_BYTES) {
       out.push(diag(sf, node, "EC111", "error",
-        `s.file max=${max} exceeds the ${MAX_UPLOAD_BYTES}-byte (512KiB) v1 upload cap; large blobs in D1 burn rows/storage and CPU on Free.`,
+        `s.file max=${max} exceeds the ${MAX_UPLOAD_BYTES}-byte (256KiB) upload cap; large blobs in D1 burn rows/storage and CPU on Free.`,
         `Cap uploads at <=${MAX_UPLOAD_BYTES} bytes (template images <=262144); larger files stay on the Hostinger stack until R2 is approved.`));
     }
     if (safeMode && props && max === undefined) {
@@ -2595,6 +2810,661 @@ function checkCall(
       "Cache API put inside an authenticated or mutating route: private responses must never enter a shared cache. Nonsuppressible.",
       "Cache only anonymous public GET responses with a canonical allowlisted query key; authenticated responses are no-store."));
   }
+}
+
+/**
+ * Is `name` bound by any lexical declaration enclosing `node`
+ * (parameter, variable, catch, import, function/class declaration)?
+ * Used to prove a builtin global (crypto) is unshadowed at the call
+ * site; any enclosing binding fails closed.
+ */
+function lexicallyBound(node: ts.Node, name: string, includeImports = true): boolean {
+  let cursor: ts.Node | undefined = node.parent;
+  while (cursor !== undefined) {
+    if (isFunctionLikeNode(cursor)) {
+      const fn = cursor as ts.FunctionLikeDeclaration;
+      for (const param of fn.parameters) {
+        if (bindingNames(param.name).includes(name)) return true;
+      }
+    }
+    if (ts.isCatchClause(cursor) && cursor.variableDeclaration &&
+        bindingNames(cursor.variableDeclaration.name).includes(name)) return true;
+    if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor)) {
+      for (const stmt of cursor.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (bindingNames(decl.name).includes(name)) return true;
+          }
+        }
+        if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+            stmt.name?.text === name) return true;
+        if (includeImports && ts.isImportDeclaration(stmt) && stmt.importClause) {
+          const clause = stmt.importClause;
+          if (clause.name?.text === name) return true;
+          const bindings = clause.namedBindings;
+          if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === name) {
+            return true;
+          }
+          if (bindings && ts.isNamedImports(bindings) &&
+              bindings.elements.some((el) => el.name.text === name)) return true;
+        }
+      }
+    }
+    cursor = cursor.parent;
+  }
+  return false;
+}
+
+/**
+ * Is the lexical binding of identifier `receiver` a const initialized
+ * with `new <ctorName>(...)` in an enclosing scope? The first scope
+ * that binds the name decides; a parameter or any other initializer
+ * is not the builtin instance.
+ */
+function lexicalInitializerIsNew(receiver: ts.Identifier, ctorName: string): boolean {
+  const name = receiver.text;
+  let cursor: ts.Node | undefined = receiver.parent;
+  while (cursor !== undefined) {
+    if (isFunctionLikeNode(cursor)) {
+      const fn = cursor as ts.FunctionLikeDeclaration;
+      for (const param of fn.parameters) {
+        if (bindingNames(param.name).includes(name)) return false;
+      }
+    }
+    if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor)) {
+      for (const stmt of cursor.statements) {
+        if (!ts.isVariableStatement(stmt)) continue;
+        const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+        for (const decl of stmt.declarationList.declarations) {
+          if (!bindingNames(decl.name).includes(name)) continue;
+          if (!isConst || !ts.isIdentifier(decl.name) || decl.initializer === undefined) {
+            return false;
+          }
+          const init = unwrapExpression(decl.initializer);
+          return ts.isNewExpression(init) && ts.isIdentifier(init.expression) &&
+            init.expression.text === ctorName;
+        }
+      }
+    }
+    cursor = cursor.parent;
+  }
+  return false;
+}
+
+/**
+ * EC111 file-route wire cap for a route input expression: the sum of
+ * canonical base64 ceilings of every bounded s.file({max}) schema in
+ * the input, plus MAX_FILE_WIRE_ENVELOPE_BYTES per file. Returns
+ * undefined when the input has no file schema, when a file schema is
+ * not the approved contract `s.file` form, or when any file max is
+ * missing/computed/oversized — in all those cases the plain 64KiB
+ * JSON cap applies and EC111 stands.
+ */
+function fileSchemaWireCap(
+  input: ts.Expression | undefined, imports: ImportBindings,
+): number | undefined {
+  if (input === undefined) return undefined;
+  let files = 0;
+  let ceiling = 0;
+  let malformed = false;
+  const walk = (node: ts.Node, multiplier: number): void => {
+    if (malformed) return;
+    // s.arr(<schema>, { max: N }) multiplies every file ceiling inside
+    // it; an unbounded/computed array max proves no wire bound.
+    if (ts.isCallExpression(node) &&
+        (ts.isPropertyAccessExpression(node.expression) ||
+          ts.isElementAccessExpression(node.expression)) &&
+        accessedName(node.expression) === "arr") {
+      let root: ts.Expression = node.expression.expression;
+      while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+        root = root.expression;
+      }
+      const props = node.arguments[1] ? objectProps(node.arguments[1]) : undefined;
+      const max = props ? literalNumber(props.get("max")) : undefined;
+      if (!ts.isIdentifier(root) || !imports.allowed.has(root.text) ||
+          lexicallyBound(node, root.text, false) ||
+          max === undefined || max <= 0 || !Number.isInteger(max)) {
+        // Only malformed when the array actually contains a file schema;
+        // otherwise it is an ordinary bounded/unbounded data field and
+        // the plain JSON cap governs. Peek without counting.
+        let containsFile = false;
+        const peek = (n: ts.Node): void => {
+          if (ts.isCallExpression(n) &&
+              (ts.isPropertyAccessExpression(n.expression) ||
+                ts.isElementAccessExpression(n.expression)) &&
+              accessedName(n.expression) === "file") containsFile = true;
+          ts.forEachChild(n, peek);
+        };
+        if (node.arguments[0]) peek(node.arguments[0]);
+        if (containsFile) malformed = true;
+        return;
+      }
+      if (node.arguments[0]) walk(node.arguments[0], multiplier * max);
+      return;
+    }
+    if (ts.isCallExpression(node) &&
+        (ts.isPropertyAccessExpression(node.expression) ||
+          ts.isElementAccessExpression(node.expression)) &&
+        accessedName(node.expression) === "file") {
+      // Only the approved contract schema builder counts: s.file(...)
+      // where s is imported from an allowed package. A local/imported
+      // lookalike named s proves nothing about the wire form.
+      let root: ts.Expression = node.expression.expression;
+      while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+        root = root.expression;
+      }
+      const props = node.arguments[0] ? objectProps(node.arguments[0]) : undefined;
+      const max = props ? literalNumber(props.get("max")) : undefined;
+      if (!ts.isIdentifier(root) || !imports.allowed.has(root.text) ||
+          lexicallyBound(node, root.text, false) ||
+          max === undefined || max <= 0 || max > MAX_UPLOAD_BYTES) {
+        malformed = true;
+        return;
+      }
+      files += multiplier;
+      ceiling += multiplier * 4 * Math.ceil(max / 3);
+      return; // do not descend into the file schema arguments
+    }
+    ts.forEachChild(node, (child) => walk(child, multiplier));
+  };
+  walk(input, 1);
+  if (malformed || files === 0) return undefined;
+  return Math.min(ceiling + files * MAX_FILE_WIRE_ENVELOPE_BYTES, MAX_TOTAL_BODY_BYTES);
+}
+
+/**
+ * Proven imported-function delegation from an edgecap handler: the
+ * callee resolves (exact canonical supplied path, unmutated,
+ * unambiguous) to an exported function whose body transitively
+ * touches no raw capability — the same standard as a local helper.
+ */
+function provenImportedCall(
+  mod: ModuleCtx, callee: string, node: ts.CallExpression, route: RouteCtx,
+  delegates: LocalDelegates, imports: ImportBindings, proof: CapabilityProof,
+): boolean {
+  if (!imports.unproven.has(callee)) return false;
+  // A lexical binding shadowing the import at the call site means the
+  // call does not reach the imported body at all.
+  if (ts.isIdentifier(node.expression) && lexicallyBound(node.expression, callee, false)) {
+    return false;
+  }
+  const resolved = resolveLocalHandler(
+    mod, callee, proof.modulesByCanon, proof.duplicatePaths, new Set());
+  if (resolved === undefined) return false;
+  const key = `${resolved.mod.canon ?? resolved.mod.file.path}#${callee}`;
+  return !bodyTouchesRawCapability(
+    resolved.fn, resolved.mod.delegates, resolved.mod.imports, new Set([key]),
+    provenPlainParams(resolved.fn, node.arguments, route.handlerParams, delegates, imports),
+    proof, resolved.mod);
+}
+
+/** Governed capability kind of a member call in this route, if proven. */
+function capabilityCallKind(
+  node: ts.CallExpression, route: RouteCtx,
+): "repo" | "deps" | undefined {
+  const capability = route.capability;
+  if (capability === undefined) return undefined;
+  const expr = node.expression;
+  if (!ts.isPropertyAccessExpression(expr) && !ts.isElementAccessExpression(expr)) {
+    return undefined;
+  }
+  const method = accessedName(expr);
+  if (method === undefined) return undefined;
+  const receiver = unwrapExpression(expr.expression);
+  if (ts.isIdentifier(receiver)) {
+    if (capability.repoVars.get(receiver.text)?.has(method)) return "repo";
+    if (capability.depsVars.get(receiver.text)?.has(method)) return "deps";
+    return undefined;
+  }
+  // Direct ctx.repo.<method>(...) / ctx.deps.<method>(...)
+  if ((ts.isPropertyAccessExpression(receiver) || ts.isElementAccessExpression(receiver)) &&
+      ts.isIdentifier(unwrapExpression(receiver.expression)) &&
+      (unwrapExpression(receiver.expression) as ts.Identifier).text === capability.ctxName) {
+    const slot = accessedName(receiver);
+    if (slot === "repo" && capability.repoMethods?.has(method)) return "repo";
+    if (slot === "deps" && capability.depsMethods?.has(method)) return "deps";
+  }
+  return undefined;
+}
+
+/**
+ * Resolve a governed declaration by exact original name: imported
+ * (non-namespace, supplied relative module) or defined locally under
+ * that exact name. A renamed import of a different original, a
+ * namespace member, or an unsupplied module resolves to undefined.
+ */
+function resolveGovernedFunction(
+  mod: ModuleCtx, localName: string, originalName: string, proof: CapabilityProof,
+): ResolvedHandler | undefined {
+  const detail = mod.imports.details.get(localName);
+  if (detail !== undefined) {
+    if (detail.namespace || detail.original !== originalName) return undefined;
+    return resolveImportedHandler(
+      mod, detail.spec, detail.original, proof.modulesByCanon, proof.duplicatePaths,
+      new Set());
+  }
+  if (localName !== originalName) return undefined;
+  return resolveLocalHandler(
+    mod, localName, proof.modulesByCanon, proof.duplicatePaths, new Set());
+}
+
+/** `ctx.<slot>` access on the governed context parameter, exactly. */
+function isCtxSlot(node: ts.Node | undefined, ctxName: string, slot: string): boolean {
+  if (node === undefined) return false;
+  const unwrapped = unwrapExpression(node as ts.Expression);
+  return (ts.isPropertyAccessExpression(unwrapped) ||
+      ts.isElementAccessExpression(unwrapped)) &&
+    accessedName(unwrapped) === slot &&
+    ts.isIdentifier(unwrapExpression(unwrapped.expression)) &&
+    (unwrapExpression(unwrapped.expression) as ts.Identifier).text === ctxName;
+}
+
+/** Single return statement, optionally braced: the returned expression. */
+function singleReturn(stmt: ts.Statement): ts.Expression | undefined {
+  if (ts.isReturnStatement(stmt)) return stmt.expression;
+  if (ts.isBlock(stmt) && stmt.statements.length === 1) {
+    return singleReturn(stmt.statements[0]!);
+  }
+  return undefined;
+}
+
+/**
+ * Verify the governed repository capability anchored at
+ * `localName` in `mod`: repositoryFromContext has the exact shape
+ *   if (ctx.repo !== undefined) return ctx.repo;
+ *   if (ctx.db !== undefined) return <factory>(ctx.db);
+ *   return null;
+ * and <factory> returns an object literal whose every method is
+ * proven to use only the db capability (query/first/run), the sql
+ * tag, pure methods, and proven local/imported helpers. Returns the
+ * verified method-name set, or null when any part is unproven.
+ * Cached per module+local name for the whole check.
+ */
+function verifyRepositoryCapability(
+  mod: ModuleCtx, localName: string, proof: CapabilityProof,
+): Set<string> | null {
+  const cacheKey = `${mod.canon ?? mod.file.path}#${localName}`;
+  const cached = proof.repositoryCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const result = verifyRepositoryCapabilityUncached(mod, localName, proof);
+  proof.repositoryCache.set(cacheKey, result);
+  return result;
+}
+
+function verifyRepositoryCapabilityUncached(
+  mod: ModuleCtx, localName: string, proof: CapabilityProof,
+): Set<string> | null {
+  const resolved = resolveGovernedFunction(mod, localName, "repositoryFromContext", proof);
+  if (resolved === undefined) return null;
+  const fn = resolved.fn;
+  if (fn.parameters.length !== 1 || !ts.isIdentifier(fn.parameters[0]!.name) ||
+      fn.body === undefined || !ts.isBlock(fn.body)) return null;
+  const ctxName = fn.parameters[0]!.name.text;
+  const stmts = fn.body.statements;
+  if (stmts.length !== 3) return null;
+  const branch = (
+    stmt: ts.Statement, slot: string,
+  ): ts.Expression | undefined => {
+    if (!ts.isIfStatement(stmt) || stmt.elseStatement !== undefined) return undefined;
+    const cond = unwrapExpression(stmt.expression);
+    if (!ts.isBinaryExpression(cond) ||
+        cond.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        !isCtxSlot(cond.left, ctxName, slot) ||
+        !ts.isIdentifier(unwrapExpression(cond.right)) ||
+        (unwrapExpression(cond.right) as ts.Identifier).text !== "undefined") {
+      return undefined;
+    }
+    return singleReturn(stmt.thenStatement);
+  };
+  const repoReturn = branch(stmts[0]!, "repo");
+  if (repoReturn === undefined || !isCtxSlot(repoReturn, ctxName, "repo")) return null;
+  const dbReturn = branch(stmts[1]!, "db");
+  if (dbReturn === undefined) return null;
+  const factoryCall = unwrapExpression(dbReturn);
+  if (!ts.isCallExpression(factoryCall) || !ts.isIdentifier(factoryCall.expression) ||
+      factoryCall.arguments.length !== 1 ||
+      !isCtxSlot(factoryCall.arguments[0], ctxName, "db")) return null;
+  const tail = singleReturn(stmts[2]!);
+  if (tail === undefined || unwrapExpression(tail).kind !== ts.SyntaxKind.NullKeyword) {
+    return null;
+  }
+  // The factory resolves in the repository module (local or supplied
+  // import), unmutated and unambiguous, like a handler body.
+  const factory = resolveLocalHandler(
+    resolved.mod, factoryCall.expression.text,
+    proof.modulesByCanon, proof.duplicatePaths, new Set());
+  if (factory === undefined) return null;
+  const factoryFn = factory.fn;
+  if (factoryFn.parameters.length !== 1 ||
+      !ts.isIdentifier(factoryFn.parameters[0]!.name) ||
+      factoryFn.body === undefined || !ts.isBlock(factoryFn.body)) return null;
+  const dbName = factoryFn.parameters[0]!.name.text;
+  if (factoryFn.body.statements.length !== 1) return null;
+  const returned = singleReturn(factoryFn.body.statements[0]!);
+  if (returned === undefined) return null;
+  const object = unwrapExpression(returned);
+  if (!ts.isObjectLiteralExpression(object) || object.properties.length === 0) return null;
+  const methods = new Set<string>();
+  for (const prop of object.properties) {
+    const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+      ? prop.name.text : undefined;
+    if (name === undefined || methods.has(name)) return null;
+    let methodBody: ts.Node | undefined;
+    let methodParams: readonly ts.ParameterDeclaration[] = [];
+    if (ts.isMethodDeclaration(prop) && prop.body !== undefined) {
+      methodBody = prop;
+      methodParams = prop.parameters;
+    } else if (ts.isPropertyAssignment(prop) &&
+        (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) {
+      methodBody = prop.initializer;
+      methodParams = prop.initializer.parameters;
+    } else {
+      return null; // spread/getter/data property: not a proven method
+    }
+    // A method parameter named like the db capability would shadow it.
+    if (methodParams.some((p) => bindingNames(p.name).includes(dbName))) return null;
+    if (bodyTouchesRawCapability(
+        methodBody, factory.mod.delegates, factory.mod.imports,
+        new Set([`repo:${name}`]),
+        { names: new Set(), patterns: new Set() },
+        proof, factory.mod, new Set([dbName]))) {
+      return null;
+    }
+    methods.add(name);
+  }
+  return methods;
+}
+
+/** Top-level const object literal by name in a module, if unmutated. */
+function localConstObject(
+  mod: ModuleCtx, name: string,
+): { mod: ModuleCtx; object: ts.ObjectLiteralExpression } | undefined {
+  if (mod.mutatedNames.has(name)) return undefined;
+  let found: ts.ObjectLiteralExpression | undefined;
+  for (const stmt of mod.sf.statements) {
+    if (!ts.isVariableStatement(stmt) ||
+        (stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (ts.isIdentifier(decl.name) && decl.name.text === name && decl.initializer) {
+        const init = unwrapExpression(decl.initializer);
+        if (!ts.isObjectLiteralExpression(init) || found !== undefined) return undefined;
+        found = init;
+      }
+    }
+  }
+  return found === undefined ? undefined : { mod, object: found };
+}
+
+/** Resolve an exported const object literal across supplied modules. */
+function resolveExportedConstObject(
+  mod: ModuleCtx, name: string, proof: CapabilityProof, seen: Set<string>,
+): { mod: ModuleCtx; object: ts.ObjectLiteralExpression } | undefined {
+  const key = `${mod.canon ?? mod.file.path}#${name}`;
+  if (seen.has(key) || mod.ambiguousExports.has(name)) return undefined;
+  seen.add(key);
+  const entry = mod.exports.get(name);
+  if (entry !== undefined) {
+    if (entry.local !== undefined) {
+      const local = localConstObject(mod, entry.local);
+      if (local !== undefined) return local;
+      const detail = mod.imports.details.get(entry.local);
+      if (detail !== undefined && !detail.namespace) {
+        return resolveImportedConstObject(mod, detail.spec, detail.original, proof, seen);
+      }
+      return undefined;
+    }
+    if (entry.spec !== undefined && entry.original !== undefined && entry.original !== "*") {
+      return resolveImportedConstObject(mod, entry.spec, entry.original, proof, seen);
+    }
+    return undefined;
+  }
+  if (name === "default") return undefined;
+  const found: { mod: ModuleCtx; object: ts.ObjectLiteralExpression }[] = [];
+  for (const spec of mod.starExports) {
+    const resolved = resolveImportedConstObject(mod, spec, name, proof, new Set(seen));
+    if (resolved !== undefined && !found.some((f) => f.object === resolved.object)) {
+      found.push(resolved);
+    }
+  }
+  return found.length === 1 ? found[0] : undefined;
+}
+
+function resolveImportedConstObject(
+  from: ModuleCtx, spec: string, original: string,
+  proof: CapabilityProof, seen: Set<string>,
+): { mod: ModuleCtx; object: ts.ObjectLiteralExpression } | undefined {
+  if (!spec.startsWith(".")) return undefined;
+  const { resolved, escapes, explicitExtension } = resolveRelativeSpecifier(from.sf, spec);
+  if (escapes || resolved === undefined) return undefined;
+  const canon = proof.modulesByCanon.has(resolved) ? resolved
+    : !explicitExtension && proof.modulesByCanon.has(`${resolved}/index`)
+      ? `${resolved}/index` : undefined;
+  if (canon === undefined || proof.duplicatePaths.has(canon)) return undefined;
+  const target = proof.modulesByCanon.get(canon);
+  return target === undefined
+    ? undefined
+    : resolveExportedConstObject(target, original, proof, seen);
+}
+
+/**
+ * Verify the governed deps capability anchored at `localName`:
+ * defaultUmkmDeps is a const object literal with exactly now/newId,
+ * each a zero-parameter function whose body is proven
+ * raw-capability-free (Date.now / crypto.randomUUID shape).
+ */
+function verifyDepsCapability(
+  mod: ModuleCtx, localName: string, proof: CapabilityProof,
+): Set<string> | null {
+  const cacheKey = `${mod.canon ?? mod.file.path}#${localName}`;
+  const cached = proof.depsCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let result: Set<string> | null = null;
+  const detail = mod.imports.details.get(localName);
+  const resolved = detail !== undefined
+    ? (detail.namespace || detail.original !== "defaultUmkmDeps"
+        ? undefined
+        : resolveImportedConstObject(mod, detail.spec, detail.original, proof, new Set()))
+    : localName === "defaultUmkmDeps"
+      ? localConstObject(mod, localName)
+      : undefined;
+  if (resolved !== undefined) {
+    const names = new Set<string>();
+    let ok = resolved.object.properties.length === 2;
+    for (const prop of resolved.object.properties) {
+      const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+        ? prop.name.text : undefined;
+      if (name === undefined || (name !== "now" && name !== "newId") || names.has(name)) {
+        ok = false;
+        break;
+      }
+      let body: ts.Node | undefined;
+      let params: readonly ts.ParameterDeclaration[] = [];
+      if (ts.isMethodDeclaration(prop) && prop.body !== undefined) {
+        body = prop;
+        params = prop.parameters;
+      } else if (ts.isPropertyAssignment(prop) &&
+          (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) {
+        body = prop.initializer;
+        params = prop.initializer.parameters;
+      }
+      if (body === undefined || params.length !== 0 ||
+          bodyTouchesRawCapability(
+            body, resolved.mod.delegates, resolved.mod.imports,
+            new Set([`deps:${name}`]),
+            { names: new Set(), patterns: new Set() },
+            proof, resolved.mod)) {
+        ok = false;
+        break;
+      }
+      names.add(name);
+    }
+    if (ok && names.size === 2) result = names;
+  }
+  proof.depsCache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Analyze governed capability bindings for one handler body. Anchors
+ * are the handler module's imports (or local definitions) of
+ * repositoryFromContext / defaultUmkmDeps, verified against their
+ * supplied declarations; a failed verification anchors nothing.
+ * Local bindings are recognized only as top-level const declarations
+ * in the handler body:
+ *   const repo = repositoryFromContext(ctx);  |  const repo = ctx.repo;
+ *   const deps = ctx.deps ?? defaultUmkmDeps; |  const deps = ctx.deps;
+ * A binding name that is mutated anywhere in the module, redeclared,
+ * or shadowed by any nested binding in the handler is disqualified.
+ */
+function analyzeCapabilityBindings(
+  mod: ModuleCtx, fn: FunctionLike, proof: CapabilityProof,
+): CapabilityBindings {
+  const out: CapabilityBindings = {
+    ctxName: undefined, repoMethods: undefined, depsMethods: undefined,
+    repoVars: new Map(), depsVars: new Map(), repositoryResolvers: new Set(),
+  };
+  const firstParam = fn.parameters[0];
+  if (firstParam === undefined || !ts.isIdentifier(firstParam.name)) return out;
+  out.ctxName = firstParam.name.text;
+  const ctxName = out.ctxName;
+
+  // Anchors: every import of the governed originals must verify; one
+  // unverified anchor disables that capability (fail closed).
+  let repoAnchorFailed = false;
+  let depsAnchorFailed = false;
+  const depsLocals = new Set<string>();
+  for (const [local, detail] of mod.imports.details) {
+    if (detail.namespace) continue;
+    if (detail.original === "repositoryFromContext") {
+      const methods = verifyRepositoryCapability(mod, local, proof);
+      if (methods === null) repoAnchorFailed = true;
+      else {
+        out.repositoryResolvers.add(local);
+        out.repoMethods = methods;
+      }
+    }
+    if (detail.original === "defaultUmkmDeps") {
+      const methods = verifyDepsCapability(mod, local, proof);
+      if (methods === null) depsAnchorFailed = true;
+      else {
+        depsLocals.add(local);
+        out.depsMethods = methods;
+      }
+    }
+  }
+  if (out.repoMethods === undefined && !repoAnchorFailed &&
+      mod.functions.has("repositoryFromContext")) {
+    const methods = verifyRepositoryCapability(mod, "repositoryFromContext", proof);
+    if (methods !== null) {
+      out.repositoryResolvers.add("repositoryFromContext");
+      out.repoMethods = methods;
+    }
+  }
+  if (out.depsMethods === undefined && !depsAnchorFailed &&
+      localConstObject(mod, "defaultUmkmDeps") !== undefined) {
+    const methods = verifyDepsCapability(mod, "defaultUmkmDeps", proof);
+    if (methods !== null) {
+      depsLocals.add("defaultUmkmDeps");
+      out.depsMethods = methods;
+    }
+  }
+  if (repoAnchorFailed) {
+    out.repoMethods = undefined;
+    out.repositoryResolvers.clear();
+  }
+  if (depsAnchorFailed) {
+    out.depsMethods = undefined;
+    depsLocals.clear();
+  }
+  if (fn.body === undefined || !ts.isBlock(fn.body)) {
+    out.repoMethods = undefined; out.depsMethods = undefined; out.repositoryResolvers.clear(); return out;
+  }
+  // Direct ctx provenance: shadow/reassignment of ctx anywhere in handler disqualifies all capability.
+  {
+    let ctxBindings = 0;
+    const walkCtx = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && bindingNames(node.name).includes(ctxName)) ctxBindings++;
+      if (node !== fn && isFunctionLikeNode(node)) for (const param of (node as ts.FunctionLikeDeclaration).parameters) if (bindingNames(param.name).includes(ctxName)) ctxBindings++;
+      if (ts.isCatchClause(node) && node.variableDeclaration && bindingNames(node.variableDeclaration.name).includes(ctxName)) ctxBindings++;
+      if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node) || ts.isFunctionExpression(node) || ts.isClassExpression(node)) && node.name?.text === ctxName) ctxBindings++;
+      ts.forEachChild(node, walkCtx);
+    };
+    walkCtx(fn.body);
+    if (ctxBindings > 0 || mod.mutatedNames.has(ctxName)) {
+      out.repoMethods = undefined; out.depsMethods = undefined; out.repositoryResolvers.clear(); return out;
+    }
+  }
+
+  // Candidate bindings from top-level const declarations.
+  const candidates = new Map<string, { kind: "repo" | "deps"; decl: ts.VariableDeclaration }>();
+  for (const stmt of fn.body.statements) {
+    if (!ts.isVariableStatement(stmt) ||
+        (stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue;
+      const name = decl.name.text;
+      if (name === ctxName || candidates.has(name)) continue;
+      const init = unwrapExpression(decl.initializer);
+      if (out.repoMethods !== undefined) {
+        const fromResolver = ts.isCallExpression(init) &&
+          ts.isIdentifier(init.expression) &&
+          out.repositoryResolvers.has(init.expression.text) &&
+          !lexicallyBound(init.expression, init.expression.text, false) &&
+          init.arguments.length === 1 &&
+          ts.isIdentifier(unwrapExpression(init.arguments[0]!)) &&
+          (unwrapExpression(init.arguments[0]!) as ts.Identifier).text === ctxName;
+        if (fromResolver || isCtxSlot(init, ctxName, "repo")) {
+          candidates.set(name, { kind: "repo", decl });
+          continue;
+        }
+      }
+      if (out.depsMethods !== undefined) {
+        const fromFallback = ts.isBinaryExpression(init) &&
+          init.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+          isCtxSlot(init.left, ctxName, "deps") &&
+          ts.isIdentifier(unwrapExpression(init.right)) &&
+          depsLocals.has((unwrapExpression(init.right) as ts.Identifier).text) &&
+          !lexicallyBound(
+            unwrapExpression(init.right),
+            (unwrapExpression(init.right) as ts.Identifier).text, false);
+        const fromDefault = ts.isIdentifier(init) && depsLocals.has(init.text) &&
+          !lexicallyBound(init, init.text, false);
+        if (fromFallback || fromDefault || isCtxSlot(init, ctxName, "deps")) {
+          candidates.set(name, { kind: "deps", decl });
+        }
+      }
+    }
+  }
+  // Disqualify mutated or shadowed/redeclared binding names: any other
+  // binding of the same name inside the handler (nested variable,
+  // parameter, catch) means a call site may not reach the governed
+  // value, so the name proves nothing.
+  for (const [name, candidate] of candidates) {
+    if (mod.mutatedNames.has(name)) continue;
+    let bindings = 0;
+    const walk = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && bindingNames(node.name).includes(name)) {
+        bindings++;
+      }
+      if (node !== fn && isFunctionLikeNode(node)) {
+        for (const param of (node as ts.FunctionLikeDeclaration).parameters) {
+          if (bindingNames(param.name).includes(name)) bindings++;
+        }
+      }
+      if (ts.isCatchClause(node) && node.variableDeclaration &&
+          bindingNames(node.variableDeclaration.name).includes(name)) bindings++;
+      ts.forEachChild(node, walk);
+    };
+    walk(fn.body);
+    if (bindings !== 1) continue;
+    if (candidate.kind === "repo" && out.repoMethods !== undefined) {
+      out.repoVars.set(name, out.repoMethods);
+    }
+    if (candidate.kind === "deps" && out.depsMethods !== undefined) {
+      out.depsVars.set(name, out.depsMethods);
+    }
+  }
+  return out;
 }
 
 function checkSuppressions(sf: ts.SourceFile, file: SourceFileInput, out: Diagnostic[]): void {

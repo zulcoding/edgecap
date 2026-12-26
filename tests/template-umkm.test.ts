@@ -10,6 +10,7 @@ import {
   loginThrottle,
   loginWithPassword,
   MAX_MEDIA_BYTES,
+  MEDIA_WIRE_MAX_BYTES,
   MIGRATION_0001,
   normalizeName,
   PBKDF2_ITERATIONS,
@@ -259,7 +260,9 @@ describe("app contract + login service", () => {
     expect(byPath.get("GET /api/products")?.cache).toMatchObject({ browser: 60 });
     expect(byPath.get("PUT /api/admin/products/:id")?.cache).toBe("none");
     expect(byPath.get("PUT /api/admin/products/:id")?.auth).toEqual({ role: "owner" });
-    expect(byPath.get("POST /api/admin/media")?.budget.maxBytes).toBe(MAX_MEDIA_BYTES);
+    // Wire budget covers base64 envelope; decoded limit stays MAX_MEDIA_BYTES.
+    expect(byPath.get("POST /api/admin/media")?.budget.maxBytes).toBe(MEDIA_WIRE_MAX_BYTES);
+    expect(MEDIA_WIRE_MAX_BYTES).toBeGreaterThanOrEqual(4 * Math.ceil(MAX_MEDIA_BYTES / 3) + 4096);
     for (const r of app.routes) expect(r.budget.external).toBe(0);
   });
 

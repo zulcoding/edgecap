@@ -9,12 +9,9 @@
  * `changes = 0` as 404, not success.
  */
 
-export const MAX_PAGE_SIZE = 50;
-
-export function clampPageSize(requested: number | undefined): number {
-  if (requested === undefined || !Number.isFinite(requested)) return 20;
-  return Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(requested)));
-}
+// Canonical clamp lives in search.ts (extractor-safe pure module);
+// re-exported here for existing queries.ts consumers.
+export { clampPageSize, MAX_PAGE_SIZE } from "./search.js";
 
 export const QUERIES = Object.freeze({
   /** Public catalog page, newest first; cursor = (created_at, id) of last row. */

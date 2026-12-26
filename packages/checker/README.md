@@ -24,7 +24,7 @@ interpolation, EC106 N+1 I/O in loop/map incl. 2-hop helper, EC109 KV
 session/GET/auth writes, EC110 safe-mode reject (`any`, suppressions,
 dynamic import/eval, unsupplied transitive imports, unapproved packages,
 raw env/cache/Response/fetch bypass in edgecap handlers, non-literal
-route policy), EC111 body >64KiB / upload >512KiB caps; warnings EC201
+route policy), EC111 body >64KiB / upload >256KiB aggregate wire >1MiB caps (a bounded `s.file` route may declare a wire budget up to the base64 ceiling of its file maxima + 4096-byte envelope per file, and no more); warnings EC201
 public GET no cache, EC202 external fetch unproven vs 50 subrequests,
 EC203 KV write vs 1,000/day, EC204 declared budget over Free limits.
 Diagnostics carry file:line:column + concrete fix. Static AST cannot
@@ -40,13 +40,24 @@ visited with the route's auth/cache/budget context under the same
 capability/delegation rules as an inline handler. An unsupplied,
 unresolvable, mutated, ambiguous, aliased-through-a-variable, or
 computed handler reference is EC110 fail-closed, as is any named Hono
-handler. An inline handler
-delegating to an imported helper, a local helper touching raw
-env/caches/Response/fetch, or an unproven member call
+handler. Handler delegation is proven from supplied bodies, never by
+name: a local or imported helper whose resolved body transitively
+touches no raw capability passes, while a raw-touching, unsupplied,
+mutated, ambiguous, or shadowed helper and any unproven member call
 (`service.load()`, namespace/imported/aliased/element-access/call-result
-methods) is likewise rejected; only approved contract/schema receivers,
+methods) are rejected; only approved contract/schema receivers,
 bounded pure receivers/data methods, and local object/class methods with
-raw-capability-free bodies are proven delegation. Barrel `export ... from` re-exports are checked like
+raw-capability-free bodies are proven member delegation. The governed
+repository capability is the one structured exception:
+`repositoryFromContext(ctx)` verifies only with the exact shape
+(injected `ctx.repo`, else a factory over `ctx.db`, else null) and a
+factory object whose every method uses only the bound-params db
+capability (`query`/`first`/`run` + `sql` tag) and proven helpers;
+a handler binding from that call (or `ctx.repo`, anchored by the
+imported governed declaration) may call only verified method names,
+aliases/shadows/mutation are EC110, and a repository call in a loop
+is EC106. `ctx.deps` is governed likewise through a verified
+`defaultUmkmDeps` literal (exactly `now`/`newId`). Barrel `export ... from` re-exports are checked like
 imports against the exact canonical resolved supplied path (or its
 `/index`): a same-named file in another directory does not satisfy an
 import, root-escaping imports and duplicate canonical supplied paths

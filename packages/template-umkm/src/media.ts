@@ -16,6 +16,18 @@
  */
 
 export const MAX_MEDIA_BYTES = 256 * 1024;
+/**
+ * Wire budget for the media route: the generated Worker reads a JSON
+ * body carrying base64 file data and enforces budget.maxBytes while
+ * streaming BEFORE the validator decodes. The wire cap must therefore
+ * cover the canonical base64 ceiling of a max-size file
+ * (4*ceil(262144/3) = 349528 chars) plus a bounded JSON envelope
+ * (file/name/type/data keys, name <=255 chars): 349528 + 4096.
+ * The decoded limit stays MAX_MEDIA_BYTES (s.file max + validateMedia
+ * + D1 CHECK); this constant only sizes the transport envelope so a
+ * valid near-boundary image is not 413'd before validation.
+ */
+export const MEDIA_WIRE_MAX_BYTES = 349528 + 4096;
 export const MAX_MEDIA_DIMENSION = 8192;
 export const MAX_MEDIA_PIXELS = 16_777_216; // 4096 x 4096
 
@@ -67,7 +79,14 @@ function parsePng(bytes: Uint8Array): MediaValidation {
   let seenIdat = false;
   for (;;) {
     if (offset + 12 > bytes.length) return reject("media_truncated");
-    const length = view.getUint32(offset);
+    // Manual big-endian u32: no member call inside the chunk loop
+    // (checker safe mode cannot prove DataView methods per-item).
+    const length =
+      (((bytes[offset] as number) << 24) |
+        ((bytes[offset + 1] as number) << 16) |
+        ((bytes[offset + 2] as number) << 8) |
+        (bytes[offset + 3] as number)) >>>
+      0;
     const type = String.fromCharCode(...bytes.slice(offset + 4, offset + 8));
     const next = offset + 12 + length;
     if (next > bytes.length) return reject("media_truncated");

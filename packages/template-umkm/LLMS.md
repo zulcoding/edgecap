@@ -4,8 +4,12 @@ UMKM catalog on Cloudflare Free: D1 only (no KV/R2), zero-runtime
 contract, server-rendered pages, one CSS + one JS static asset, no CDN.
 
 ## Rules (checker-enforced, do not work around)
-- Routes only via defineApp/route/s in src/app.ts. Every route declares
-  auth, cache, budget, bounded input/output schemas.
+- Routes only via the static defineApp/route/s umkmApp in src/app.ts,
+  referencing named exported handlers in src/handlers.ts (the form the
+  extractor/emitter consume). Every route declares auth, cache, budget,
+  bounded input/output schemas. Handlers resolve the repository from
+  the capability ctx (injected ctx.repo, else D1 adapter over ctx.db);
+  createUmkmApp(repo, deps) in src/factory.ts is only a wrapper.
 - Authenticated or mutating routes: cache "none" always (EC101).
   Public GET catalog may browser-cache. Never cache auth/cookie.
 - SQL: bound params only, index-backed, LIMIT <= 50, owner predicate
@@ -37,10 +41,12 @@ contract, server-rendered pages, one CSS + one JS static asset, no CDN.
 - GET /admin/products/:id auth=owner cache=none
 
 ## Files
-- src/app.ts contract routes + handlers (repository interface)
+- src/app.ts static umkmApp routes · src/handlers.ts named handlers
+- src/repository.ts repository interface + D1 adapter over ctx.db
+- src/factory.ts createUmkmApp wrapper · src/login.ts login service
 - src/schema.ts migration 0001 (locked) · src/queries.ts all SQL
 - src/auth.ts KDF/session/throttle · src/media.ts image validation
-- src/search.ts prefix ranges · src/i18n.ts id/en strings
+- src/search.ts prefix ranges + page clamp · src/i18n.ts id/en strings
 - src/ui.ts escaped SSR pages · src/assets.ts CSS/JS as data
 - src/llms.ts this file's generator; regenerate LLMS.md after edits
 
