@@ -16,6 +16,13 @@
  */
 
 export const MAX_MEDIA_BYTES = 256 * 1024;
+// CPU budget note (live spike 2026-12-26): at 203KiB the upload
+// path measured 32-53ms CPU on CF vs the 10ms Free limit, almost
+// all of it the generated validator re-encoding base64 to prove
+// canonical form. That check is now O(1) padding-bits + native
+// Uint8Array.fromBase64 in workerd; local Miniflare parse+decode+
+// sha256 at 256KiB measures p50 ~1-2ms (indicative, shared VM).
+// Cap stays 256KiB; re-measure on real Free before claiming fit.
 /**
  * Wire budget for the media route: the generated Worker reads a JSON
  * body carrying base64 file data and enforces budget.maxBytes while
