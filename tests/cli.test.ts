@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   bundleWorker,
+  loadApp,
   runCli,
   startDevServer,
   type CliIo,
@@ -413,5 +414,12 @@ export const SUFFIX = "susu";
         },
       ),
     ).rejects.toThrow(/escapes app src/);
+  });
+  it("loadApp refuses symlinked source files escaping src/", async () => {
+    const dir = await fixtureApp();
+    const outside = join(dir, "outside.ts");
+    await writeFile(outside, "export const secret = 1;");
+    await symlink(outside, join(dir, "src/evil.ts"));
+    await expect(loadApp(dir)).rejects.toThrow(/symlink refused/);
   });
 });

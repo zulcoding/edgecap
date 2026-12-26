@@ -24,6 +24,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -148,6 +149,8 @@ async function collectTs(dir: string, base: string, out: string[]): Promise<void
   }
   for (const e of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const full = join(dir, e.name);
+    if (e.isSymbolicLink())
+      throw new CliError(`app source symlink refused: ${posix(full.slice(base.length + 1))}`);
     if (e.isDirectory()) await collectTs(full, base, out);
     else if (e.name.endsWith(".ts") && !e.name.endsWith(".d.ts"))
       out.push(posix(full.slice(base.length + 1)));
@@ -156,13 +159,23 @@ async function collectTs(dir: string, base: string, out: string[]): Promise<void
 
 export async function loadApp(dir: string, entry = "src/app.ts"): Promise<AppSources> {
   const abs = resolve(dir);
+  const srcRoot = join(abs, "src");
+  const srcStat = await lstat(srcRoot).catch(() => null);
+  if (srcStat?.isSymbolicLink())
+    throw new CliError("app source symlink refused: src");
+  const realSrc = await realpath(srcRoot).catch(() => srcRoot);
   const rels: string[] = [];
-  await collectTs(join(abs, "src"), abs, rels);
+  await collectTs(srcRoot, abs, rels);
   if (!rels.includes(entry))
     throw new CliError(`entry not found: ${entry} under ${abs} (expected src/app.ts)`);
   const files: Record<string, string> = {};
-  for (const rel of rels.sort())
-    files[rel] = normalizeSpecifier(await readFile(join(abs, rel), "utf8"));
+  for (const rel of rels.sort()) {
+    const full = join(abs, rel);
+    const real = await realpath(full);
+    if (!real.startsWith(realSrc + sep))
+      throw new CliError(`app source escapes src/ via symlink: ${rel}`);
+    files[rel] = normalizeSpecifier(await readFile(full, "utf8"));
+  }
   return { dir: abs, entry, files };
 }
 
