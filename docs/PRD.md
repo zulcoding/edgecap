@@ -12,9 +12,11 @@ dev stack for Cloudflare Free.
   Dot R5 re-scored **design 100/100, plan 98/100** (2026-12-25 design review) with one P3 sequencing clarification, closed by the R5.1
   superseding acceptance criteria below. Gemini final on the R5.1 delta was
   still pending when this bootstrap landed; no Gemini pass is claimed here.
-- This repository is **pre-alpha**: package stubs only, no features, no
-  deploy path, no npm publish. Nothing here authorizes a live Cloudflare
-  deploy, domain, spend, or publish; each needs separate owner approval.
+- This repository is **pre-alpha**: local-first contract, checker,
+  compiler, dev, template, export, and CLI slices are implemented with
+  tests, but there is no authorized live deploy path and no npm publish.
+  Nothing here authorizes a live Cloudflare deploy, domain, OAuth, spend,
+  or publish; each needs separate owner approval.
 
 ## Problem
 
