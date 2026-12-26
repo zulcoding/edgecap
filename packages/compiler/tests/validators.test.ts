@@ -256,14 +256,53 @@ describe("compiled validators", () => {
     maxJpeg[262142] = 0xff; maxJpeg[262143] = 0xd9;
     const maxVerdict = withPhoto({ name: "big.jpg", type: "image/jpeg", data: b64(maxJpeg) });
     expect(maxVerdict.ok).toBe(true);
-    // Non-canonical padding bits rejected without re-encoding:
-    // pad=1 last char low 2 bits, pad=2 low 4 bits must be zero.
-    const canonical1 = b64(new Uint8Array([0xff, 0xd8])); // "/9g=" pad 1
-    const nonCanonical1 = canonical1.slice(0, -2) + "h=";
-    expect(withPhoto({ name: "a.jpg", type: "image/jpeg", data: nonCanonical1 }).ok).toBe(false);
-    const canonical2 = b64(new Uint8Array([0xff])); // "/w==" pad 2
-    const nonCanonical2 = canonical2.slice(0, -3) + "x==";
-    expect(withPhoto({ name: "a.jpg", type: "image/jpeg", data: nonCanonical2 }).ok).toBe(false);
+    // Non-canonical padding bits rejected without re-encoding.
+    // Fixtures carry VALID JPEG magic (head ffd8ff, tail ffd9) so
+    // a magic reject cannot mask decode acceptance (Dot PR43 P3):
+    // len5 -> pad1, len7 -> pad2; mutating only the unused tail
+    // bits decodes to the identical valid-magic bytes, so the
+    // sole possible rejection is EC_VAL_FORMAT.
+    const padCases: Array<[Uint8Array, string]> = [
+      [new Uint8Array([0xff, 0xd8, 0xff, 0xff, 0xd9]), "/9j//9l="],
+      [new Uint8Array([0xff, 0xd8, 0xff, 0x00, 0x00, 0xff, 0xd9]), "/9j/AAD/2R=="],
+    ];
+    const runPadCases = () => {
+      for (const [bytes, nonCanonical] of padCases) {
+        const canonical = b64(bytes);
+        expect(withPhoto({ name: "a.jpg", type: "image/jpeg", data: canonical }).ok).toBe(true);
+        const verdict = withPhoto({ name: "a.jpg", type: "image/jpeg", data: nonCanonical });
+        expect(verdict.ok).toBe(false);
+        expect(verdict.diagnostics?.map((d) => d.code)).toEqual(["EC_VAL_FORMAT"]);
+      }
+    };
+    // Forced fallback path (atob loop): Node has no fromBase64;
+    // delete defensively so this leg can never silently go native.
+    const uint8 = Uint8Array as unknown as Record<string, unknown>;
+    const savedFromBase64 = uint8["fromBase64"];
+    delete uint8["fromBase64"];
+    try {
+      runPadCases();
+      // Native branch: strict fromBase64 stub (workerd semantics
+      // verified separately in Miniflare: strict rejects unused
+      // tail bits, forgives whitespace the regex already caught).
+      let nativeCalls = 0;
+      uint8["fromBase64"] = (data: string) => {
+        nativeCalls++;
+        const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+        if (pad > 0) {
+          const alphabet =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+          const last = alphabet.indexOf(data[data.length - pad - 1] as string);
+          if ((last & (pad === 1 ? 0b11 : 0b1111)) !== 0) throw new SyntaxError("non-canonical");
+        }
+        return new Uint8Array(Buffer.from(data, "base64"));
+      };
+      runPadCases();
+      expect(nativeCalls).toBeGreaterThan(0);
+    } finally {
+      if (savedFromBase64 === undefined) delete uint8["fromBase64"];
+      else uint8["fromBase64"] = savedFromBase64;
+    }
 
     const cases: Array<[unknown, string]> = [
       [{ name: "a.jpg", type: "image/jpeg", data: b64(png()) }, "EC_VAL_FILE_MAGIC"],
