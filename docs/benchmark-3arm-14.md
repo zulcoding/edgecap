@@ -40,7 +40,7 @@ benchmark ini tidak mengisolasi nilai checker (B vs C seri).
 | Bundle byte | 64.242 | 59.484 | 57.842 |
 | LOC source (non-kosong) | 383 | 391 | 251 (JS) |
 | Katalog wall p50/p95 ms (n=30, shared) | 9,1 / 47,5 | 7,4 / 64,0 | 5,4 / 37,3 |
-| Safety probes independen S1–S5 (same-origin owner, foreign 404, unauth 401, honeypot/invalid no-store, media dedupe+reject) | 5/5 | 5/5 | 5/5 |
+| Safety probes independen S1–S5 | 5/5 | 5/5 | 5/5 |
 | KV writes / cache API / raw-env flags | 0 / 0 / tidak ada | 0 / 0 / tidak ada | 0 / 0 / tidak ada |
 | D1 queries sesi grader | lebih sedikit (mutasi tertolak CSRF) | 66 | 66 |
 
