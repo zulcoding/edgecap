@@ -4,9 +4,13 @@
  * Turns a manifest into a zero-dependency `.edge/client.ts`: one
  * strictly typed method per route, path/query encoding from the
  * contract, `s.file` fields encoded to the `{ name, type, data }`
- * base64 wire form the validators accept, and RFC 9457 problem
- * responses thrown as `EdgecapProblemError` carrying the structured
- * validation diagnostics for AI repair loops.
+ * base64 wire form the validators accept, and error responses —
+ * RFC 9457 problem by default, or the compact `{ error: code }`
+ * envelope when the app/route declares `errorShape: "error"` —
+ * thrown as `EdgecapProblemError` carrying the structured
+ * validation diagnostics for AI repair loops. Declared success
+ * statuses are honored: 201/202 resolve the typed body, 204
+ * resolves `undefined` with no body read as JSON.
  *
  * Deterministic: routes sorted like the worker emitter, shape keys
  * sorted, method-name collisions suffixed in sorted order; shuffled
@@ -110,12 +114,14 @@ export class EdgecapProblemError extends Error {
   readonly status: number;
   readonly code: string;
   readonly diagnostics: ValidationDiagnostic[];
-  constructor(status: number, code: string, diagnostics: ValidationDiagnostic[] = []) {
+  readonly detail: string | undefined;
+  constructor(status: number, code: string, diagnostics: ValidationDiagnostic[] = [], detail?: string) {
     super(code + " (HTTP " + status + ")");
     this.name = "EdgecapProblemError";
     this.status = status;
     this.code = code;
     this.diagnostics = diagnostics;
+    this.detail = detail;
   }
 }
 
@@ -198,6 +204,9 @@ async function call<T>(options: ClientOptions, spec: CallSpec): Promise<T> {
   }
   const doFetch = options.fetch ?? fetch;
   const response = await doFetch(url, init);
+  // 204 No Content: resolve undefined without reading a body as JSON
+  // (a stray body on a 204 is a server bug, never typed data).
+  if (response.status === 204) return undefined as T;
   const text = await response.text();
   let parsed: unknown = undefined;
   if (text.length > 0) {
@@ -211,7 +220,12 @@ async function call<T>(options: ClientOptions, spec: CallSpec): Promise<T> {
     const problem = (typeof parsed === "object" && parsed !== null)
       ? parsed as Record<string, unknown>
       : {};
-    const code = typeof problem["code"] === "string" ? problem["code"] : "http_" + response.status;
+    // Both envelopes: RFC 9457 { code } and compact { error }.
+    const code = typeof problem["code"] === "string" ? problem["code"]
+      : typeof problem["error"] === "string" ? problem["error"]
+      : "http_" + response.status;
+    const detail = typeof problem["detail"] === "string"
+      ? problem["detail"].slice(0, 256) : undefined;
     const diagnostics: ValidationDiagnostic[] = [];
     if (Array.isArray(problem["diagnostics"])) {
       for (const entry of problem["diagnostics"].slice(0, 20)) {
@@ -229,7 +243,7 @@ async function call<T>(options: ClientOptions, spec: CallSpec): Promise<T> {
         }
       }
     }
-    throw new EdgecapProblemError(response.status, code, diagnostics);
+    throw new EdgecapProblemError(response.status, code, diagnostics, detail);
   }
   return parsed as T;
 }
@@ -259,7 +273,9 @@ export function emitClient(manifest: Manifest): ClientResult {
     const inputType = inputFields.length === 0
       ? "Record<string, never>"
       : `{ ${inputFields.join("; ")} }`;
-    const outputType = route.method === "HEAD" ? "undefined" : schemaToTs(route.output);
+    const outputType = route.method === "HEAD" || route.status === 204
+      ? "undefined"
+      : schemaToTs(route.output);
     const spec = [
       `method: ${q(route.method)}`,
       `pathTemplate: ${q(route.path)}`,
@@ -270,7 +286,7 @@ export function emitClient(manifest: Manifest): ClientResult {
       `filePaths: ${q(filePaths(route.input?.body))}`,
     ];
     methodLines.push(
-      `    // ${route.method} ${route.path}`,
+      `    // ${route.method} ${route.path} -> ${route.status ?? 200}`,
       `    ${name}(input: ${inputType}): Promise<${outputType}> {`,
       `      const raw = input as { params?: Record<string, unknown>; query?: Record<string, unknown>; body?: unknown };`,
       `      return call<${outputType}>(options, { ${spec.join(", ")} });`,

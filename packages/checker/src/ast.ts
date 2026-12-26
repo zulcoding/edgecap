@@ -1,6 +1,7 @@
 /**
  * @edgecap/checker — TypeScript AST/source rules (issue #4):
- * EC101-EC103, EC106, EC109-EC111, EC201-EC204. (EC104/EC105 are the
+ * EC101-EC103, EC106, EC109-EC111, EC115, EC201-EC204, EC206.
+ * (EC104/EC105 are the
  * EXPLAIN gate in ./explain.ts; EC107/EC108 are wrangler snapshot rules.)
  *
  * Pure, offline, deterministic: callers pass already-read source files;
@@ -535,6 +536,9 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         // Requiring an object literal before calling checkEdgecapRoute let
         // route(config) skip EC101/EC110 entirely (Dot PR26 P1). A named,
         // computed, or missing config is now EC110 inside the check.
+        if (isEdgecapDefineAppCall(node, imports)) {
+          checkDefineAppConfig(sf, node, diagnostics, safeMode);
+        }
         if (isEdgecapRouteCall(node, imports)) {
           childRoute = checkEdgecapRoute(
             mod, node, diagnostics, safeMode, modulesByCanon, duplicatePaths, scopeDepth, proof);
@@ -892,6 +896,8 @@ interface ImportBindings {
   allowed: Set<string>;
   /** Local names that invoke the edgecap route constructor. */
   routeNames: Set<string>;
+  /** Local names that invoke the edgecap defineApp constructor. */
+  defineAppNames: Set<string>;
   /** Local name -> import origin, for named-handler resolution. */
   details: Map<string, { spec: string; original: string; namespace: boolean }>;
 }
@@ -899,6 +905,7 @@ interface ImportBindings {
 function collectImports(sf: ts.SourceFile): ImportBindings {
   const out: ImportBindings = {
     unproven: new Set(), allowed: new Set(), routeNames: new Set(["route"]),
+    defineAppNames: new Set(["defineApp"]),
     details: new Map(),
   };
   for (const stmt of sf.statements) {
@@ -911,6 +918,7 @@ function collectImports(sf: ts.SourceFile): ImportBindings {
     const bind = (local: string, original: string, namespace = false): void => {
       (approved ? out.allowed : out.unproven).add(local);
       if (original === "route") out.routeNames.add(local);
+      if (original === "defineApp") out.defineAppNames.add(local);
       out.details.set(local, { spec, original, namespace });
     };
     if (clause.name) bind(clause.name.text, "default");
@@ -2075,6 +2083,89 @@ function handlerTextHasCache(sf: ts.SourceFile, handler: ts.Node | undefined): b
   return /Cache-Control|cache\s*\(|caches\.|header\(['"]cache/i.test(text);
 }
 
+function isEdgecapDefineAppCall(node: ts.CallExpression, imports: ImportBindings): boolean {
+  return (ts.isIdentifier(node.expression) && imports.defineAppNames.has(node.expression.text)) ||
+    (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "defineApp");
+}
+
+const ROUTE_FIELDS = new Set([
+  "method", "path", "auth", "cache", "budget", "input", "output", "handler",
+  "status", "errorShape", "csrf",
+]);
+const APP_FIELDS = new Set(["routes", "errorShape", "csrf"]);
+
+/**
+ * errorShape/csrf literal validation shared by route() and defineApp().
+ * Invalid values are EC115 errors; non-literal values are EC110 in
+ * safe mode (unproven policy); the relaxed CSRF opt-in is always an
+ * EC206 warning with a concrete suggestedFix, never silent.
+ */
+function checkErrorShapeAndCsrf(
+  sf: ts.SourceFile, props: Map<string, ts.Expression>, out: Diagnostic[],
+  safeMode: boolean, where: string,
+): void {
+  const errorShapeNode = props.get("errorShape");
+  if (errorShapeNode !== undefined) {
+    const value = literalString(errorShapeNode);
+    if (value === undefined) {
+      if (safeMode) out.push(diag(sf, errorShapeNode, "EC110", "error",
+        `${where} errorShape is not a static literal: the error envelope is UNPROVEN.`,
+        "Write errorShape: \"problem\" (RFC 9457, default) or errorShape: \"error\" ({ error: code }) as a literal, or omit it."));
+    } else if (value !== "problem" && value !== "error") {
+      out.push(diag(sf, errorShapeNode, "EC115", "error",
+        `${where} errorShape ${JSON.stringify(value)} is not a known error envelope.`,
+        "Use errorShape: \"problem\" for RFC 9457 problem+json (default) or errorShape: \"error\" for { error: code }; omit the field for the default."));
+    }
+  }
+  const csrfNode = props.get("csrf");
+  if (csrfNode !== undefined) {
+    const value = literalString(csrfNode);
+    if (value === undefined) {
+      if (safeMode) out.push(diag(sf, csrfNode, "EC110", "error",
+        `${where} csrf is not a static literal: the CSRF policy is UNPROVEN.`,
+        "Write csrf: \"strict\" (default) or csrf: \"same-origin-or-absent\" as a literal, or omit it for strict."));
+    } else if (value !== "strict" && value !== "same-origin-or-absent") {
+      out.push(diag(sf, csrfNode, "EC115", "error",
+        `${where} csrf ${JSON.stringify(value)} is not a known CSRF policy.`,
+        "Use csrf: \"strict\" (default) or csrf: \"same-origin-or-absent\" (relaxed, EC206); omit the field for strict."));
+    } else if (value === "same-origin-or-absent") {
+      out.push(diag(sf, csrfNode, "EC206", "warning",
+        `${where} declares csrf: "same-origin-or-absent": cookie-authenticated mutations with absent Origin and absent Sec-Fetch-Site are allowed, so the Worker cannot distinguish a forged cross-site form post from a legitimate non-browser client (cross-site Origin/Sec-Fetch-Site is still rejected).`,
+        "Suggested fix: prefer csrf: \"strict\" (or omit csrf) so cookie mutations require a same-origin Origin or Sec-Fetch-Site; keep \"same-origin-or-absent\" only for routes that must accept non-browser clients without those headers, and document that trade-off."));
+    }
+  }
+}
+
+function checkDefineAppConfig(
+  sf: ts.SourceFile, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
+): void {
+  const props = objectProps(node.arguments[0]);
+  if (!props) {
+    if (safeMode) out.push(diag(sf, node, "EC110", "error",
+      "defineApp() config is not an inline static object literal: app errorShape/csrf policy is UNPROVEN.",
+      "Write defineApp({ routes: [...], errorShape?, csrf? }) inline with literal policy fields."));
+    return;
+  }
+  for (const key of props.keys()) {
+    if (!APP_FIELDS.has(key)) {
+      out.push(diag(sf, node, "EC115", "error",
+        `defineApp() declares unknown field ${JSON.stringify(key)}: it is ignored at runtime, so a typo here silently drops policy.`,
+        "defineApp fields are routes, errorShape, csrf; fix the spelling or remove the field."));
+    }
+  }
+  checkErrorShapeAndCsrf(sf, props, out, safeMode, "defineApp()");
+}
+
+/** Inline `s.obj({})` (or `ec.s.obj({})`): the only 204 output shape. */
+function isEmptyObjSchema(node: ts.Expression | undefined): boolean {
+  if (!node || !ts.isCallExpression(node)) return false;
+  if (!ts.isPropertyAccessExpression(node.expression) ||
+      node.expression.name.text !== "obj") return false;
+  const arg = node.arguments[0];
+  return node.arguments.length === 1 && arg !== undefined &&
+    ts.isObjectLiteralExpression(arg) && arg.properties.length === 0;
+}
+
 function checkEdgecapRoute(
   mod: ModuleCtx, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
@@ -2123,6 +2214,35 @@ function checkEdgecapRoute(
     ctx.cacheNone = shapeOk ? false : undefined;
   }
   ctx.handler = props.get("handler");
+
+  // Expressiveness fields (status/errorShape/csrf): unknown fields are
+  // EC115 (a typo silently drops policy at runtime), invalid values
+  // EC115, non-literals EC110 in safe mode, relaxed CSRF EC206.
+  for (const key of props.keys()) {
+    if (!ROUTE_FIELDS.has(key)) {
+      out.push(diag(sf, node, "EC115", "error",
+        `route() declares unknown field ${JSON.stringify(key)}: it is ignored at runtime, so a typo here silently drops policy.`,
+        "route fields are method, path, auth, cache, budget, input, output, handler, status, errorShape, csrf; fix the spelling or remove the field."));
+    }
+  }
+  const statusNode = props.get("status");
+  if (statusNode !== undefined) {
+    const status = literalNumber(statusNode);
+    if (status === undefined) {
+      if (safeMode) out.push(diag(sf, statusNode, "EC110", "error",
+        "route() status is not a static numeric literal: the success status is UNPROVEN.",
+        "Write status: 201, 202, or 204 as a literal, or omit it for 200."));
+    } else if (status !== 200 && status !== 201 && status !== 202 && status !== 204) {
+      out.push(diag(sf, statusNode, "EC115", "error",
+        `route() status ${status} is not an expressible success status (redirects need a Location the contract cannot express yet).`,
+        "Use status: 201 for creates, 202 for accepted work, 204 for no-content, or omit status for 200."));
+    } else if (status === 204 && !isEmptyObjSchema(props.get("output"))) {
+      out.push(diag(sf, props.get("output") ?? statusNode, "EC115", "error",
+        "route() status 204 (No Content) declares a body output schema: a 204 response has no body to describe or send.",
+        "Set output: s.obj({}) inline and return undefined from the handler, or declare a body-carrying status (200/201/202)."));
+    }
+  }
+  checkErrorShapeAndCsrf(sf, props, out, safeMode, "route()");
 
   if (safeMode && (ctx.method === undefined || path === undefined || !path.startsWith("/") ||
       ctx.auth === undefined || ctx.cacheNone === undefined ||

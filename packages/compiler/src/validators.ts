@@ -182,11 +182,35 @@ export function manifestSchemaIssues(manifest: Manifest): string[] {
       manifest.routes.length === 0) {
     return ["manifest must be version 1 with at least one route"];
   }
+  if (manifest.errorShape !== undefined && manifest.errorShape !== "error" &&
+      manifest.errorShape !== "problem") {
+    issues.push(`manifest errorShape must be "problem" or "error", got ${JSON.stringify(manifest.errorShape)}`);
+  }
   const seen = new Set<string>();
   for (const route of manifest.routes) {
     const key = `${route.method} ${route.path}`;
     if (seen.has(key)) issues.push(`${key}: duplicate route`);
     seen.add(key);
+    // Expressiveness fields fail closed on a forged manifest too:
+    // an unknown status/shape/policy must never reach emission.
+    if (route.status !== undefined &&
+        route.status !== 200 && route.status !== 201 &&
+        route.status !== 202 && route.status !== 204) {
+      issues.push(`${key}: status must be one of 200, 201, 202, 204, got ${JSON.stringify(route.status)}`);
+    }
+    if (route.status === 204 &&
+        (route.output?.kind !== "obj" || route.output.shape === undefined ||
+         Object.keys(route.output.shape).length !== 0)) {
+      issues.push(`${key}: status 204 requires output s.obj({}) (no body)`);
+    }
+    if (route.errorShape !== undefined && route.errorShape !== "problem" &&
+        route.errorShape !== "error") {
+      issues.push(`${key}: errorShape must be "problem" or "error", got ${JSON.stringify(route.errorShape)}`);
+    }
+    if (route.csrf !== undefined && route.csrf !== "strict" &&
+        route.csrf !== "same-origin-or-absent") {
+      issues.push(`${key}: csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(route.csrf)}`);
+    }
     for (const section of ["params", "query"] as const) {
       const schema = route.input?.[section];
       if (schema !== undefined) {
@@ -421,7 +445,7 @@ class Codegen {
           // an oversize payload never allocates the decoded buffer.
           `  const maxEncoded = ${4 * Math.ceil((schema.max as number) / 3)};`,
           `  if (data.length > maxEncoded) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FILE_TOO_LARGE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
           `    return __edgecap_validators_FAIL;`,
           `  }`,
           `  const bytes = __edgecap_validators_decodeBase64(data);`,
@@ -429,8 +453,11 @@ class Codegen {
           `    __edgecap_validators_fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
           `    return __edgecap_validators_FAIL;`,
           `  }`,
-          `  if (bytes.length < 1 || bytes.length > ${schema.max}) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", ${q(`file must be 1..${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
+          `  if (bytes.length > ${schema.max}) {`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FILE_TOO_LARGE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
+          `    bad = true;`,
+          `  } else if (bytes.length < 1) {`,
+          `    __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", "file must be at least 1 byte", "send a non-empty image file");`,
           `    bad = true;`,
           `  } else if (!bad && !__edgecap_validators_magicMatches(type as string, bytes)) {`,
           `    __edgecap_validators_fail(d, "EC_VAL_FILE_MAGIC", p + ".data", "file bytes do not match the declared image type", "send real image bytes matching the declared type; renamed or polyglot files are rejected");`,

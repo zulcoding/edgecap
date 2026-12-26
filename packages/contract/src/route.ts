@@ -3,6 +3,10 @@
  *
  * Every policy field (`auth`, `cache`, `budget`, `input`, `output`) is
  * required: omitting one is a compile error, not a silent default. The
+ * expressiveness fields (`status`, `errorShape`, `csrf`) are optional
+ * precisely because their defaults are the safe historical behavior
+ * (200, RFC 9457 problem, strict CSRF); declaring one is an explicit,
+ * checker-visible opt-in. The
  * compiler extracts these descriptors statically and emits dispatch,
  * auth-before-body, cache, and validator code; nothing here serves HTTP.
  *
@@ -21,6 +25,51 @@ const appBrand: unique symbol = Symbol("edgecap.app");
 const createdRoutes = new WeakSet<object>();
 
 export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+/**
+ * Declared success status for a route (`status:` in the route config).
+ * Allowlist only: 200 (default), 201 Created, 202 Accepted, and
+ * 204 No Content. Redirects (301/302) are deliberately absent — a
+ * redirect needs a `Location` the contract cannot express yet, so
+ * declaring one would be a lie. 204 requires `output: s.obj({})` and
+ * the generated Worker sends no body (handler returns `undefined` or
+ * `{}`); the generated client resolves `undefined`.
+ */
+export type SuccessStatus = 200 | 201 | 202 | 204;
+
+/**
+ * Wire shape for every error this app/route emits — handler `fail()`,
+ * validation, auth, and CSRF alike, so clients see one envelope.
+ * `"problem"` (default) is RFC 9457 `application/problem+json`
+ * (`{ type, title, status, code, detail?, diagnostics? }`).
+ * `"error"` is the compact `{ error: code, detail?, diagnostics? }`
+ * as `application/json` for APIs whose clients already branch on an
+ * `error` field. Only those safe fields are ever emitted; internals,
+ * stacks, and secrets never leak in either shape. Set per app in
+ * `defineApp({ errorShape })` and/or override per route; the route
+ * value wins. The generated client's `EdgecapProblemError` parses both.
+ */
+export type ErrorShape = "problem" | "error";
+
+/**
+ * CSRF policy for cookie-authenticated mutations (Bearer auth is not
+ * ambient, so it is never CSRF-checked). `"strict"` (default,
+ * unchanged): a present `Origin` must equal the request origin, and
+ * an absent `Origin` passes only with `Sec-Fetch-Site` of
+ * `same-origin`/`same-site`/`none` — a cookie mutation with neither
+ * header is rejected. `"same-origin-or-absent"` additionally allows
+ * an absent `Origin` when `Sec-Fetch-Site` is absent, `same-origin`,
+ * or `none` (non-browser clients, same-origin form posts from older
+ * browsers); a cross-site `Origin` or `Sec-Fetch-Site: cross-site`
+ * is still always rejected, as is `same-site` without an `Origin`.
+ * Risk: with both headers absent the Worker cannot distinguish a
+ * forged cross-site form post from a legitimate non-browser client,
+ * so only opt in when that trade-off is intended — the checker emits
+ * a warning (EC206) wherever this relaxed policy is declared. Set
+ * per app in `defineApp({ csrf })` and/or override per route; the
+ * route value wins.
+ */
+export type CsrfPolicy = "strict" | "same-origin-or-absent";
 
 export type AuthPolicy = "public" | "session" | { readonly role: string };
 
@@ -101,6 +150,7 @@ export interface RouteConfig<
   Auth extends AuthPolicy,
   Input extends RouteInput,
   Output extends AnySchema,
+  Status extends SuccessStatus = 200,
 > {
   readonly method: Method;
   readonly path: Path & `/${string}`;
@@ -109,9 +159,19 @@ export interface RouteConfig<
   readonly budget: Budget;
   readonly input: Input;
   readonly output: Output;
+  /** Success status; omitted means 200. See {@link SuccessStatus}. */
+  readonly status?: Status;
+  /** Error envelope override; omitted inherits the app/default. */
+  readonly errorShape?: ErrorShape;
+  /** CSRF policy override; omitted inherits the app/default. */
+  readonly csrf?: CsrfPolicy;
   readonly handler: (
     ctx: RouteContext<Auth, Input>,
-  ) => Infer<Output> | FailResult | Promise<Infer<Output> | FailResult>;
+  ) =>
+    | Infer<Output>
+    | ([Status] extends [204] ? undefined : never)
+    | FailResult
+    | Promise<Infer<Output> | ([Status] extends [204] ? undefined : never) | FailResult>;
 }
 
 export interface RouteDescriptor<
@@ -120,18 +180,46 @@ export interface RouteDescriptor<
   Auth extends AuthPolicy = AuthPolicy,
   Input extends RouteInput = RouteInput,
   Output extends AnySchema = AnySchema,
-> extends RouteConfig<Method, Path, Auth, Input, Output> {
+  Status extends SuccessStatus = SuccessStatus,
+> extends RouteConfig<Method, Path, Auth, Input, Output, Status> {
   readonly [routeBrand]: true;
   readonly kind: "route";
+}
+
+export interface AppConfig<Routes extends readonly RouteDescriptor[]> {
+  readonly routes: Routes;
+  /** Default error envelope for every route (route value wins). */
+  readonly errorShape?: ErrorShape;
+  /** Default CSRF policy for every route (route value wins). */
+  readonly csrf?: CsrfPolicy;
 }
 
 export interface AppDescriptor<Routes extends readonly RouteDescriptor[]> {
   readonly [appBrand]: true;
   readonly kind: "app";
   readonly routes: Routes;
+  readonly errorShape?: ErrorShape;
+  readonly csrf?: CsrfPolicy;
 }
 
 const METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
+const SUCCESS_STATUSES: ReadonlySet<number> = new Set([200, 201, 202, 204]);
+const ERROR_SHAPES: ReadonlySet<string> = new Set(["problem", "error"]);
+const CSRF_POLICIES: ReadonlySet<string> = new Set(["strict", "same-origin-or-absent"]);
+
+function assertErrorShape(value: ErrorShape | undefined, where: string): void {
+  if (value !== undefined && !ERROR_SHAPES.has(value)) {
+    throw new TypeError(`${where} errorShape must be "problem" or "error", got ${JSON.stringify(value)}`);
+  }
+}
+
+function assertCsrfPolicy(value: CsrfPolicy | undefined, where: string): void {
+  if (value !== undefined && !CSRF_POLICIES.has(value)) {
+    throw new TypeError(
+      `${where} csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(value)}`,
+    );
+  }
+}
 
 function assertBudget(budget: Budget): void {
   for (const key of ["internal", "external"] as const) {
@@ -178,9 +266,10 @@ export function route<
   const Auth extends AuthPolicy,
   const Input extends RouteInput,
   const Output extends AnySchema,
+  const Status extends SuccessStatus = 200,
 >(
-  config: RouteConfig<Method, Path, Auth, Input, Output>,
-): RouteDescriptor<Method, Path, Auth, Input, Output> {
+  config: RouteConfig<Method, Path, Auth, Input, Output, Status>,
+): RouteDescriptor<Method, Path, Auth, Input, Output, Status> {
   if (!METHODS.has(config.method)) {
     throw new TypeError(`route method must be one of ${[...METHODS].join(", ")}, got ${config.method}`);
   }
@@ -197,6 +286,22 @@ export function route<
   assertCache(config.cache, config.auth, config.method);
   assertInput(config.input);
   assertValidSchema(config.output, "route output");
+  if (config.status !== undefined && !SUCCESS_STATUSES.has(config.status)) {
+    throw new RangeError(
+      `route status must be one of 200, 201, 202, 204 (redirects are not expressible yet), got ${config.status}`,
+    );
+  }
+  if (config.status === 204) {
+    const output = config.output as { kind?: string; shape?: Record<string, unknown> };
+    if (output.kind !== "obj" || output.shape === undefined ||
+        Object.keys(output.shape).length !== 0) {
+      throw new TypeError(
+        "route status 204 (No Content) requires output: s.obj({}); a 204 response has no body to describe",
+      );
+    }
+  }
+  assertErrorShape(config.errorShape, "route");
+  assertCsrfPolicy(config.csrf, "route");
   const created = {
     ...config,
     kind: "route" as const,
@@ -213,12 +318,14 @@ export function route<
   };
   Object.defineProperty(created, routeBrand, { value: true, enumerable: false });
   createdRoutes.add(created);
-  return Object.freeze(created) as RouteDescriptor<Method, Path, Auth, Input, Output>;
+  return Object.freeze(created) as RouteDescriptor<Method, Path, Auth, Input, Output, Status>;
 }
 
 export function defineApp<const Routes extends readonly RouteDescriptor[]>(
-  config: { readonly routes: Routes },
+  config: AppConfig<Routes>,
 ): AppDescriptor<Routes> {
+  assertErrorShape(config.errorShape, "defineApp");
+  assertCsrfPolicy(config.csrf, "defineApp");
   if (config.routes.length === 0) {
     throw new RangeError("defineApp requires at least one route");
   }
@@ -242,6 +349,8 @@ export function defineApp<const Routes extends readonly RouteDescriptor[]>(
   const created = {
     kind: "app" as const,
     routes: Object.freeze([...config.routes]) as Routes,
+    ...(config.errorShape === undefined ? {} : { errorShape: config.errorShape }),
+    ...(config.csrf === undefined ? {} : { csrf: config.csrf }),
   };
   Object.defineProperty(created, appBrand, { value: true, enumerable: false });
   return Object.freeze(created) as AppDescriptor<Routes>;

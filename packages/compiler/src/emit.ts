@@ -4,7 +4,11 @@
  * Turns a manifest from `extractManifest` (issue #8) into a single
  * `.edge/worker.ts` with zero runtime dependencies: static route-table
  * dispatch, auth before body parsing, CSRF checks for cookie-auth
- * mutations, canonical public-GET caching, RFC 9457 problem responses,
+ * mutations (strict by default; `csrf: "same-origin-or-absent"` is an
+ * explicit per-app/route opt-in), canonical public-GET caching,
+ * declared success statuses (200 default, 201/202/204), error
+ * responses in the declared envelope (RFC 9457 problem by default,
+ * `{ error: code }` with `errorShape: "error"`),
  * security headers, static-assets fallthrough, a bound-params-only D1
  * capability, and bounded `waitUntil`. Handlers receive a frozen
  * capability context (`user`, validated `input`, `db`, `assertOwner`,
@@ -90,6 +94,9 @@ interface NormalizedRoute {
   auth: ManifestRoute["auth"];
   cache: ManifestRoute["cache"];
   budget: { internal: number; external: number; maxBytes: number };
+  status: number;
+  errorShape: string;
+  csrf: string;
   queryKeys: string[];
   hasParams: boolean;
   hasQuery: boolean;
@@ -105,6 +112,10 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
   const routes: NormalizedRoute[] = [];
   if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.routes) || manifest.routes.length === 0) {
     return { routes, issues: ["manifest must be version 1 with at least one route"] };
+  }
+  if (manifest.errorShape !== undefined && manifest.errorShape !== "problem" &&
+      manifest.errorShape !== "error") {
+    issues.push(`manifest errorShape must be "problem" or "error", got ${JSON.stringify(manifest.errorShape)}`);
   }
   const seen = new Set<string>();
   const shapes = new Map<string, string>();
@@ -182,6 +193,24 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
     } else if (handler.name !== "default" && !IDENT.test(handler.name)) {
       issues.push(`${label}: handler name "${handler.name}" is not an identifier`);
     }
+    const status = route.status === undefined ? 200 : route.status;
+    if (status !== 200 && status !== 201 && status !== 202 && status !== 204) {
+      issues.push(`${label}: status must be one of 200, 201, 202, 204, got ${JSON.stringify(route.status)}`);
+    }
+    if (status === 204 &&
+        (route.output?.kind !== "obj" || route.output.shape === undefined ||
+         Object.keys(route.output.shape).length !== 0)) {
+      issues.push(`${label}: status 204 requires output s.obj({}) (no body)`);
+    }
+    const errorShape = route.errorShape !== undefined ? route.errorShape
+      : manifest.errorShape !== undefined ? manifest.errorShape : "problem";
+    if (errorShape !== "problem" && errorShape !== "error") {
+      issues.push(`${label}: errorShape must be "problem" or "error", got ${JSON.stringify(route.errorShape)}`);
+    }
+    const csrf = route.csrf === undefined ? "strict" : route.csrf;
+    if (csrf !== "strict" && csrf !== "same-origin-or-absent") {
+      issues.push(`${label}: csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(route.csrf)}`);
+    }
     const queryShape = route.input?.query?.shape;
     routes.push({
       method: route.method,
@@ -191,6 +220,9 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
       auth,
       cache: route.cache,
       budget: { internal: budget.internal, external: budget.external, maxBytes: budget.maxBytes },
+      status,
+      errorShape,
+      csrf,
       queryKeys: queryShape ? Object.keys(queryShape).sort() : [],
       hasParams: route.input?.params !== undefined,
       hasQuery: route.input?.query !== undefined,
@@ -259,6 +291,9 @@ export function emitWorker(manifest: Manifest, options: EmitOptions = {}): EmitR
       auth: route.auth,
       cache: route.cache,
       budget: route.budget,
+      status: route.status,
+      errorShape: route.errorShape,
+      csrf: route.csrf,
       queryKeys: route.queryKeys,
       hasParams: route.hasParams,
       hasQuery: route.hasQuery,
@@ -278,8 +313,10 @@ export function emitWorker(manifest: Manifest, options: EmitOptions = {}): EmitR
   // manifest data must never expand.
   const [beforeImports, afterImports] = GENERATED.split("__IMPORTS__") as [string, string];
   const [beforeRoutes, afterRoutes] = afterImports.split("__ROUTES__") as [string, string];
+  const appErrorShape = manifest.errorShape ?? "problem";
   const fill = (section: string): string => section
     .replace("__VALIDATORS_IMPORT__", () => JSON.stringify(validatorsImport))
+    .replace("__APP_ERROR_SHAPE__", () => JSON.stringify(appErrorShape))
     .replaceAll("__ASSETS__", () => assetsBinding)
     .replaceAll("__DB__", () => dbBinding)
     .replaceAll("__AUTH__", () => authBinding)
@@ -358,6 +395,7 @@ interface __edgecap_worker_Route {
   auth: "public" | "session" | { role: string };
   cache: "none" | { browser: number; swr?: number; edgeApi?: boolean };
   budget: { internal: number; external: number; maxBytes: number };
+  status: number; errorShape: string; csrf: string;
   queryKeys: string[]; hasParams: boolean; hasQuery: boolean; hasBody: boolean; hasFile: boolean;
   handler: __edgecap_worker_Handler;
 }
@@ -366,11 +404,19 @@ const __edgecap_worker_ROUTES: __edgecap_worker_Route[] = [
 __ROUTES__
 ];
 
+// App-level error envelope for dispatch errors with no matched route;
+// matched routes carry their own effective errorShape.
+const __edgecap_worker_APP_ERROR_SHAPE: string = __APP_ERROR_SHAPE__;
+
 const __edgecap_worker_TITLES: Record<number, string> = {
   400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
-  405: "Method Not Allowed", 409: "Conflict", 413: "Content Too Large",
-  415: "Unsupported Media Type", 422: "Unprocessable Content",
-  429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable",
+  405: "Method Not Allowed", 406: "Not Acceptable", 408: "Request Timeout",
+  409: "Conflict", 410: "Gone", 412: "Precondition Failed",
+  413: "Content Too Large", 415: "Unsupported Media Type",
+  422: "Unprocessable Content", 428: "Precondition Required",
+  429: "Too Many Requests", 431: "Request Header Fields Too Large",
+  500: "Internal Server Error", 502: "Bad Gateway",
+  503: "Service Unavailable", 504: "Gateway Timeout",
 };
 
 interface __edgecap_worker_ValidationDiagnostic {
@@ -394,17 +440,28 @@ function __edgecap_worker_securityHeaders(headers: Headers): Headers {
   return headers;
 }
 
-function __edgecap_worker_problem(status: number, code: string, extra?: Record<string, string>, detail?: string, diagnostics?: __edgecap_worker_ValidationDiagnostic[]): Response {
+function __edgecap_worker_problem(status: number, code: string, extra?: Record<string, string>, detail?: string, diagnostics?: __edgecap_worker_ValidationDiagnostic[], shape?: string): Response {
+  // One envelope per app/route for handler fail(), validation, auth,
+  // and CSRF alike. Only safe fields are emitted in either shape:
+  // code, optional handler detail (length-capped by the caller), and
+  // sanitized validation diagnostics. Never internals or stacks.
+  const errorShape = shape ?? __edgecap_worker_APP_ERROR_SHAPE;
   const headers = __edgecap_worker_securityHeaders(new Headers({
-    "content-type": "application/problem+json",
+    "content-type": errorShape === "error" ? "application/json" : "application/problem+json",
     "cache-control": "no-store",
     ...(extra ?? {}),
   }));
-  const body = JSON.stringify({
-    type: "about:blank", title: __edgecap_worker_TITLES[status] ?? "Error", status, code,
-    ...(detail === undefined ? {} : { detail }),
-    ...(diagnostics === undefined ? {} : { diagnostics }),
-  });
+  const body = errorShape === "error"
+    ? JSON.stringify({
+        error: code,
+        ...(detail === undefined ? {} : { detail }),
+        ...(diagnostics === undefined ? {} : { diagnostics }),
+      })
+    : JSON.stringify({
+        type: "about:blank", title: __edgecap_worker_TITLES[status] ?? "Error", status, code,
+        ...(detail === undefined ? {} : { detail }),
+        ...(diagnostics === undefined ? {} : { diagnostics }),
+      });
   return new Response(body, { status, headers });
 }
 
@@ -497,10 +554,26 @@ async function __edgecap_worker_resolveUser(request: Request, env: __edgecap_wor
   return { user: { id: user.id, role: user.role }, viaCookie: found.viaCookie };
 }
 
-function __edgecap_worker_checkCsrf(request: Request, url: URL, viaCookie: boolean): void {
+function __edgecap_worker_checkCsrf(request: Request, url: URL, viaCookie: boolean, policy: string): void {
   if (!viaCookie) return;
   const origin = request.headers.get("origin");
   const site = request.headers.get("sec-fetch-site");
+  if (policy === "same-origin-or-absent") {
+    // Relaxed opt-in (checker EC206): absent Origin is allowed only
+    // when Sec-Fetch-Site is absent/same-origin/none. Cross-site in
+    // either header is always rejected, as is same-site with no
+    // Origin. Both headers absent cannot be distinguished from a
+    // forged cross-site form post; that is the documented trade-off.
+    if (site === "cross-site") throw new __edgecap_worker_HttpProblem(403, "csrf_rejected");
+    if (origin !== null) {
+      if (origin !== url.origin) throw new __edgecap_worker_HttpProblem(403, "csrf_rejected");
+      return;
+    }
+    if (site === null || site === "same-origin" || site === "none") return;
+    throw new __edgecap_worker_HttpProblem(403, "csrf_rejected");
+  }
+  // Strict default, unchanged: present Origin must match; absent
+  // Origin passes only on a same-origin/same-site/none fetch site.
   if (origin !== null) {
     if (origin !== url.origin) throw new __edgecap_worker_HttpProblem(403, "csrf_rejected");
     return;
@@ -735,14 +808,32 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
   const match = pathMatches.find((m) => m.route.method === method) ??
     (method === "HEAD" ? pathMatches.find((m) => m.route.method === "GET") : undefined);
   if (!match) {
-    return __edgecap_worker_problem(405, "method_not_allowed", { allow: allow.sort().join(", ") });
+    return __edgecap_worker_problem(405, "method_not_allowed", { allow: allow.sort().join(", ") }, undefined, undefined, __edgecap_worker_APP_ERROR_SHAPE);
   }
   const route = match.route;
+  try {
+    return await __edgecap_worker_dispatchMatched(
+      request, env, exec, url, method, segments, route, match.params);
+  } catch (error) {
+    // Every matched-route failure uses the route envelope, including
+    // handler throws: internals never leak in either shape.
+    if (error instanceof __edgecap_worker_HttpProblem) {
+      return __edgecap_worker_problem(error.status, error.code, undefined, undefined, error.diagnostics, route.errorShape);
+    }
+    return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
+  }
+}
 
+async function __edgecap_worker_dispatchMatched(
+  request: Request, env: __edgecap_worker_Env,
+  exec: __edgecap_worker_ExecCtx | undefined, url: URL, method: string,
+  segments: string[], route: __edgecap_worker_Route,
+  params: Record<string, string>,
+): Promise<Response> {
   // Auth and CSRF run before the body is touched: an unauthenticated
   // oversized body is rejected without a single byte being read.
   const { user, viaCookie } = await __edgecap_worker_resolveUser(request, env, route);
-  if (method !== "GET" && method !== "HEAD") __edgecap_worker_checkCsrf(request, url, viaCookie);
+  if (method !== "GET" && method !== "HEAD") __edgecap_worker_checkCsrf(request, url, viaCookie, route.csrf);
   const query = __edgecap_worker_parseQuery(url, route);
 
   // An explicit HEAD route bypasses the GET edge cache entirely: its
@@ -758,7 +849,11 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
   const cacheKey = edgeCacheable ? new Request(__edgecap_worker_canonicalUrl(url, route, segments, query)) : null;
   if (cacheStore && cacheKey) {
     const hit = await cacheStore.match(cacheKey);
-    if (hit) {
+    // A warm entry from a previous deployment whose declared status
+    // differs (e.g. cached 200 body, route now 204/201) must never
+    // override the current contract: treat it as a miss and let the
+    // handler answer (the put below overwrites the stale entry).
+    if (hit && hit.status === route.status) {
       const out = new Response(method === "HEAD" ? null : hit.body, hit);
       __edgecap_worker_securityHeaders(out.headers);
       return out;
@@ -766,7 +861,7 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
   }
 
   const body = method === "GET" || method === "HEAD" ? undefined : await __edgecap_worker_readBody(request, route);
-  const input = { params: match.params, query, body };
+  const input = { params, query, body };
   const verdict = await validateInput(route.key, input, {
     hasParams: route.hasParams, hasQuery: route.hasQuery, hasBody: route.hasBody,
   }) as { ok?: unknown; value?: unknown; diagnostics?: unknown } | null;
@@ -786,6 +881,16 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
       if (/^[A-Z0-9_]+$/.test(diagnostic.code) && diagnostic.path.length > 0) {
         diagnostics.push(diagnostic);
       }
+    }
+    // File validation carries its true HTTP status: decoded oversize
+    // is 413, unsupported/mismatched media type is 415 (413 wins when
+    // both); every other validation failure stays 422. Diagnostics
+    // ride along in whichever envelope the route declared.
+    if (diagnostics.some((d) => d.code === "EC_VAL_FILE_TOO_LARGE")) {
+      throw new __edgecap_worker_HttpProblem(413, "payload_too_large", diagnostics);
+    }
+    if (diagnostics.some((d) => d.code === "EC_VAL_FILE_TYPE" || d.code === "EC_VAL_FILE_MAGIC")) {
+      throw new __edgecap_worker_HttpProblem(415, "unsupported_media_type", diagnostics);
     }
     throw new __edgecap_worker_HttpProblem(422, "validation_failed", diagnostics);
   }
@@ -818,27 +923,66 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
     const status = result.status;
     const code = result.body["code"];
     if (!(status in __edgecap_worker_TITLES) || typeof code !== "string" || !/^[a-z0-9_]{1,64}$/.test(code)) {
-      return __edgecap_worker_problem(500, "internal_error");
+      return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
     }
     const detail = result.body["detail"];
-    return __edgecap_worker_problem(status, code, undefined,
-      typeof detail === "string" && detail.length <= 256 ? detail : undefined);
+    // A handler-decided 405 still owes an Allow header (RFC 9110)
+    // naming every sibling method on the same path shape, not just
+    // this route: /items/:id and /items/:name are the same resource.
+    const extra = status === 405
+      ? { allow: (() => {
+          const methods = new Set<string>();
+          for (const sibling of __edgecap_worker_ROUTES) {
+            const sameShape = sibling.segments.length === route.segments.length &&
+              sibling.segments.every((segment, i) => {
+                const other = route.segments[i] as string;
+                return segment.startsWith(":") === other.startsWith(":") &&
+                  (segment.startsWith(":") || segment === other);
+              });
+            if (sameShape) methods.add(sibling.method);
+          }
+          if (methods.has("GET")) methods.add("HEAD");
+          methods.add("OPTIONS");
+          return [...methods].sort().join(", ");
+        })() }
+      : undefined;
+    return __edgecap_worker_problem(status, code, extra,
+      typeof detail === "string" && detail.length <= 256 ? detail : undefined,
+      undefined, route.errorShape);
   }
-  if (result instanceof Response) return __edgecap_worker_problem(500, "internal_error");
+  if (result instanceof Response) {
+    return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
+  }
+  if (route.status === 204) {
+    // No Content is enforced, not just declared: only undefined or an
+    // empty object may succeed, and no body/content-type is sent.
+    const empty = result === undefined ||
+      (typeof result === "object" && result !== null && !Array.isArray(result) &&
+       Object.keys(result).length === 0);
+    if (!empty) {
+      return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
+    }
+    const headers = __edgecap_worker_securityHeaders(new Headers({
+      "cache-control": __edgecap_worker_cacheControl(route, request),
+    }));
+    return new Response(null, { status: 204, headers });
+  }
   let payload: string;
   try {
     payload = JSON.stringify(result) as string;
   } catch {
-    return __edgecap_worker_problem(500, "internal_error");
+    return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
   }
-  if (payload === undefined) return __edgecap_worker_problem(500, "internal_error");
+  if (payload === undefined) {
+    return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
+  }
   const headers = __edgecap_worker_securityHeaders(new Headers({
     "content-type": "application/json",
     "cache-control": __edgecap_worker_cacheControl(route, request),
   }));
-  const response = new Response(method === "HEAD" ? null : payload, { status: 200, headers });
+  const response = new Response(method === "HEAD" ? null : payload, { status: route.status, headers });
   if (cacheStore && cacheKey && method === "GET" && !response.headers.has("set-cookie")) {
-    const stored = new Response(payload, { status: 200, headers: new Headers(headers) });
+    const stored = new Response(payload, { status: route.status, headers: new Headers(headers) });
     const put = cacheStore.put(cacheKey, stored).catch(() => undefined);
     if (exec) exec.waitUntil(put);
   }
@@ -850,9 +994,9 @@ export default {
     try {
       return await __edgecap_worker_dispatch(request, env ?? {}, exec);
     } catch (error) {
-      if (error instanceof __edgecap_worker_HttpProblem) return __edgecap_worker_problem(error.status, error.code, undefined, undefined, error.diagnostics);
+      if (error instanceof __edgecap_worker_HttpProblem) return __edgecap_worker_problem(error.status, error.code, undefined, undefined, error.diagnostics, __edgecap_worker_APP_ERROR_SHAPE);
       // Never leak handler errors, stacks, or secrets to the client.
-      return __edgecap_worker_problem(500, "internal_error");
+      return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, __edgecap_worker_APP_ERROR_SHAPE);
     }
   },
 };

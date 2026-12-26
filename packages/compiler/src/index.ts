@@ -19,6 +19,9 @@ export {
   type Manifest,
   type ManifestAuth,
   type ManifestCache,
+  type ManifestCsrfPolicy,
+  type ManifestErrorShape,
+  type ManifestSuccessStatus,
   type ManifestRoute,
   type ManifestSchema,
 } from "./manifest.js";

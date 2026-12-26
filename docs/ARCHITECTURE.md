@@ -18,7 +18,7 @@
 | Package | Responsibility | Must never |
 | --- | --- | --- |
 | `@edgecap/contract` | 5 zero-runtime exports + types | import Node/wrangler/miniflare |
-| `@edgecap/checker` | static diagnostics `runCheck` | call Cloudflare network APIs |
+| `@edgecap/checker` | static diagnostics (incl. EC115 expressiveness, EC206 relaxed CSRF) | call Cloudflare network APIs |
 | `@edgecap/compiler` | manifest extraction + Worker/client emission | serve runtime HTTP |
 | `@edgecap/dev` | embedded Miniflare, local D1, quota HUD | hold credentials or require internet |
 | `@edgecap/template-umkm` | catalog/inquiry/admin template | depend on proprietary services |
@@ -104,7 +104,7 @@ flowchart TD
   Canonical --> Handler
   Handler --> Budget{rows/subrequests within budget?}
   Budget -- no --> Diag[Diagnostic EC1xx/EC2xx with fix]
-  Budget -- yes --> Resp[RFC 9457 or typed response]
+  Budget -- yes --> Resp[declared status + RFC 9457 / {error} envelope]
 ```
 
 ## Template ERD
