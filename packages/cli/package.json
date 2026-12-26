@@ -9,5 +9,11 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "bin": {
+    "edgecap": "./src/index.ts"
+  },
+  "dependencies": {
+    "typescript": "^5.7.2"
   }
 }
