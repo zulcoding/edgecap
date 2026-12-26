@@ -397,14 +397,21 @@ export const SUFFIX = "susu";
   }, 60_000);
   it("bundle refuses relative imports escaping app src/", async () => {
     await expect(
-      bundleWorker({
-        dir: "/tmp/edgecap-app",
-        entry: "src/app.ts",
-        files: {
-          "src/app.ts": 'import { x } from "../../outside.js"; export const y = x;',
-          "src/handlers.ts": "export const h = 1;",
+      bundleWorker(
+        {
+          dir: "/tmp/edgecap-app",
+          entry: "src/app.ts",
+          files: {
+            "src/app.ts": 'import { x } from "./handlers.js"; export const y = x;',
+            "src/handlers.ts":
+              'import { x } from "../../outside.js"; export const h = x;',
+          },
         },
-      }),
+        {
+          code: 'import { h } from "../src/handlers.js"; export default h;',
+          validators: "export function validateInput() { return true; }",
+        },
+      ),
     ).rejects.toThrow(/escapes app src/);
   });
 });

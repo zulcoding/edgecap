@@ -426,9 +426,13 @@ export async function bundleWorker(
   const bindings: string[] = [];
   for (const imp of parseImports(emitted.code)) {
     if (imp.specifier === "./validators.js") continue;
-    const depRel = posix(
-      resolve(join(app.dir, ".edge"), imp.specifier).slice(app.dir.length + 1),
-    ).replace(/\.js$/, ".ts");
+    const depAbs = resolve(join(app.dir, ".edge"), imp.specifier);
+    const srcRoot = join(app.dir, "src");
+    if (!depAbs.startsWith(srcRoot + sep))
+      throw new CliError(
+        `cannot bundle: generated import "${imp.specifier}" escapes app src/`,
+      );
+    const depRel = posix(depAbs.slice(app.dir.length + 1)).replace(/\.js$/, ".ts");
     const isNew = !seen.has(depRel);
     const inlined = await inlineModule(depRel, app, seen, []);
     if (isNew) modules.push(inlined.code);
