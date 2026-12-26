@@ -18,7 +18,7 @@ describe("docs status truth", () => {
 
   it("keeps deploy and publish behind owner approval", () => {
     for (const p of docs) {
-      const text = read(p).toLowerCase();
+      const text = read(p).toLowerCase().replace(/\s+/g, " ");
       expect(text, p).toContain("pre-alpha");
       expect(text, p).toContain("no npm publish");
       expect(text, p).toContain("owner approval");
