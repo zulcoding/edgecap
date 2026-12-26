@@ -408,7 +408,7 @@ export const SUFFIX = "susu";
           },
         },
         {
-          code: 'import { h } from "../src/handlers.js"; export default h;',
+          code: 'import { h } from "../src/handlers.js";\nexport default h;',
           validators: "export function validateInput() { return true; }",
         },
       ),
