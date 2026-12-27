@@ -861,6 +861,15 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
     expect(checkFiles([
       { path: "src/app.ts", source: app("") },
     ]).diagnostics.map((d) => d.code)).toContain("EC110");
+    // Policy diagnostics point at the file declaring the config.
+    const relaxed = checkFiles([
+      { path: "src/app.ts", source: app("") },
+      { path: "src/config.ts", source: `${routeDecl}
+        export const config = { routes: [r], csrf: "same-origin-or-absent" };` },
+    ]);
+    expect(relaxed.diagnostics).toHaveLength(1);
+    expect(relaxed.diagnostics[0]).toMatchObject({ code: "EC206", file: "src/config.ts" });
+    expect(relaxed.diagnostics[0]!.path).toMatch(/^src\/config\.ts:/);
   });
 });
 

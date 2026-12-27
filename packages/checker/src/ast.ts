@@ -2225,7 +2225,18 @@ function checkErrorShapeAndCsrf(
  * configs stay unproven (undefined -> EC110 in safe mode), matching
  * what the extractor can statically register.
  */
-type ConfigProps = Map<string, ts.Expression>;
+interface ConfigProps {
+  props: Map<string, ts.Expression>;
+  /** Source file declaring the config object literal (diagnostic origin). */
+  sf: ts.SourceFile;
+}
+
+function configPropsOf(
+  mod: ModuleCtx, node: ts.ObjectLiteralExpression,
+): ConfigProps | undefined {
+  const props = objectProps(node);
+  return props ? { props, sf: mod.sf } : undefined;
+}
 
 function resolveImportedConfigProps(
   from: ModuleCtx, spec: string, original: string,
@@ -2272,7 +2283,7 @@ function resolveLocalConfigProps(
   if (count === 1) {
     if (found?.initializer === undefined) return undefined;
     const init = unwrapExpression(found.initializer);
-    if (ts.isObjectLiteralExpression(init)) return objectProps(init);
+    if (ts.isObjectLiteralExpression(init)) return configPropsOf(mod, init);
     if (ts.isIdentifier(init)) {
       return resolveLocalConfigProps(
         mod, init.text, modulesByCanon, duplicatePaths, seen);
@@ -2311,7 +2322,7 @@ function resolveExportedConfigProps(
       for (const stmt of mod.sf.statements) {
         if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
           const expr = unwrapExpression(stmt.expression);
-          if (ts.isObjectLiteralExpression(expr)) return objectProps(expr);
+          if (ts.isObjectLiteralExpression(expr)) return configPropsOf(mod, expr);
           if (ts.isIdentifier(expr)) {
             return resolveLocalConfigProps(
               mod, expr.text, modulesByCanon, duplicatePaths, seen);
@@ -2373,7 +2384,7 @@ function defineAppConfigProps(
 ): ConfigProps | undefined {
   if (arg === undefined) return undefined;
   const node = unwrapExpression(arg);
-  if (ts.isObjectLiteralExpression(node)) return objectProps(node);
+  if (ts.isObjectLiteralExpression(node)) return configPropsOf(mod, node);
   if (ts.isIdentifier(node)) {
     if (shadowedAt(node, node.text)) return undefined;
     return resolveLocalConfigProps(
@@ -2397,22 +2408,22 @@ function checkDefineAppConfig(
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
 ): void {
   const sf = mod.sf;
-  const props = defineAppConfigProps(
+  const resolved = defineAppConfigProps(
     mod, node.arguments[0], modulesByCanon, duplicatePaths);
-  if (!props) {
+  if (!resolved) {
     if (safeMode) out.push(diag(sf, node, "EC110", "error",
       "defineApp() config is not a static object literal or top-level const config: app errorShape/csrf policy is UNPROVEN.",
       "Write defineApp({ routes: [...], errorShape?, csrf? }) inline, or pass a top-level/imported const config object literal from a supplied file, with literal policy fields."));
     return;
   }
-  for (const key of props.keys()) {
+  for (const key of resolved.props.keys()) {
     if (!APP_FIELDS.has(key)) {
       out.push(diag(sf, node, "EC115", "error",
         `defineApp() declares unknown field ${JSON.stringify(key)}: it is ignored at runtime, so a typo here silently drops policy.`,
         "defineApp fields are routes, errorShape, csrf; fix the spelling or remove the field."));
     }
   }
-  checkErrorShapeAndCsrf(sf, props, out, safeMode, "defineApp()");
+  checkErrorShapeAndCsrf(resolved.sf, resolved.props, out, safeMode, "defineApp()");
 }
 
 /**
