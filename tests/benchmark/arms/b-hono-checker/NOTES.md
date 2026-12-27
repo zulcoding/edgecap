@@ -6,6 +6,10 @@ contract/compiler/template code used. Bundle: `bundle.js`, 59,484 bytes,
 single-file ESM, default export is the Hono app (`{ fetch }`), only
 binding `env.DB` (D1). No KV, no outbound fetch, no secrets.
 
+The Hono 4.6.14 MIT license is in the [root NOTICE](../../../../NOTICE).
+Keep it with any redistributed bundle; the notice is external so the
+pinned bundle bytes and hash remain unchanged.
+
 ## Build (exact commands, from repo root)
 
 ```sh

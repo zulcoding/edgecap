@@ -4,13 +4,23 @@ Hono app (guide only, no edgecap contract/compiler/checker/template).
 Single-file ESM bundle, `export default { fetch }`, Miniflare binding
 `env.DB` (D1) only.
 
-## Build (exact commands, run from repo root)
+The Hono 4.6.14 MIT license is in the [root NOTICE](../../../../NOTICE).
+Keep it with any redistributed bundle; the notice is external so the
+pinned bundle bytes and hash remain unchanged.
+
+## Reproduce the pinned bundle (run from repo root)
 
 ```sh
-cd tests/benchmark/arms/c-hono-raw
-npm install --no-save --no-package-lock hono@4.6.14 esbuild@0.24.2
-./node_modules/.bin/esbuild src/index.js --bundle --format=esm --platform=neutral --target=es2022 --outfile=bundle.js
+pnpm install --frozen-lockfile --ignore-scripts
+out=$(mktemp -d)
+pnpm dlx --allow-build=esbuild esbuild@0.24.2 tests/benchmark/arms/c-hono-raw/src/index.js --bundle --format=esm --platform=neutral --target=es2022 --outfile="$out/bundle.js"
+cmp tests/benchmark/arms/c-hono-raw/bundle.js "$out/bundle.js"
 ```
+
+Use the root pnpm layout (Hono 4.6.14) and run esbuild from the root:
+the emitted path comments include both `node_modules/.pnpm/...` and
+`tests/benchmark/arms/c-hono-raw/src/index.js`. An arm-local build
+changes those comments and cannot reproduce the pinned bytes.
 
 ## Design notes
 

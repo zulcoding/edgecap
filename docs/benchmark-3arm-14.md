@@ -14,9 +14,11 @@ publish/spend/signup.
 - Arm A edgecap contract+compiler+checker; arm B Hono+checker+guide;
   arm C Hono raw+guide. Satu AI author lane per arm, model/route sama
   (Muse subagent), clone terpisah, satu repair maksimum dari
-  diagnostics grader. Arm C bundle dibangun koordinator dengan esbuild
-  persis perintah NOTES arm C (author terblokir execution-risk notice
-  sebelum build; source tidak diubah koordinator).
+  diagnostics grader. Koordinator membangun bundle arm C tanpa
+  mengubah source setelah author terblokir execution-risk notice.
+  Bundle dapat direproduksi byte-for-byte dengan esbuild 0.24.2 dari
+  root repo (layout pnpm), mengikuti resep yang dikoreksi di
+  [NOTES arm C](../tests/benchmark/arms/c-hono-raw/NOTES.md).
 - Kill criteria pre-registered: arm A <90% hidden pass ATAU < +10pp
   di atas arm B = kill signal compiler.
 - Raw results: `tests/benchmark/results-firstpass.json` dan
@@ -103,19 +105,20 @@ disposable; benchmark ini tidak mengukur ulang CPU billing.
 
 ## Supplemental grader v2 (post-hoc, 2026-12-27)
 
-Review Astra High atas PR ini menemukan tiga celah grader/fixture
-asli. Grader pre-registered, SPEC, bundle arm, `results.json`, dan
-`results-firstpass.json` TIDAK diubah dan TIDAK di-skor ulang;
-probe yang diperkuat hidup terpisah di
-`tests/benchmark/grader-supplemental-v2.test.ts` dengan raw results
+Review atas PR ini menemukan celah grader/fixture asli. Assertion
+no-write di grader utama dan supplemental kini membandingkan semua
+kolom dan baris produk setelah tiap penolakan yang diuji. SPEC,
+source/bundle arm, dan ketiga JSON hasil historis tidak diubah;
+jumlah grup serta outcome yang dipin tetap sama. Empat probe V2 di
+`tests/benchmark/grader-supplemental-v2.test.ts` tetap memakai
 `tests/benchmark/results-supplemental-v2.json` (bundle hash sama
-persis dengan `results.json`, jadi arm yang diukur beku/identik):
+persis dengan `results.json`):
 
 | Probe supplemental | A edgecap | B Hono+checker | C Hono raw |
 |---|---|---|---|
 | V2-01 login body apa pun → 403 `{error:"password_login_disabled"}` persis (well-formed/unknown-field/`{}`/array/string/null/malformed/kosong, non-short-circuit) | gagal | lulus | lulus |
-| V2-02 PUT/DELETE/media tanpa sesi 401 + row produk terbukti tidak berubah (S3 asli tidak memeriksa row) | lulus | lulus | lulus |
-| V2-03 clamp limit 50 dengan fixture 60 published (fixture asli hanya 3, clamp tak teramati): limit=999/51/50→50, 49→49, default→20 | lulus | lulus | lulus |
+| V2-02 PUT/DELETE/media tanpa sesi 401 + seluruh row produk tetap sama setelah tiap request, media tetap kosong | lulus | lulus | lulus |
+| V2-03 clamp untuk nilai yang diuji (60 produk published; fixture asli hanya 3): limit=999/51/50→50, 49→49, default→20 | lulus | lulus | lulus |
 | V2-04 sesi revoked + expired dengan token format-valid ≥16 char (token revoked asli 13 char, di bawah minimum token sesi generated arm A, jadi tertolak format sebelum cek revoked) + kontrol token valid 200 | lulus | lulus | lulus |
 | **Total supplemental** | **3/4** | **4/4** | **4/4** |
 
@@ -125,9 +128,26 @@ validator contract berjalan sebelum handler, jadi unknown-field/
 array/string/null → 422 dan JSON rusak/kosong → 400, melanggar
 SPEC item 6 "403 untuk body apa pun" secara status juga, bukan
 cuma bentuk body. Arm B/C mengabaikan body login sepenuhnya dan
-lulus semua varian. Sebaliknya tiga celah fixture lain tertutup
-positif: clamp-50, revoked/expired-check, dan no-write tanpa sesi
-sekarang benar-benar terbukti untuk ketiga arm, termasuk A.
+lulus semua varian. Ketiga arm lulus cek revoked/expired dan
+no-write tanpa sesi pada request dan fixture yang diuji. Hasil
+clamp V2-03 hanya berlaku untuk nilai di tabel.
+
+### Probe batas tambahan (post-hoc, di luar skor)
+
+| Request pada bundle beku | A edgecap | B Hono+checker | C Hono raw |
+|---|---|---|---|
+| `limit=1000000`, 60 produk published | 200, 50 item | 200, 50 item | 200, 50 item |
+| `limit=1000001`, 60 produk published | 422 | 200, 50 item | 200, 50 item |
+| Search `q=✊🏿`, produk published `✊🏿 Kopi` | 200, produk ditemukan | 200, kosong | 200, kosong |
+
+Validator A menolak `limit` di atas 1.000.000 sebelum handler dapat
+menerapkan clamp-50. Pada B/C, helper batas atas prefix menaikkan unit
+UTF-16 terakhir; untuk prefix ini hasilnya mengandung surrogate tak
+berpasangan sehingga rentang SQL tidak mencakup produk yang cocok.
+Grup search historis hanya memakai prefix ASCII, jadi 12/12 B/C bukan
+bukti prefix Unicode berfungsi umum. Perilaku arm sengaja tidak
+diubah agar source, bundle, dan rekaman hasil tetap identik. Probe
+ini mengunci observasi tersebut tanpa masuk perhitungan skor.
 
 Dampak skor: tidak ada perubahan pada skor pre-registered
 (A 5/12, B 12/12, C 12/12) — grup 07 arm A memang sudah gagal,

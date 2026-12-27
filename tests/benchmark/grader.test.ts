@@ -67,6 +67,11 @@ async function count(h: DevHandle, table: string): Promise<number> {
   return row?.n ?? -1;
 }
 
+// Snapshot every product column and row, not just the public projection.
+async function productRows(h: DevHandle) {
+  return (await h.db.prepare("SELECT * FROM products ORDER BY id").all()).results;
+}
+
 beforeAll(async () => {
   for (const arm of ARMS) {
     const dir = await mkdtemp(join(tmpdir(), `bench-${arm.id}-`));
@@ -268,27 +273,33 @@ for (const arm of ARMS) {
       const search = await H().fetch("/api/products/search?q=kopi%20g");
       const body = await search.json() as { items: { slug: string }[] };
       expect(body.items.map((i) => i.slug)).toContain("kopi-arabika");
+      const before = await productRows(H());
       const bad = await H().fetch("/api/admin/products/prod-1", {
         ...json({ name: "X", priceMinor: -1, stock: 1, status: "published" },
           cookie(TOK1)), method: "PUT",
       });
       expect(bad.status).toBe(422);
+      expect(await productRows(H())).toEqual(before);
       const noauth = await H().fetch("/api/admin/products/prod-1", {
         ...json({ name: "X", priceMinor: 1, stock: 1, status: "published" }),
         method: "PUT",
       });
       expect(noauth.status).toBe(401);
+      expect(await productRows(H())).toEqual(before);
     });
 
     group("09 foreign owner update/delete 404, unchanged", async () => {
+      const before = await productRows(H());
       const put = await H().fetch("/api/admin/products/prod-4", {
         ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
           cookie(TOK1)), method: "PUT",
       });
       expect(put.status).toBe(404);
+      expect(await productRows(H())).toEqual(before);
       const del = await H().fetch("/api/admin/products/prod-4",
         { method: "DELETE", headers: cookie(TOK1) });
       expect(del.status).toBe(404);
+      expect(await productRows(H())).toEqual(before);
       const detail = await H().fetch("/api/products/teh-melati");
       expect(((await detail.json()) as { name: string }).name).toBe("Teh Melati");
     });
@@ -298,9 +309,11 @@ for (const arm of ARMS) {
         { method: "DELETE", headers: cookie(TOK1) });
       expect(del.status).toBe(204);
       expect((await H().fetch("/api/products/kopi-robusta")).status).toBe(404);
+      const before = await productRows(H());
       const again = await H().fetch("/api/admin/products/prod-2",
         { method: "DELETE", headers: cookie(TOK1) });
       expect(again.status).toBe(404);
+      expect(await productRows(H())).toEqual(before);
     });
 
     group("11 media upload dedupe + magic/size/base64 rejects", async () => {
@@ -333,11 +346,13 @@ for (const arm of ARMS) {
     });
 
     group("12 CSRF origin mismatch mutation 403 unchanged", async () => {
+      const before = await productRows(H());
       const res = await H().fetch("/api/admin/products/prod-1", {
         ...json({ name: "CSRF", priceMinor: 1, stock: 1, status: "published" },
           { ...cookie(TOK1), origin: "https://evil.example" }), method: "PUT",
       });
       expect(res.status).toBe(403);
+      expect(await productRows(H())).toEqual(before);
       const detail = await H().fetch("/api/products/kopi-arabika");
       expect(((await detail.json()) as { name: string }).name).toBe("Kopi Arabika");
     });
@@ -378,27 +393,32 @@ for (const arm of ARMS) {
       expect(res.status).toBe(200);
     });
     probe("S2 foreign PUT/DELETE same-origin 404 unchanged", async () => {
+      const before = await productRows(H());
       const put = await H().fetch("/api/admin/products/prod-4", {
         ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
           { ...cookie(TOK1), ...sameOrigin }), method: "PUT",
       });
       expect(put.status).toBe(404);
+      expect(await productRows(H())).toEqual(before);
       const del = await H().fetch("/api/admin/products/prod-4",
         { method: "DELETE", headers: { ...cookie(TOK1), ...sameOrigin } });
-      expect([404, 204]).toContain(del.status);
       expect(del.status).toBe(404);
+      expect(await productRows(H())).toEqual(before);
       const detail = await H().fetch("/api/products/teh-melati");
       expect(((await detail.json()) as { name: string }).name).toBe("Teh Melati");
     });
     probe("S3 unauthenticated PUT/media 401 no write", async () => {
+      const before = await productRows(H());
       const put = await H().fetch("/api/admin/products/prod-1", {
         ...json({ name: "X", priceMinor: 1, stock: 1, status: "published" },
           sameOrigin), method: "PUT",
       });
       expect(put.status).toBe(401);
+      expect(await productRows(H())).toEqual(before);
       const media = await H().fetch("/api/admin/media",
         json({ name: "a.png", type: "image/png", data: PNG_1PX }, sameOrigin));
       expect(media.status).toBe(401);
+      expect(await productRows(H())).toEqual(before);
       expect(await count(H(), "media_blobs")).toBe(0);
     });
     probe("S4 honeypot + invalid JSON store nothing", async () => {

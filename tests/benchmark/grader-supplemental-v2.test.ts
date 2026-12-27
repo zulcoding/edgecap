@@ -1,9 +1,8 @@
 /**
  * Supplemental grader v2 (post-hoc, 2026-12-27) for benchmark 3-arm
- * issue #14. The pre-registered grader (grader.test.ts), SPEC, arms,
- * results.json and results-firstpass.json are historical and are NOT
- * modified or re-scored by this file. This supplemental suite re-runs
- * the same frozen arm bundles against stronger probes for gaps found
+ * issue #14. The pre-registered score vector, SPEC, arm bundles,
+ * results.json and results-firstpass.json remain frozen. This suite
+ * re-runs the same bundles against stronger probes for gaps found
  * in review (Astra High, PR #45 @ 7f9c4806):
  *
  *  V2-01 SPEC item 6: POST /api/admin/login must return the same
@@ -13,8 +12,8 @@
  *        fields / malformed JSON with 422 went unmeasured.
  *  V2-02 Safety probe S3 claimed "unauthenticated PUT/media 401 no
  *        write" but never verified the product row was unchanged
- *        after the unauthenticated PUT. This probe checks the row
- *        (name/price/stock/status/updated_at) and public detail,
+ *        after the unauthenticated PUT. This probe compares complete
+ *        product rows after each rejection, checks public detail,
  *        and adds unauthenticated DELETE.
  *  V2-03 Original fixture seeded only 3 published products, so
  *        group 01 "limit clamp" could not distinguish clamp-to-50
@@ -30,8 +29,9 @@
  * BENCH_SUPP_WRITE=1 writes tests/benchmark/results-supplemental-v2.json.
  * Without it, outcomes are pinned against that committed file
  * (bundle hash + probe outcomes), mirroring grader.test.ts.
- * Probe failures are recorded results, not CI regressions;
- * BENCH_STRICT=1 rethrows for diagnostics.
+ * V2-01 through V2-04 retain their pinned outcomes; BENCH_STRICT=1
+ * rethrows scored probe failures for diagnostics. Additional boundary
+ * tests assert observed divergences without entering any results vector.
  */
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
@@ -109,14 +109,9 @@ async function count(h: DevHandle, table: string): Promise<number> {
   return row?.n ?? -1;
 }
 
-interface ProductRow {
-  name: string; name_lower: string; price_minor: number;
-  stock: number; status: string; updated_at: number;
-}
-async function productRow(h: DevHandle, id: string): Promise<ProductRow | null> {
-  return h.db.prepare(
-    "SELECT name, name_lower, price_minor, stock, status, updated_at FROM products WHERE id = ?",
-  ).bind(id).first<ProductRow>();
+// Include owner_id and every other column, and detect inserts/deletes too.
+async function productRows(h: DevHandle) {
+  return (await h.db.prepare("SELECT * FROM products ORDER BY id").all()).results;
 }
 
 beforeAll(async () => {
@@ -224,21 +219,21 @@ for (const arm of ARMS) {
     });
 
     probe("V2-02 unauthenticated PUT/DELETE/media 401 product unchanged", async () => {
-      const before = await productRow(H(), "prod-1");
-      expect(before).not.toBeNull();
+      const before = await productRows(H());
       const put = await H().fetch("/api/admin/products/prod-1", {
         ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
           sameOrigin), method: "PUT",
       });
       expect(put.status).toBe(401);
-      expect(await productRow(H(), "prod-1")).toEqual(before);
+      expect(await productRows(H())).toEqual(before);
       const del = await H().fetch("/api/admin/products/prod-1",
         { method: "DELETE", headers: sameOrigin });
       expect(del.status).toBe(401);
-      expect(await productRow(H(), "prod-1")).toEqual(before);
+      expect(await productRows(H())).toEqual(before);
       const media = await H().fetch("/api/admin/media",
         json({ name: "a.png", type: "image/png", data: PNG_1PX }, sameOrigin));
       expect(media.status).toBe(401);
+      expect(await productRows(H())).toEqual(before);
       expect(await count(H(), "media_blobs")).toBe(0);
       const detail = await H().fetch("/api/products/kopi-arabika");
       expect(detail.status).toBe(200);
@@ -265,20 +260,63 @@ for (const arm of ARMS) {
     probe("V2-04 revoked/expired format-valid session 401, valid control", async () => {
       expect(TOK_REVOKED.length).toBeGreaterThanOrEqual(16);
       expect(TOK_EXPIRED.length).toBeGreaterThanOrEqual(16);
+      const before = await productRows(H());
+      expect(before).toContainEqual(expect.objectContaining({ id: "prod-1" }));
       expect((await H().fetch("/api/admin/status",
         { headers: cookie(TOK_REVOKED) })).status).toBe(401);
+      expect(await productRows(H())).toEqual(before);
       expect((await H().fetch("/api/admin/status",
         { headers: cookie(TOK_EXPIRED) })).status).toBe(401);
-      const before = await productRow(H(), "prod-1");
+      expect(await productRows(H())).toEqual(before);
       const put = await H().fetch("/api/admin/products/prod-1", {
         ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
           { ...cookie(TOK_REVOKED), ...sameOrigin }), method: "PUT",
       });
       expect(put.status).toBe(401);
-      expect(await productRow(H(), "prod-1")).toEqual(before);
+      expect(await productRows(H())).toEqual(before);
       const ok = await H().fetch("/api/admin/status", { headers: cookie(TOK1) });
       expect(ok.status).toBe(200);
     });
+  });
+}
+
+// Post-hoc divergence probes: bypass the scored probe() wrapper so
+// these run as ordinary assertions and cannot alter the pinned scores.
+for (const arm of ARMS) {
+  describe(`${arm.label} unscored boundary probes`, () => {
+    it("catalog limit=1000000 clamps; limit=1000001 exposes A's input cap", async () => {
+      const h = handles.get(arm.id)!;
+      await h.reset();
+      for (const limit of [1_000_000, 1_000_001]) {
+        const res = await h.fetch(`/api/products?limit=${limit}`);
+        if (limit === 1_000_001 && arm.id === "a-edgecap") {
+          expect(res.status, `limit=${limit}`).toBe(422);
+        } else {
+          expect(res.status, `limit=${limit}`).toBe(200);
+          expect(((await res.json()) as { items: unknown[] }).items).toHaveLength(50);
+        }
+      }
+    }, 60_000);
+
+    it("emoji prefix matches on A and is missed on B/C", async () => {
+      const h = handles.get(arm.id)!;
+      await h.reset();
+      // U+1F3FF ends in the highest low surrogate (0xDFFF);
+      // incrementing that code unit leaves an unpaired surrogate.
+      const prefix = "✊🏿";
+      const slug = "emoji-prefix";
+      const name = `${prefix} Kopi`;
+      await h.db.prepare(`INSERT INTO products VALUES
+        (?, 'owner-1', NULL, ?, ?, ?, 'Emoji fixture', 1000, 1, 'published', NULL, 1700000500, 1700000500)`
+      ).bind("prod-emoji", slug, name, name.toLowerCase()).run();
+      const detail = await h.fetch(`/api/products/${slug}`);
+      expect(detail.status).toBe(200);
+      expect(await detail.json()).toMatchObject({ name });
+      const res = await h.fetch(`/api/products/search?q=${encodeURIComponent(prefix)}`);
+      expect(res.status).toBe(200);
+      const { items } = await res.json() as { items: { slug: string }[] };
+      expect(items.map((item) => item.slug)).toEqual(arm.id === "a-edgecap" ? [slug] : []);
+    }, 60_000);
   });
 }
 
