@@ -404,6 +404,43 @@ describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () 
     expect(notFound.headers.get("content-type")).toContain("application/problem+json");
   });
 
+  it("handler 405 Allow covers overlapping static/param routes matching the path", async () => {
+    // POST /items/new (static) overlaps GET+DELETE /items/:id (param):
+    // a handler-decided 405 on the static route must name every method
+    // the concrete path matches, exactly like dispatch-level 405.
+    const manifest: Manifest = {
+      version: 1,
+      routes: [
+        mroute({
+          method: "POST", path: "/items/new",
+          input: { body: obj({ name: str }) },
+          output: obj({ id: str, name: str }),
+          handler: { file: "src/handlers.ts", name: "createItem" },
+        }),
+        mroute({
+          method: "GET", path: "/items/:id",
+          input: { params: obj({ id: str }) },
+          handler: { file: "src/handlers.ts", name: "plain" },
+        }),
+        mroute({
+          method: "DELETE", path: "/items/:id", status: 204,
+          input: { params: obj({ id: str }) },
+          output: obj({}),
+          handler: { file: "src/handlers.ts", name: "deleteItem" },
+        }),
+      ],
+    };
+    const worker = await materialize(manifest);
+    const method = await worker.fetch(req("/items/new", jsonPost({ name: "method" })), env);
+    expect(method.status).toBe(405);
+    expect(method.headers.get("allow")).toBe("DELETE, GET, HEAD, OPTIONS, POST");
+    // Dispatch-level 405 for the same concrete path agrees.
+    const wrongMethod = await worker.fetch(
+      req("/items/new", { method: "PUT" }), env);
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get("allow")).toBe("DELETE, GET, HEAD, OPTIONS, POST");
+  });
+
   it("errorShape error: handler fail, validation, auth, CSRF, 500 all use {error}", async () => {
     const worker = await materialize(MANIFEST);
     const failRes = await worker.fetch(req("/err", jsonPost({ name: "invalid" })), env);
@@ -561,22 +598,71 @@ describe("generated client: typed success + both error envelopes", () => {
     expect(compactError.code).toBe("validation_failed");
     expect(compactError.diagnostics).toHaveLength(1);
   });
+
+  it("success status mismatch rejects instead of resolving wrong-typed data", async () => {
+    const { code } = emitClient(MANIFEST);
+    // CallSpec carries the declared status per route.
+    expect(code).toContain("expectedStatus: 204");
+    expect(code).toContain("expectedStatus: 201");
+    expect(code).toContain("expectedStatus: 200");
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-client-status-"));
+    await writeFile(join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    await writeFile(join(dir, "client.js"), transpile(code));
+    const mod = (await import(pathToFileURL(join(dir, "client.js")).href)) as {
+      createClient(options: Record<string, unknown>): Record<
+        string, (input: unknown) => Promise<unknown>>;
+      EdgecapProblemError: new (...args: unknown[]) => Error & {
+        status: number; code: string;
+      };
+    };
+    const responses = [
+      // Old server: declared 204, wire 200 { ok: true } — never typed undefined data.
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      // Declared 200 { ok }, wire 204 — never silently undefined.
+      new Response(null, { status: 204 }),
+      // Declared 201, wire 200 with the body shape — still a mismatch.
+      new Response(JSON.stringify({ id: "1", name: "kopi" }), { status: 200 }),
+    ];
+    const client = mod.createClient({
+      baseUrl: "https://shop.example",
+      fetch: async () => responses.shift()!,
+    });
+    const cases: [string, unknown, number][] = [
+      ["deleteItemsById", { params: { id: "9" } }, 200],
+      ["getPlain", {}, 204],
+      ["postItems", { body: { name: "kopi" } }, 200],
+    ];
+    for (const [name, input, status] of cases) {
+      const error = await client[name]!(input).catch((e: unknown) => e) as
+        InstanceType<typeof mod.EdgecapProblemError>;
+      expect(error, name).toBeInstanceOf(mod.EdgecapProblemError);
+      expect(error.status, name).toBe(status);
+      expect(error.code, name).toBe("unexpected_status");
+    }
+  });
 });
 
 describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
   const check = (source: string) =>
     checkSourceFiles({ files: [{ path: "src/app.ts", source }] });
-  const routeSrc = (extra: string, output = "s.obj({ ok: s.bool() })") => `
+  const routeSrc = (
+    extra: string, output = "s.obj({ ok: s.bool() })",
+    handler = "() => ({ ok: true })",
+  ) => `
     import { defineApp, route, s } from "@edgecap/contract";
     export const app = defineApp({ routes: [
       route({ method: "POST", path: "/items", auth: "public", cache: "none",
         budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
-        output: ${output}, ${extra} handler: () => ({ ok: true }) }),
+        output: ${output}, ${extra} handler: ${handler} }),
     ] });`;
 
   it("valid 201/204/error-shape declarations are clean; relaxed csrf warns once", () => {
     expect(check(routeSrc("status: 201,")).diagnostics).toEqual([]);
-    expect(check(routeSrc("status: 204,", "s.obj({})")).diagnostics).toEqual([]);
+    expect(check(routeSrc("status: 204,", "s.obj({})", "() => undefined")).diagnostics).toEqual([]);
+    expect(check(routeSrc("status: 204,", "s.obj({})", "() => ({})")).diagnostics).toEqual([]);
+    // Inline 204 handler returning a body object: Worker would 500 it.
+    const bodyOn204 = check(routeSrc("status: 204,", "s.obj({})"));
+    expect(bodyOn204.diagnostics.map((d) => d.code)).toContain("EC115");
     expect(check(routeSrc('errorShape: "error",')).diagnostics).toEqual([]);
     expect(check(routeSrc('csrf: "strict",')).diagnostics).toEqual([]);
     const relaxed = check(routeSrc('csrf: "same-origin-or-absent",'));
@@ -612,6 +698,49 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
     }
     const nonLiteral = check(routeSrc("status: SOME_STATUS,"));
     expect(nonLiteral.diagnostics.map((d) => d.code)).toContain("EC110");
+  });
+
+  it("defineApp checks bind to the contract import, not the name", () => {
+    const codes = (source: string) => check(source).diagnostics.map((d) => d.code);
+    // Unrelated local defineApp: unknown fields / relaxed csrf are its
+    // own business, never EC115/EC206.
+    expect(codes(`
+      function defineApp(config) { return config; }
+      export const app = defineApp({ routes: [], tenant: "x", csrf: "same-origin-or-absent" });
+    `)).not.toContain("EC115");
+    expect(codes(`
+      const tools = { defineApp(config) { return config; } };
+      export const app = tools.defineApp({ routes: [], tenant: "x" });
+    `)).not.toContain("EC115");
+    // defineApp imported from a non-contract module is not the contract's.
+    expect(codes(`
+      import { defineApp } from "./helpers.js";
+      export const app = defineApp({ routes: [], tenant: "x" });
+    `)).not.toContain("EC115");
+    // A parameter shadowing the contract import is not the contract's.
+    expect(codes(`
+      import { defineApp } from "@edgecap/contract";
+      export function make(defineApp) { return defineApp({ routes: [], tenant: "x" }); }
+    `)).not.toContain("EC115");
+    // Contract bindings still check: plain, aliased, namespace, and the
+    // repo-relative contract source form the template imports.
+    for (const source of [
+      `import { defineApp } from "@edgecap/contract";
+       export const app = defineApp({ routes: [], tenant: "x" });`,
+      `import { defineApp as makeApp } from "@edgecap/contract";
+       export const app = makeApp({ routes: [], tenant: "x" });`,
+      `import * as ec from "@edgecap/contract";
+       export const app = ec.defineApp({ routes: [], tenant: "x" });`,
+      `import { defineApp } from "../../contract/src/index.js";
+       export const app = defineApp({ routes: [], tenant: "x" });`,
+    ]) {
+      expect(codes(source)).toContain("EC115");
+    }
+    // Namespace receiver shadowed by a parameter: not the contract's.
+    expect(codes(`
+      import * as ec from "@edgecap/contract";
+      export function make(ec) { return ec.defineApp({ routes: [], tenant: "x" }); }
+    `)).not.toContain("EC115");
   });
 });
 

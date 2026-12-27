@@ -217,8 +217,44 @@ route({
   input: {},
   output: s.obj({}),
   status: 204,
-  // 204 handler may return undefined (no body) or fail(...).
+  // 204 handler may return undefined/{} (no body) or fail(...), nothing else:
+  // the Worker 500s a body result, so the type must reject it up front.
   handler: () => undefined,
+});
+route({
+  method: "DELETE", path: "/gone-empty", auth: "session", cache: "none",
+  budget, input: {}, output: s.obj({}), status: 204,
+  handler: async () => ({}),
+});
+route({
+  method: "DELETE", path: "/gone-fail", auth: "session", cache: "none",
+  budget, input: {}, output: s.obj({}), status: 204,
+  handler: () => fail(404, "gone_missing"),
+});
+route({
+  method: "DELETE", path: "/gone-body", auth: "session", cache: "none",
+  budget, input: {}, output: s.obj({}), status: 204,
+  // @ts-expect-error 204 handler cannot return a body object.
+  handler: () => ({ ok: true }),
+});
+route({
+  method: "DELETE", path: "/gone-async-body", auth: "session", cache: "none",
+  budget, input: {}, output: s.obj({}), status: 204,
+  // @ts-expect-error async 204 handler cannot resolve a body object.
+  handler: async () => ({ ok: true }),
+});
+// Empty output schema on a body status is Record<string, never> too:
+// {} resolves, a body object does not typecheck.
+route({
+  method: "GET", path: "/empty", auth: "public", cache: "none",
+  budget, input: {}, output: s.obj({}),
+  handler: () => ({}),
+});
+route({
+  method: "GET", path: "/empty-body", auth: "public", cache: "none",
+  budget, input: {}, output: s.obj({}),
+  // @ts-expect-error s.obj({}) output cannot return { ok: true }.
+  handler: () => ({ ok: true }),
 });
 route({
   method: "POST",

@@ -3,13 +3,13 @@
 Zero-runtime TypeScript contract, compiler, quota simulator, and local-first
 dev stack for Cloudflare Free.
 
-> **Status: pre-alpha.** The contract, checker, compiler (manifest
-> extraction + deterministic Worker/validators/client emission), dev
-> preview, UMKM template, and CLI are implemented and tested locally;
-> deploy adapters are a mocked-first state machine. There is no live
-> Cloudflare deploy path qualified yet and no npm packages. Product
-> direction is conditional on benchmark + pilot gates described in
-> `docs/PRD.md`; nothing here authorizes live deploy/publish/spend.
+> **Status: pre-alpha, local-first slices implemented.** Contract,
+> checker, compiler, dev quota simulation, UMKM template, export, and CLI
+> slices exist with tests; see `docs/PRD.md` for scope and gates. There is
+> no authorized live deploy path and no npm publish yet: deploy, live
+> Cloudflare use, OAuth, spend, and publish each need separate owner
+> approval. Product direction stays conditional on benchmark + pilot
+> gates described in `docs/PRD.md`.
 
 ## Why
 

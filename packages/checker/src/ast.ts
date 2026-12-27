@@ -902,10 +902,22 @@ interface ImportBindings {
   details: Map<string, { spec: string; original: string; namespace: boolean }>;
 }
 
+/**
+ * Is this specifier the edgecap contract itself — the published
+ * package, or the repo-relative contract source the template imports?
+ * A same-named export from any other module is not the contract's.
+ */
+function isContractSpecifier(spec: string): boolean {
+  return spec === "@edgecap/contract" ||
+    (spec.startsWith(".") && /(^|\/)contract\/src\/index(\.(js|ts|mjs|mts))?$/.test(spec));
+}
+
 function collectImports(sf: ts.SourceFile): ImportBindings {
   const out: ImportBindings = {
     unproven: new Set(), allowed: new Set(), routeNames: new Set(["route"]),
-    defineAppNames: new Set(["defineApp"]),
+    // No name-based default: an unrelated local `defineApp` must not
+    // inherit contract app-config checks (EC115/EC206).
+    defineAppNames: new Set(),
     details: new Map(),
   };
   for (const stmt of sf.statements) {
@@ -918,7 +930,7 @@ function collectImports(sf: ts.SourceFile): ImportBindings {
     const bind = (local: string, original: string, namespace = false): void => {
       (approved ? out.allowed : out.unproven).add(local);
       if (original === "route") out.routeNames.add(local);
-      if (original === "defineApp") out.defineAppNames.add(local);
+      if (original === "defineApp" && isContractSpecifier(spec)) out.defineAppNames.add(local);
       out.details.set(local, { spec, original, namespace });
     };
     if (clause.name) bind(clause.name.text, "default");
@@ -2083,9 +2095,28 @@ function handlerTextHasCache(sf: ts.SourceFile, handler: ts.Node | undefined): b
   return /Cache-Control|cache\s*\(|caches\.|header\(['"]cache/i.test(text);
 }
 
+/**
+ * Contract `defineApp` only, bound by import — never by name alone.
+ * Plain/aliased named import from the contract, or `ns.defineApp` /
+ * `ns["defineApp"]` on a contract namespace import; a local function,
+ * an unrelated object's method, a same-named import from another
+ * module, or a shadowed binding is not the contract's defineApp and
+ * gets no EC115/EC206 app-config checks.
+ */
 function isEdgecapDefineAppCall(node: ts.CallExpression, imports: ImportBindings): boolean {
-  return (ts.isIdentifier(node.expression) && imports.defineAppNames.has(node.expression.text)) ||
-    (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "defineApp");
+  const callee = node.expression;
+  if (ts.isIdentifier(callee)) {
+    return imports.defineAppNames.has(callee.text) &&
+      !lexicallyBound(callee, callee.text, false);
+  }
+  if ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
+      accessedName(callee) === "defineApp" && ts.isIdentifier(callee.expression)) {
+    const detail = imports.details.get(callee.expression.text);
+    return detail !== undefined && detail.namespace &&
+      isContractSpecifier(detail.spec) &&
+      !lexicallyBound(callee.expression, callee.expression.text, false);
+  }
+  return false;
 }
 
 const ROUTE_FIELDS = new Set([
@@ -2154,6 +2185,54 @@ function checkDefineAppConfig(
     }
   }
   checkErrorShapeAndCsrf(sf, props, out, safeMode, "defineApp()");
+}
+
+/**
+ * Statically obvious body returns from a 204 handler: a non-empty
+ * object/array/string/number/boolean/null literal (incl. conditional
+ * branches) can only be a body the Worker rejects with a 500, so it
+ * is EC115 here. `undefined`, `{}`, `fail(...)`, and computed values
+ * are left to the contract type (HandlerResult narrows 204 results
+ * to empty/undefined/failures).
+ */
+function check204HandlerReturns(
+  sf: ts.SourceFile, fn: FunctionLike, out: Diagnostic[],
+): void {
+  const returns: ts.Expression[] = [];
+  if (fn.body !== undefined && !ts.isBlock(fn.body)) {
+    returns.push(fn.body);
+  } else if (fn.body !== undefined) {
+    const walk = (node: ts.Node): void => {
+      if (node !== fn.body && isFunctionLikeNode(node)) return;
+      if (ts.isReturnStatement(node) && node.expression !== undefined) {
+        returns.push(node.expression);
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(fn.body);
+  }
+  const inspect = (expr: ts.Expression): void => {
+    const node = unwrapExpression(expr);
+    if (ts.isConditionalExpression(node)) {
+      inspect(node.whenTrue);
+      inspect(node.whenFalse);
+      return;
+    }
+    const isBody =
+      (ts.isObjectLiteralExpression(node) && node.properties.length > 0) ||
+      ts.isArrayLiteralExpression(node) ||
+      ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
+      ts.isTemplateExpression(node) || ts.isNumericLiteral(node) ||
+      node.kind === ts.SyntaxKind.TrueKeyword ||
+      node.kind === ts.SyntaxKind.FalseKeyword ||
+      node.kind === ts.SyntaxKind.NullKeyword;
+    if (isBody) {
+      out.push(diag(sf, node, "EC115", "error",
+        "route() status 204 (No Content) handler returns a body value: a 204 response has no body to send, so the generated Worker rejects this result with a 500.",
+        "Return undefined (or {}) on success and fail(...) on failure for a 204 route, or declare a body-carrying status (200/201/202)."));
+    }
+  };
+  for (const expr of returns) inspect(expr);
 }
 
 /** Inline `s.obj({})` (or `ec.s.obj({})`): the only 204 output shape. */
@@ -2226,8 +2305,9 @@ function checkEdgecapRoute(
     }
   }
   const statusNode = props.get("status");
+  const declaredStatus = literalNumber(statusNode);
   if (statusNode !== undefined) {
-    const status = literalNumber(statusNode);
+    const status = declaredStatus;
     if (status === undefined) {
       if (safeMode) out.push(diag(sf, statusNode, "EC110", "error",
         "route() status is not a static numeric literal: the success status is UNPROVEN.",
@@ -2273,6 +2353,13 @@ function checkEdgecapRoute(
     out.push(diag(sf, ctx.handler ?? node, "EC110", "error",
       "route() handler must be an inline function or a named exported handler whose body is supplied and resolvable (identifier, imported named/default, or namespace member from a supplied file) in safe mode; an unsupplied, unresolvable, mutated, or computed handler reference cannot be visited with route context, so raw capability use in its declaration is UNPROVEN.",
       "Inline the handler (handler: async (ctx) => { ... }) or export it by name from a supplied file (export async function listProducts(ctx) { ... }) and reference it directly; include every transitive file in checkSourceFiles({ files })."));
+  }
+  if (declaredStatus === 204 && (inlineHandler || ctx.resolvedHandler)) {
+    check204HandlerReturns(
+      ctx.resolvedHandler?.mod.sf ?? sf,
+      ctx.resolvedHandler?.fn ?? inlineHandler!,
+      out,
+    );
   }
   // Governed repository/deps capability bindings for this handler body
   // (verified factory/deps declarations anchored in the handler module).
@@ -2947,6 +3034,14 @@ function lexicallyBound(node: ts.Node, name: string, includeImports = true): boo
         if (bindingNames(param.name).includes(name)) return true;
       }
     }
+    if ((ts.isFunctionExpression(cursor) || ts.isClassExpression(cursor)) &&
+        cursor.name?.text === name) return true;
+    if ((ts.isForStatement(cursor) || ts.isForOfStatement(cursor) ||
+         ts.isForInStatement(cursor)) &&
+        cursor.initializer !== undefined &&
+        ts.isVariableDeclarationList(cursor.initializer) &&
+        cursor.initializer.declarations.some((decl) =>
+          bindingNames(decl.name).includes(name))) return true;
     if (ts.isCatchClause(cursor) && cursor.variableDeclaration &&
         bindingNames(cursor.variableDeclaration.name).includes(name)) return true;
     if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor)) {

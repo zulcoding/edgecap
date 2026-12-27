@@ -792,14 +792,19 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
     return __edgecap_worker_problem(404, "not_found");
   }
 
+  // One matched-path method set for every Allow this dispatch emits
+  // (OPTIONS, dispatch 405, handler-decided 405): overlapping routes
+  // all count — a static /items/new and a param /items/:id both match
+  // the concrete path, so both methods belong in Allow.
   const allow = [...new Set(pathMatches.map((m) => m.route.method))];
   if (allow.includes("GET") && !allow.includes("HEAD")) allow.push("HEAD");
   allow.push("OPTIONS");
+  const allowHeader = allow.sort().join(", ");
   if (method === "OPTIONS") {
     return new Response(null, {
       status: 204,
       headers: __edgecap_worker_securityHeaders(new Headers({
-        allow: allow.sort().join(", "), "cache-control": "no-store",
+        allow: allowHeader, "cache-control": "no-store",
       })),
     });
   }
@@ -808,12 +813,12 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
   const match = pathMatches.find((m) => m.route.method === method) ??
     (method === "HEAD" ? pathMatches.find((m) => m.route.method === "GET") : undefined);
   if (!match) {
-    return __edgecap_worker_problem(405, "method_not_allowed", { allow: allow.sort().join(", ") }, undefined, undefined, __edgecap_worker_APP_ERROR_SHAPE);
+    return __edgecap_worker_problem(405, "method_not_allowed", { allow: allowHeader }, undefined, undefined, __edgecap_worker_APP_ERROR_SHAPE);
   }
   const route = match.route;
   try {
     return await __edgecap_worker_dispatchMatched(
-      request, env, exec, url, method, segments, route, match.params);
+      request, env, exec, url, method, segments, route, match.params, allowHeader);
   } catch (error) {
     // Every matched-route failure uses the route envelope, including
     // handler throws: internals never leak in either shape.
@@ -828,7 +833,7 @@ async function __edgecap_worker_dispatchMatched(
   request: Request, env: __edgecap_worker_Env,
   exec: __edgecap_worker_ExecCtx | undefined, url: URL, method: string,
   segments: string[], route: __edgecap_worker_Route,
-  params: Record<string, string>,
+  params: Record<string, string>, allowHeader: string,
 ): Promise<Response> {
   // Auth and CSRF run before the body is touched: an unauthenticated
   // oversized body is rejected without a single byte being read.
@@ -926,26 +931,10 @@ async function __edgecap_worker_dispatchMatched(
       return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
     }
     const detail = result.body["detail"];
-    // A handler-decided 405 still owes an Allow header (RFC 9110)
-    // naming every sibling method on the same path shape, not just
-    // this route: /items/:id and /items/:name are the same resource.
-    const extra = status === 405
-      ? { allow: (() => {
-          const methods = new Set<string>();
-          for (const sibling of __edgecap_worker_ROUTES) {
-            const sameShape = sibling.segments.length === route.segments.length &&
-              sibling.segments.every((segment, i) => {
-                const other = route.segments[i] as string;
-                return segment.startsWith(":") === other.startsWith(":") &&
-                  (segment.startsWith(":") || segment === other);
-              });
-            if (sameShape) methods.add(sibling.method);
-          }
-          if (methods.has("GET")) methods.add("HEAD");
-          methods.add("OPTIONS");
-          return [...methods].sort().join(", ");
-        })() }
-      : undefined;
+    // A handler-decided 405 still owes an Allow header (RFC 9110):
+    // reuse the matched-path method set from dispatch, so overlapping
+    // static/param routes (/items/new beside /items/:id) all count.
+    const extra = status === 405 ? { allow: allowHeader } : undefined;
     return __edgecap_worker_problem(status, code, extra,
       typeof detail === "string" && detail.length <= 256 ? detail : undefined,
       undefined, route.errorShape);

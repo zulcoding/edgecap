@@ -167,12 +167,20 @@ export interface RouteConfig<
   readonly csrf?: CsrfPolicy;
   readonly handler: (
     ctx: RouteContext<Auth, Input>,
-  ) =>
-    | Infer<Output>
-    | ([Status] extends [204] ? undefined : never)
-    | FailResult
-    | Promise<Infer<Output> | ([Status] extends [204] ? undefined : never) | FailResult>;
+  ) => HandlerResult<Output, Status> | Promise<HandlerResult<Output, Status>>;
 }
+
+/**
+ * What a handler may return. A 204 route has no body to describe, so
+ * its result is narrowed to empty/`undefined` (plus `fail(...)`)
+ * explicitly: a body object like `{ ok: true }` — which the generated
+ * Worker rejects with a 500 — must not typecheck against the 204
+ * output schema, whatever shape inference produces.
+ */
+export type HandlerResult<Output extends AnySchema, Status extends SuccessStatus> =
+  [Status] extends [204]
+    ? Record<string, never> | undefined | FailResult
+    : Infer<Output> | FailResult;
 
 export interface RouteDescriptor<
   Method extends HttpMethod = HttpMethod,

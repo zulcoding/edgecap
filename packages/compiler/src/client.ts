@@ -9,8 +9,10 @@
  * envelope when the app/route declares `errorShape: "error"` —
  * thrown as `EdgecapProblemError` carrying the structured
  * validation diagnostics for AI repair loops. Declared success
- * statuses are honored: 201/202 resolve the typed body, 204
- * resolves `undefined` with no body read as JSON.
+ * statuses are honored and validated: 201/202 resolve the typed
+ * body, 204 resolves `undefined` with no body read as JSON, and a
+ * 2xx that is not the declared status throws `unexpected_status`
+ * instead of resolving wrong-typed data.
  *
  * Deterministic: routes sorted like the worker emitter, shape keys
  * sorted, method-name collisions suffixed in sorted order; shuffled
@@ -133,6 +135,7 @@ export interface ClientOptions {
 
 interface CallSpec {
   method: string;
+  expectedStatus: number;
   pathTemplate: string;
   params: Record<string, unknown>;
   query: Record<string, unknown>;
@@ -204,6 +207,13 @@ async function call<T>(options: ClientOptions, spec: CallSpec): Promise<T> {
   }
   const doFetch = options.fetch ?? fetch;
   const response = await doFetch(url, init);
+  // The declared success status is part of the typed contract: a 2xx
+  // that is not the declared status (old server answering 200 {ok:true}
+  // for a 204 route, or 204 for a 200 body route) must never resolve
+  // as wrong-typed data. Error statuses keep the envelope parsing below.
+  if (response.ok && response.status !== spec.expectedStatus) {
+    throw new EdgecapProblemError(response.status, "unexpected_status");
+  }
   // 204 No Content: resolve undefined without reading a body as JSON
   // (a stray body on a 204 is a server bug, never typed data).
   if (response.status === 204) return undefined as T;
@@ -278,6 +288,7 @@ export function emitClient(manifest: Manifest): ClientResult {
       : schemaToTs(route.output);
     const spec = [
       `method: ${q(route.method)}`,
+      `expectedStatus: ${route.status ?? 200}`,
       `pathTemplate: ${q(route.path)}`,
       `params: raw.params ?? {}`,
       `query: raw.query ?? {}`,

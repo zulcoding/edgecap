@@ -81,10 +81,18 @@ type OptionalKeys<Sh extends Shape> = {
 
 type Flatten<T> = { [K in keyof T]: T[K] };
 
-export type InferShape<Sh extends Shape> = Flatten<
-  { [K in RequiredKeys<Sh>]: Infer<Sh[K]> } &
-  { [K in OptionalKeys<Sh>]?: Exclude<Infer<Sh[K]>, undefined> }
->;
+/**
+ * Empty shape infers `Record<string, never>`, not `{}`: `{}` accepts
+ * `{ ok: true }` structurally, so an `s.obj({})` output/input would
+ * typecheck a body the validators/client (also `Record<string,
+ * never>`) reject. Non-empty shapes flatten required/optional keys.
+ */
+export type InferShape<Sh extends Shape> = [keyof Sh] extends [never]
+  ? Record<string, never>
+  : Flatten<
+      { [K in RequiredKeys<Sh>]: Infer<Sh[K]> } &
+      { [K in OptionalKeys<Sh>]?: Exclude<Infer<Sh[K]>, undefined> }
+    >;
 
 /** Identity registry of descriptors actually created by `s.*`. */
 const createdSchemas = new WeakSet<object>();
