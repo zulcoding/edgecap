@@ -17,8 +17,11 @@ import { checkSourceFiles, RULES } from "../packages/checker/src/index.js";
 import { checkApp } from "../packages/cli/src/index.js";
 import {
   emitClient,
+  emitValidators,
   emitWorker,
+  EmitError,
   extractManifest,
+  ValidatorsError,
   type Manifest,
   type ManifestRoute,
   type ManifestSchema,
@@ -71,7 +74,10 @@ export function createItem(ctx) {
 }
 export function deleteItem(ctx) {
   if (ctx.input.params.id === "body") return { ok: true };
-  if (ctx.input.params.id === "empty") return {};
+  if (ctx.input.params.id === "empty") {
+    const empty = {};
+    return { ...empty };
+  }
   if (ctx.input.params.id === "missing") {
     return { kind: "problem", status: 404, body: { code: "item_not_found" } };
   }
@@ -370,6 +376,25 @@ describe("extractor: expressiveness fields + back-compat manifest bytes", () => 
     ).toThrow(/errorShape/);
   });
 });
+
+it.each([null, undefined, [], "", 0, new Date(0), { ok: { kind: "bool" } }].map((shape) => [shape]))(
+  "all emitters diagnose malformed or nonempty 204 output shape %j",
+  (shape) => {
+    const manifest: Manifest = { version: 1, routes: [mroute({
+      method: "DELETE", path: "/x", status: 204,
+      handler: { file: "src/h.ts", name: "h" },
+      output: { kind: "obj", shape } as ManifestSchema,
+    })] };
+    for (const [emit, ErrorType] of [[emitWorker, EmitError],
+      [emitValidators, ValidatorsError], [emitClient, ValidatorsError]] as const) {
+      const attempt = () => emit(manifest);
+      expect(attempt).toThrow(ErrorType);
+      expect(attempt).toThrow(expect.objectContaining({
+        issues: expect.arrayContaining(["DELETE /x: status 204 requires output s.obj({}) (no body)"]),
+      }));
+    }
+  },
+);
 
 describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () => {
   it("201/202/204/default-200 success; 204 has no body and enforces empty result", async () => {
@@ -821,20 +846,118 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
         export const config = { routes: [r] } as const;`,
       "src/handlers.ts": "export function handler() { return undefined; }",
     };
+    const extracted = extractManifest({ entry, files });
+    expect(extracted.ok).toBe(valid);
     if (valid) {
-      const extracted = extractManifest({ entry, files });
-      expect(extracted.ok).toBe(true);
       expect(extracted.manifest!.routes[0]).toMatchObject({ status: 204, output: obj({}) });
+    } else {
+      expect(extracted.manifest).toBeUndefined();
+      expect(extracted.diagnostics).toEqual([expect.objectContaining({ code: "EC009", message: expect.stringMatching(/ambiguous/) })]);
     }
     const checked = checkApp({ dir: ".", entry, files });
-    expect(checked.diagnostics.map((d) => d.code).sort()).toEqual(valid ? [] : ["EC110", "EC115"]);
+    expect(checked.diagnostics.map((d) => d.code).sort()).toEqual(valid ? [] : ["EC009", "EC110", "EC115"]);
     expect(checked.ok).toBe(valid);
   });
 
   it.each([
+    ["disjoint stars (wanted binding first)", `export * from "./strict.js"; export * from "./other.js";`, false],
+    ["disjoint stars (wanted binding last)", `export * from "./other.js"; export * from "./strict.js";`, false],
+    ["explicit override", `export { config } from "./strict.js"; export * from "./strict.js"; export * from "./relaxed.js";`, false],
+    ["type-only star", `export * from "./strict.js"; export type * from "./relaxed.js";`, false],
+    ["namespace re-export is not a star", `export * from "./strict.js"; export * as other from "./relaxed.js";`, false],
+    ["cycle with a disjoint binding", `export * from "./strict.js"; export * from "./cycle.js";`, false],
+    ["two competing policies", `export * from "./strict.js"; export * from "./relaxed.js";`, true],
+    ["two competing policies (reversed)", `export * from "./relaxed.js"; export * from "./strict.js";`, true],
+    ["nested ambiguity", `export * from "./conflict.js"; export * from "./strict.js";`, true],
+  ] as const)("checker and public extractor agree on %s", (_label, barrel, ambiguous) => {
+    const entry = "src/app.ts";
+    const files = {
+      [entry]: `import { defineApp } from "@edgecap/contract";
+        import * as barrel from "./barrel.js";
+        export default defineApp((barrel)["config"]);`,
+      "src/barrel.ts": barrel,
+      "src/strict.ts": `import { r } from "./route.js";
+        export const config = { routes: [r], csrf: "strict", errorShape: "problem" };`,
+      "src/relaxed.ts": `import { r } from "./route.js";
+        export const config = { routes: [r], csrf: "same-origin-or-absent", errorShape: "error" };`,
+      "src/cycle.ts": `export * from "./barrel.js"; export * from "./other.js";`,
+      "src/other.ts": `export const other = 1; export default { routes: [] };`,
+      "src/conflict.ts": `export * from "./strict.js"; export * from "./relaxed.js";`,
+      "src/route.ts": routeSrc("status: 204,", "s.obj({})", "handler")
+        .replace("export const app = defineApp({ routes: [", "export function handler() {}\nexport const r =")
+        .replace("] });", ";"),
+    };
+    const extracted = extractManifest({ entry, files });
+    expect(extracted.ok).toBe(!ambiguous);
+    const checked = checkApp({ dir: ".", entry, files });
+    expect(checked.ok).toBe(!ambiguous);
+    if (ambiguous) {
+      expect(extracted.manifest).toBeUndefined();
+      expect(extracted.diagnostics).toEqual([expect.objectContaining({
+        code: "EC009", file: entry, line: 3, message: expect.stringMatching(/config.*ambiguous/),
+      })]);
+      expect(checked.diagnostics.map((d) => d.code).sort()).toEqual(["EC009", "EC110"]);
+    } else {
+      expect(checked.diagnostics).toEqual([]);
+      expect(extracted.manifest).not.toHaveProperty("errorShape");
+      expect(extracted.manifest!.routes[0]).not.toHaveProperty("csrf");
+      expect(extracted.manifest!.routes[0]?.status).toBe(204);
+    }
+  });
+
+  it.each([
+    ["disjoint handler barrel", `export const other = 1;`, true],
+    ["ambiguous handler barrel with non-function export", `export const handler = 1;`, false],
+  ] as const)("resolves %s before filtering for functions", (_label, second, valid) => {
+    const entry = "src/app.ts";
+    const files = {
+      [entry]: routeSrc("status: 204,", "s.obj({})", `(barrel)["handler"]`).replace(
+        "export const app =", `import * as barrel from "./barrel.js";\nexport default`),
+      "src/barrel.ts": `export * from "./handlers.js"; export * from "./other.js";`,
+      "src/handlers.ts": `export function handler() { return undefined; }`,
+      "src/other.ts": second,
+    };
+    const extracted = extractManifest({ entry, files });
+    const checked = checkSourceFiles({ files: Object.entries(files).map(([path, source]) => ({ path, source })) });
+    expect(extracted.ok).toBe(valid);
+    expect(checked.ok).toBe(valid);
+    if (valid) {
+      expect(extracted.manifest!.routes[0]?.handler).toEqual({ file: "src/barrel.ts", name: "handler" });
+      expect(checked.diagnostics).toEqual([]);
+    } else {
+      expect(extracted.manifest).toBeUndefined();
+      expect(extracted.diagnostics).toEqual([expect.objectContaining({ code: "EC009", message: expect.stringMatching(/handler.*ambiguous/) })]);
+      expect(checked.diagnostics.map((d) => d.code)).toEqual(["EC110"]);
+    }
+  });
+
+  it("does not forward default from a star export", () => {
+    const entry = "src/app.ts";
+    const files = {
+      [entry]: `import { defineApp } from "@edgecap/contract";
+        import config from "./barrel.js";
+        export default defineApp(config);`,
+      "src/barrel.ts": `export * from "./config.js";`,
+      "src/config.ts": `export default { routes: [] };`,
+    };
+    const extracted = extractManifest({ entry, files });
+    expect(extracted.diagnostics).toEqual([expect.objectContaining({
+      code: "EC009", message: '"default" is not exported by src/barrel.ts',
+    })]);
+    expect(extracted.manifest).toBeUndefined();
+  });
+
+  it.each([
     ["handler-local binding", "let empty = 0; empty += 1;", true],
+    ["shared case-block binding", "switch (0) { case 0: let empty = 0; case 1: empty += 1; }", true],
+    ["var binding hoisted from a sibling block", "{ var { empty } = { empty: 0 }; } { (empty)++; }", true],
+    ["var binding hoisted from a loop", "for (var empty of []) {} (empty) = 1;", true],
+    ["switch discriminant outside case scope", "switch ((empty = 0)) { case 0: let empty = 1; }", false],
+    ["let in a sibling block", "{ let empty = 0; } (empty)++;", false],
+    ["var in a nested function", "function other() { var empty = 0; } (empty)++;", false],
     ["outer binding", "[empty] = [];", false],
     ["outer binding in a computed method name", "const obj = { [(empty = 0, 'method')](empty) {} };", false],
+    ["outer binding in a default parameter despite a body var", "function other(arg = (empty = 0)) { var empty = 1; }", false],
   ] as const)("checks a 204 schema with an assignment to the %s", (_label, assignment, valid) => {
     const entry = "src/app.ts";
     const source = routeSrc("status: 204,", "empty", "handler").replace(
@@ -844,6 +967,37 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
     const checked = checkApp({ dir: ".", entry, files: { [entry]: source } });
     expect(checked.diagnostics.map((d) => d.code)).toEqual(valid ? [] : ["EC115"]);
     expect(checked.ok).toBe(valid);
+  });
+
+  it.each([
+    ["() => ({ ...{} })", true],
+    ["() => { const empty = {}; return { ...empty }; }", true],
+    ["() => ({ ...{ ...({} as const) }, ...null, ...'' })", true],
+    ["() => ({ ...{ ok: true } })", false],
+    ["() => ({ ...{}, ok: true })", false],
+    ["() => ({ ...[1] })", false],
+    ["() => ({ ...'x' })", false],
+  ] as const)("checks 204 handler body keys in %s", (handler, valid) => {
+    const result = check(routeSrc("status: 204,", "s.obj({})", `(${handler})`));
+    expect(result.diagnostics.map((d) => d.code)).toEqual(valid ? [] : ["EC115"]);
+  });
+
+  it("checks wrapped route, defineApp and schema callees in the same static subset", () => {
+    const entry = "src/app.ts";
+    const source = `import * as ec from "@edgecap/contract";
+      export const handler = (() => ({ ...{} }));
+      export default ((ec)["defineApp"])({ routes: [((ec).route)({
+        method: "POST", path: "/items", auth: "public", cache: "none",
+        budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+        output: (((ec)["s"])["obj"])({}), status: 204, handler: (handler),
+      })] });`;
+    const files = { [entry]: source };
+    expect(checkApp({ dir: ".", entry, files }).diagnostics).toEqual([]);
+    const extracted = extractManifest({ entry, files });
+    expect(extracted.diagnostics).toEqual([]);
+    expect(extracted.manifest!.routes[0]).toMatchObject({ status: 204, output: obj({}), handler: { name: "handler" } });
+    expect(check(source.replace("status: 204", "status: 301")).diagnostics.map((d) => d.code)).toEqual(["EC115"]);
+    expect(check(source.replace("routes: [", 'csrf: "invalid", routes: [')).diagnostics.map((d) => d.code)).toEqual(["EC115"]);
   });
 
   it("app-level relaxed csrf warns; invalid values and 204 body are EC115", () => {
@@ -976,6 +1130,26 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
       import { fail } from "@edgecap/contract";
       export const handler = () => fail(415, "has space" as const);
     `)).toContain("EC115");
+  });
+
+  it.each([
+    [`return (fail)(415, "bad code");`, false],
+    [`return ((ec)[("fail")])(415, "bad code");`, false],
+    [`return (fail as typeof fail)(415, "bad code");`, false],
+    [`return (fail)(-415, "good-code");`, false],
+    [`return (fail)(415, "good-code");`, true],
+    [`switch (0) { case 0: const fail = () => undefined; return (fail)(415, "bad code"); }`, true],
+    [`{ var fail = () => undefined; } return (fail)(415, "bad code");`, true],
+  ] as const)("checks fail call identity through wrappers and local scopes: %s", (body, valid) => {
+    const entry = "src/app.ts";
+    const source = routeSrc("status: 204,", "s.obj({})", "handler").replace("export const app =", `
+      import { fail } from "@edgecap/contract";
+      import * as ec from "@edgecap/contract";
+      export function handler() { ${body} }
+      export default`);
+    const result = checkApp({ dir: ".", entry, files: { [entry]: source } });
+    expect(result.diagnostics.map((d) => d.code)).toEqual(valid ? [] : ["EC115"]);
+    expect(result.ok).toBe(valid);
   });
 
   it("defineApp imported const config resolves across supplied files", () => {

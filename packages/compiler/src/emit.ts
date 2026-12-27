@@ -97,11 +97,7 @@ interface NormalizedRoute {
   status: number;
   errorShape: string;
   csrf: string;
-  queryKeys: string[];
-  hasParams: boolean;
-  hasQuery: boolean;
-  hasBody: boolean;
-  hasFile: boolean;
+  input: ManifestRoute["input"];
   handlerFile: string;
   handlerName: string;
   alias: string;
@@ -120,7 +116,11 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
   const seen = new Set<string>();
   const shapes = new Map<string, string>();
   for (const route of manifest.routes) {
-    const label = `${route?.method} ${route?.path}`;
+    if (typeof route !== "object" || route === null || Array.isArray(route)) {
+      issues.push("manifest route must be an object");
+      continue;
+    }
+    const label = `${route.method} ${route.path}`;
     if (!METHODS.has(route.method)) issues.push(`${label}: unknown method`);
     if (typeof route.path !== "string" || !route.path.startsWith("/") || route.path.includes("\\")) {
       issues.push(`${label}: path must be an absolute posix path`);
@@ -159,7 +159,7 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
       if (auth !== "public" || (route.method !== "GET" && route.method !== "HEAD")) {
         issues.push(`${label}: cache policy object only allowed on public GET/HEAD (EC101)`);
       }
-      const cache = route.cache as { browser?: unknown; swr?: unknown; edgeApi?: unknown };
+      const cache = (route.cache ?? {}) as { browser?: unknown; swr?: unknown; edgeApi?: unknown };
       if (!Number.isInteger(cache.browser) || (cache.browser as number) < 0 || (cache.browser as number) > 31536000) {
         issues.push(`${label}: cache.browser must be a non-negative integer`);
       }
@@ -197,11 +197,6 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
     if (status !== 200 && status !== 201 && status !== 202 && status !== 204) {
       issues.push(`${label}: status must be one of 200, 201, 202, 204, got ${JSON.stringify(route.status)}`);
     }
-    if (status === 204 &&
-        (route.output?.kind !== "obj" || route.output.shape === undefined ||
-         Object.keys(route.output.shape).length !== 0)) {
-      issues.push(`${label}: status 204 requires output s.obj({}) (no body)`);
-    }
     const errorShape = route.errorShape !== undefined ? route.errorShape
       : manifest.errorShape !== undefined ? manifest.errorShape : "problem";
     if (errorShape !== "problem" && errorShape !== "error") {
@@ -211,7 +206,6 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
     if (csrf !== "strict" && csrf !== "same-origin-or-absent") {
       issues.push(`${label}: csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(route.csrf)}`);
     }
-    const queryShape = route.input?.query?.shape;
     routes.push({
       method: route.method,
       path: route.path,
@@ -223,11 +217,7 @@ function validateManifest(manifest: Manifest): { routes: NormalizedRoute[]; issu
       status,
       errorShape,
       csrf,
-      queryKeys: queryShape ? Object.keys(queryShape).sort() : [],
-      hasParams: route.input?.params !== undefined,
-      hasQuery: route.input?.query !== undefined,
-      hasBody: route.input?.body !== undefined,
-      hasFile: schemaHasFile(route.input?.body),
+      input: route.input,
       handlerFile: handler.file,
       handlerName: handler.name ?? "",
       alias: "",
@@ -270,6 +260,18 @@ export function emitWorker(manifest: Manifest, options: EmitOptions = {}): EmitR
   issues.push(...manifestIssues);
   if (issues.length > 0) throw new EmitError(issues);
 
+  // Validate schemas (including the 204 output rule) before walking
+  // them for route-table metadata, using the same guard as the client.
+  let validators: ReturnType<typeof emitValidators>;
+  let client: ReturnType<typeof emitClient>;
+  try {
+    validators = emitValidators(manifest);
+    client = emitClient(manifest);
+  } catch (error) {
+    if (error instanceof ValidatorsError) throw new EmitError([...error.issues]);
+    throw error;
+  }
+
   const imports = new Map<string, { file: string; name: string; alias: string }>();
   for (const route of routes) {
     imports.set(route.alias, { file: route.handlerFile, name: route.handlerName, alias: route.alias });
@@ -282,6 +284,7 @@ export function emitWorker(manifest: Manifest, options: EmitOptions = {}): EmitR
         : `import { ${entry.name} as ${entry.alias} } from ${JSON.stringify(handlerImportPath(entry.file))};`);
 
   const routeLines = routes.map((route) => {
+    const queryShape = route.input?.query?.shape;
     const entry = {
       key: `${route.method} ${route.path}`,
       method: route.method,
@@ -294,11 +297,11 @@ export function emitWorker(manifest: Manifest, options: EmitOptions = {}): EmitR
       status: route.status,
       errorShape: route.errorShape,
       csrf: route.csrf,
-      queryKeys: route.queryKeys,
-      hasParams: route.hasParams,
-      hasQuery: route.hasQuery,
-      hasBody: route.hasBody,
-      hasFile: route.hasFile,
+      queryKeys: queryShape ? Object.keys(queryShape).sort() : [],
+      hasParams: route.input?.params !== undefined,
+      hasQuery: route.input?.query !== undefined,
+      hasBody: route.input?.body !== undefined,
+      hasFile: schemaHasFile(route.input?.body),
     };
     // Route comment carries only validated method/path; handler
     // file/name are untrusted manifest text and never enter comments.
@@ -325,15 +328,6 @@ export function emitWorker(manifest: Manifest, options: EmitOptions = {}): EmitR
     fill(beforeImports) + importLines.join("\n") +
     fill(beforeRoutes) + routeLines.join("\n") +
     fill(afterRoutes);
-  let validators: ReturnType<typeof emitValidators>;
-  let client: ReturnType<typeof emitClient>;
-  try {
-    validators = emitValidators(manifest);
-    client = emitClient(manifest);
-  } catch (error) {
-    if (error instanceof ValidatorsError) throw new EmitError([...error.issues]);
-    throw error;
-  }
   return {
     code,
     sha256: createHash("sha256").update(code).digest("hex"),

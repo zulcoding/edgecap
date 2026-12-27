@@ -61,6 +61,13 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** An empty object schema is the only output allowed on a 204 route. */
+function isEmptyObjectSchema(schema: unknown): boolean {
+  if (!isRecord(schema) || schema.kind !== "obj" || !isRecord(schema.shape)) return false;
+  const proto = Object.getPrototypeOf(schema.shape);
+  return (proto === Object.prototype || proto === null) && Reflect.ownKeys(schema.shape).length === 0;
+}
+
 function boundIssues(
   label: string, schema: ManifestSchema, integer: boolean, nonNegative: boolean,
   issues: string[],
@@ -150,7 +157,7 @@ export function schemaIssues(
     }
     case "opt":
       if (schema.inner === undefined) issues.push(`${label}: s.opt requires inner`);
-      else if (schema.inner.kind === "opt") issues.push(`${label}: s.opt cannot wrap s.opt`);
+      else if (schema.inner?.kind === "opt") issues.push(`${label}: s.opt cannot wrap s.opt`);
       else issues.push(...schemaIssues(schema.inner, label, mode, depth + 1));
       break;
     case "file": {
@@ -188,6 +195,10 @@ export function manifestSchemaIssues(manifest: Manifest): string[] {
   }
   const seen = new Set<string>();
   for (const route of manifest.routes) {
+    if (!isRecord(route)) {
+      issues.push("manifest route must be an object");
+      continue;
+    }
     const key = `${route.method} ${route.path}`;
     if (seen.has(key)) issues.push(`${key}: duplicate route`);
     seen.add(key);
@@ -198,9 +209,7 @@ export function manifestSchemaIssues(manifest: Manifest): string[] {
         route.status !== 202 && route.status !== 204) {
       issues.push(`${key}: status must be one of 200, 201, 202, 204, got ${JSON.stringify(route.status)}`);
     }
-    if (route.status === 204 &&
-        (route.output?.kind !== "obj" || route.output.shape === undefined ||
-         Object.keys(route.output.shape).length !== 0)) {
+    if (route.status === 204 && !isEmptyObjectSchema(route.output)) {
       issues.push(`${key}: status 204 requires output s.obj({}) (no body)`);
     }
     if (route.errorShape !== undefined && route.errorShape !== "problem" &&
@@ -214,7 +223,7 @@ export function manifestSchemaIssues(manifest: Manifest): string[] {
     for (const section of ["params", "query"] as const) {
       const schema = route.input?.[section];
       if (schema !== undefined) {
-        if (schema.kind !== "obj") issues.push(`${key} input.${section} must be s.obj`);
+        if (schema?.kind !== "obj") issues.push(`${key} input.${section} must be s.obj`);
         issues.push(...schemaIssues(schema, `${key} ${section}`, "string"));
       }
     }

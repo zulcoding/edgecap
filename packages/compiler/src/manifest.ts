@@ -197,8 +197,35 @@ interface LocalDecl {
 type ExportEntry =
   | { kind: "local"; localName: string }
   | { kind: "reexport"; file: string; exportName: string }
-  | { kind: "star"; file: string }
-  | { kind: "expr"; expr: ts.Expression };
+  | { kind: "expr"; expr: ts.Expression }
+  | { kind: "opaque" };
+
+// Resolve ESM binding identity before asking whether the value is static.
+// null = unproven; undefined = absent (including a cyclic star path).
+const AMBIGUOUS_EXPORT = Symbol("edgecap.ambiguousExport");
+type ExportBinding = { file: string; entry: Exclude<ExportEntry, { kind: "reexport" }> }
+  | typeof AMBIGUOUS_EXPORT | null | undefined;
+
+function unwrapExpression(node: ts.Expression): ts.Expression {
+  while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
+      ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node) ||
+      ts.isNonNullExpression(node)) node = node.expression;
+  return node;
+}
+
+function staticMember(node: ts.Expression): { receiver: ts.Expression; name: string } | undefined {
+  const expr = unwrapExpression(node);
+  if (ts.isPropertyAccessExpression(expr)) {
+    return { receiver: unwrapExpression(expr.expression), name: expr.name.text };
+  }
+  if (ts.isElementAccessExpression(expr)) {
+    const name = unwrapExpression(expr.argumentExpression);
+    if (ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+      return { receiver: unwrapExpression(expr.expression), name: name.text };
+    }
+  }
+  return undefined;
+}
 
 interface ModuleInfo {
   file: string;
@@ -207,6 +234,8 @@ interface ModuleInfo {
   locals: Map<string, LocalDecl>;
   functions: Map<string, ts.FunctionDeclaration>;
   exports: Map<string, ExportEntry>;
+  ambiguousExports: Set<string>;
+  starExports: (string | null)[];
 }
 
 class Extractor {
@@ -258,6 +287,11 @@ class Extractor {
     const mod: ModuleInfo = {
       file, source,
       imports: new Map(), locals: new Map(), functions: new Map(), exports: new Map(),
+      ambiguousExports: new Set(), starExports: [],
+    };
+    const addExport = (name: string, entry: ExportEntry): void => {
+      if (mod.exports.has(name)) mod.ambiguousExports.add(name);
+      else mod.exports.set(name, entry);
     };
     const hasExport = (node: ts.Node): boolean =>
       ts.canHaveModifiers(node) &&
@@ -270,7 +304,7 @@ class Extractor {
       if (ts.isImportDeclaration(stmt)) {
         const specifier = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
         const clause = stmt.importClause;
-        if (!clause) continue;
+        if (!clause || clause.isTypeOnly) continue;
         const bind = (local: string, binding: ImportBinding): void => {
           mod.imports.set(local, binding);
         };
@@ -303,7 +337,7 @@ class Extractor {
           }
         } else if (named && ts.isNamedImports(named)) {
           for (const element of named.elements) {
-            bind(element.name.text, bindingFor((element.propertyName ?? element.name).text));
+            if (!element.isTypeOnly) bind(element.name.text, bindingFor((element.propertyName ?? element.name).text));
           }
         }
       } else if (ts.isVariableStatement(stmt)) {
@@ -312,18 +346,28 @@ class Extractor {
           if (ts.isIdentifier(decl.name)) {
             mod.locals.set(decl.name.text, { initializer: decl.initializer, isConst, node: decl });
             if (hasExport(stmt)) {
-              mod.exports.set(isDefault(stmt) ? "default" : decl.name.text,
-                { kind: "local", localName: decl.name.text });
+              addExport(decl.name.text, { kind: "local", localName: decl.name.text });
             }
+          } else if (hasExport(stmt)) {
+            const addNames = (name: ts.BindingName): void => {
+              if (ts.isIdentifier(name)) addExport(name.text, { kind: "opaque" });
+              else for (const el of name.elements) if (ts.isBindingElement(el)) addNames(el.name);
+            };
+            addNames(decl.name);
           }
         }
-      } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-        mod.functions.set(stmt.name.text, stmt);
+      } else if (ts.isFunctionDeclaration(stmt) && stmt.body) {
+        if (stmt.name) mod.functions.set(stmt.name.text, stmt);
         if (hasExport(stmt)) {
-          mod.exports.set(isDefault(stmt) ? "default" : stmt.name.text,
+          if (stmt.name) addExport(isDefault(stmt) ? "default" : stmt.name.text,
             { kind: "local", localName: stmt.name.text });
+          else if (isDefault(stmt)) addExport("default", { kind: "opaque" });
         }
-      } else if (ts.isExportDeclaration(stmt)) {
+      } else if ((ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt) ||
+                  ts.isModuleDeclaration(stmt)) && hasExport(stmt)) {
+        if (isDefault(stmt)) addExport("default", { kind: "opaque" });
+        else if (stmt.name) addExport(stmt.name.text, { kind: "opaque" });
+      } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly) {
         const specifier = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
           ? stmt.moduleSpecifier.text
           : undefined;
@@ -332,21 +376,20 @@ class Extractor {
           : null;
         if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
           for (const element of stmt.exportClause.elements) {
+            if (element.isTypeOnly) continue;
             const exported = element.name.text;
             const original = (element.propertyName ?? element.name).text;
-            if (specifier !== undefined) {
-              if (target !== null) {
-                mod.exports.set(exported, { kind: "reexport", file: target, exportName: original });
-              }
-            } else {
-              mod.exports.set(exported, { kind: "local", localName: original });
-            }
+            addExport(exported, specifier === undefined ? { kind: "local", localName: original }
+              : target === null ? { kind: "opaque" }
+              : { kind: "reexport", file: target, exportName: original });
           }
-        } else if (specifier !== undefined && target !== null) {
-          mod.exports.set("*", { kind: "star", file: target });
+        } else if (stmt.exportClause && ts.isNamespaceExport(stmt.exportClause)) {
+          addExport(stmt.exportClause.name.text, { kind: "opaque" });
+        } else if (!stmt.exportClause && specifier !== undefined) {
+          mod.starExports.push(target);
         }
       } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-        mod.exports.set("default", { kind: "expr", expr: stmt.expression });
+        addExport("default", { kind: "expr", expr: stmt.expression });
       }
     }
     return mod;
@@ -375,45 +418,66 @@ class Extractor {
     return mod;
   }
 
-  /**
-   * Resolve an exported name to its declaration expression, following
-   * re-export/star chains. Returns the declaring file + initializer, or
-   * a function declaration marker via `fn`.
-   */
+  private findExport(file: string, name: string, seen = new Set<string>()): ExportBinding {
+    const key = `${file}#${name}`;
+    if (seen.has(key)) return undefined;
+    const mod = this.module(file);
+    if (!mod) return null;
+    if (mod.ambiguousExports.has(name)) return AMBIGUOUS_EXPORT;
+    seen.add(key);
+    try {
+      const entry = mod.exports.get(name);
+      if (entry?.kind === "reexport") {
+        return this.findExport(entry.file, entry.exportName, seen) ?? null;
+      }
+      if (entry) {
+        const imported = entry.kind === "local" ? mod.imports.get(entry.localName) : undefined;
+        if (imported?.kind === "local") {
+          return this.findExport(imported.file, imported.exportName, seen) ?? null;
+        }
+        return { file, entry };
+      }
+      if (name === "default") return undefined;
+      let found: Extract<ExportBinding, object> | undefined;
+      let unproven = false;
+      for (const target of mod.starExports) {
+        const candidate = target === null ? null : this.findExport(target, name, seen);
+        if (candidate === undefined) continue;
+        if (candidate === AMBIGUOUS_EXPORT) return AMBIGUOUS_EXPORT;
+        if (candidate === null) {
+          unproven = true;
+          continue;
+        }
+        if (found && (found.file !== candidate.file ||
+            (found.entry !== candidate.entry &&
+             !(found.entry.kind === "local" && candidate.entry.kind === "local" &&
+               found.entry.localName === candidate.entry.localName)))) return AMBIGUOUS_EXPORT;
+        found = candidate;
+      }
+      return unproven ? null : found;
+    } finally {
+      seen.delete(key);
+    }
+  }
+
+  /** Resolve a unique ESM export to a static initializer or function marker. */
   private resolveExport(
     file: string,
     exportName: string,
     stack: Set<string>,
     at: { file: string; node: ts.Node },
   ): { file: string; expr: ts.Expression } | { file: string; fn: string } | Fail {
-    const key = `${file}#${exportName}`;
-    if (stack.has(key)) {
+    const found = this.findExport(file, exportName);
+    if (!found || found === AMBIGUOUS_EXPORT || found.entry.kind === "opaque") {
       return this.diag("EC009", at.file, at.node,
-        `circular reference through "${exportName}" in ${file}`,
-        "break the cycle; contract values must resolve to a static literal tree");
+        found === undefined ? `"${exportName}" is not exported by ${file}`
+          : found === AMBIGUOUS_EXPORT ? `export "${exportName}" in ${file} is ambiguous`
+          : `export "${exportName}" in ${file} cannot be resolved to a static binding`,
+        "export one static binding explicitly (export const … or export { … } from a provided module)");
     }
-    const mod = this.module(file);
-    if (!mod) {
-      return this.diag("EC009", at.file, at.node,
-        `module "${file}" is not in the provided sources`,
-        "include every local module the contract imports in files");
-    }
-    stack.add(key);
-    try {
-      let entry = mod.exports.get(exportName);
-      if (!entry && exportName !== "default") entry = mod.exports.get("*");
-      if (!entry) {
-        return this.diag("EC009", at.file, at.node,
-          `"${exportName}" is not exported by ${file}`,
-          "export it statically (export const …) or fix the import name");
-      }
-      if (entry.kind === "expr") return { file, expr: entry.expr };
-      if (entry.kind === "reexport") return this.resolveExport(entry.file, entry.exportName, stack, at);
-      if (entry.kind === "star") return this.resolveExport(entry.file, exportName, stack, at);
-      return this.resolveLocal(file, entry.localName, stack, at);
-    } finally {
-      stack.delete(key);
-    }
+    const { entry } = found;
+    if (entry.kind === "expr") return { file: found.file, expr: entry.expr };
+    return this.resolveLocal(found.file, entry.localName, stack, at);
   }
 
   private resolveLocal(
@@ -478,28 +542,27 @@ class Extractor {
     let currentFile = file;
     const visited = new Set<string>();
     for (;;) {
-      while (
-        ts.isParenthesizedExpression(current) ||
-        ts.isAsExpression(current) ||
-        ts.isSatisfiesExpression(current) ||
-        ts.isTypeAssertionExpression(current)
-      ) {
-        current = current.expression;
-      }
-      if (!ts.isIdentifier(current)) return { file: currentFile, expr: current };
-      const visitKey = `${currentFile}@${current.text}`;
+      current = unwrapExpression(current);
+      const member = staticMember(current);
+      const binding = member && ts.isIdentifier(member.receiver)
+        ? this.modules.get(currentFile)?.imports.get(member.receiver.text) : undefined;
+      const fromNamespace = member !== undefined && binding?.kind === "local-namespace";
+      const name = ts.isIdentifier(current) ? current.text : fromNamespace ? member.name : undefined;
+      if (name === undefined) return { file: currentFile, expr: current };
+      const visitKey = fromNamespace ? `${binding.file}#${name}` : `${currentFile}@${name}`;
       if (visited.has(visitKey)) {
         return this.diag("EC009", currentFile, current,
-          `circular reference through "${current.text}" in ${currentFile}`,
+          `circular reference through "${name}" in ${currentFile}`,
           "break the cycle; contract values must resolve to a static literal tree");
       }
       visited.add(visitKey);
-      const resolved = this.resolveLocal(currentFile, current.text, stack,
-        { file: currentFile, node: current });
+      const at = { file: currentFile, node: current };
+      const resolved = fromNamespace ? this.resolveExport(binding.file, name, stack, at)
+        : this.resolveLocal(currentFile, name, stack, at);
       if (resolved === FAIL) return FAIL;
       if ("fn" in resolved) {
         return this.diag("EC002", currentFile, current,
-          `"${current.text}" is a function, not a static contract value`,
+          `"${name}" is a function, not a static contract value`,
           "use a static literal, const object/array, or s.* schema here");
       }
       current = resolved.expr;
@@ -640,27 +703,8 @@ class Extractor {
 
   /** Is this callee the contract `s` builder (direct, alias, or namespace)? */
   private schemaKindOf(call: ts.CallExpression, file: string): string | null {
-    const callee = call.expression;
-    if (!ts.isPropertyAccessExpression(callee)) return null;
-    const base = callee.expression;
-    if (!ts.isIdentifier(base)) return null;
-    const binding = this.modules.get(file)?.imports.get(base.text);
-    if (binding?.kind === "contract" && binding.name === "s") return callee.name.text;
-    if (binding?.kind === "contract-namespace" && ts.isPropertyAccessExpression(callee.expression)) {
-      return null;
-    }
-    return null;
-  }
-
-  private namespaceSchemaKindOf(call: ts.CallExpression, file: string): string | null {
-    // ec.s.str(...) — callee is (ec.s).str
-    const callee = call.expression;
-    if (!ts.isPropertyAccessExpression(callee)) return null;
-    const inner = callee.expression;
-    if (!ts.isPropertyAccessExpression(inner) || inner.name.text !== "s") return null;
-    if (!ts.isIdentifier(inner.expression)) return null;
-    const binding = this.modules.get(file)?.imports.get(inner.expression.text);
-    return binding?.kind === "contract-namespace" ? callee.name.text : null;
+    const member = staticMember(call.expression);
+    return member && this.contractExport(member.receiver, file) === "s" ? member.name : null;
   }
 
   private evalSchema(
@@ -683,7 +727,7 @@ class Extractor {
         `${label}: schema must be built with s.* from ${CONTRACT_PACKAGE}`,
         "use s.str/s.int/s.obj/… or a const referencing one; forged descriptors are rejected");
     }
-    const kind = this.schemaKindOf(expr, at) ?? this.namespaceSchemaKindOf(expr, at);
+    const kind = this.schemaKindOf(expr, at);
     if (kind === null) {
       return this.diag("EC002", at, expr,
         `${label}: only s.* schema calls are static; helper calls cannot be extracted`,
@@ -857,20 +901,23 @@ class Extractor {
     }
   }
 
-  /** Contract function name for a callee, or null if not from the contract. */
-  private contractCallee(call: ts.CallExpression, file: string): string | null {
-    const callee = call.expression;
-    if (ts.isIdentifier(callee)) {
-      const binding = this.modules.get(file)?.imports.get(callee.text);
+  /** Imported contract export name, or null if not from the contract. */
+  private contractExport(node: ts.Expression, file: string): string | null {
+    const expr = unwrapExpression(node);
+    if (ts.isIdentifier(expr)) {
+      const binding = this.modules.get(file)?.imports.get(expr.text);
       return binding?.kind === "contract" ? binding.name : null;
     }
-    if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
-      const binding = this.modules.get(file)?.imports.get(callee.expression.text);
-      if (binding?.kind === "contract-namespace" && CONTRACT_EXPORTS.has(callee.name.text)) {
-        return callee.name.text;
-      }
+    const member = staticMember(expr);
+    if (member && ts.isIdentifier(member.receiver)) {
+      const binding = this.modules.get(file)?.imports.get(member.receiver.text);
+      if (binding?.kind === "contract-namespace" && CONTRACT_EXPORTS.has(member.name)) return member.name;
     }
     return null;
+  }
+
+  private contractCallee(call: ts.CallExpression, file: string): string | null {
+    return this.contractExport(call.expression, file);
   }
 
   private resolveHandler(
@@ -879,6 +926,7 @@ class Extractor {
     stack: Set<string>,
     seen: Set<string> = new Set(),
   ): { file: string; name: string | null } | Fail {
+    node = unwrapExpression(node);
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
       return { file, name: null };
     }
@@ -898,33 +946,36 @@ class Extractor {
           ? { file: binding.file, name: binding.exportName }
           : { file: resolved.file, name: resolved.fn };
       }
-      if (ts.isArrowFunction(resolved.expr) || ts.isFunctionExpression(resolved.expr)) {
+      const initializer = unwrapExpression(resolved.expr);
+      if (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) {
         return binding?.kind === "local"
           ? { file: binding.file, name: binding.exportName }
           : { file: resolved.file, name: node.text };
       }
-      if (ts.isIdentifier(resolved.expr)) {
-        return this.resolveHandler(resolved.expr, resolved.file, stack, seen);
+      if (ts.isIdentifier(initializer)) {
+        const inner = this.resolveHandler(initializer, resolved.file, stack, seen);
+        return inner !== FAIL && binding?.kind === "local"
+          ? { file: binding.file, name: binding.exportName } : inner;
       }
     }
-    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
-      const binding = this.modules.get(file)?.imports.get(node.expression.text);
+    const member = staticMember(node);
+    if (member && ts.isIdentifier(member.receiver)) {
+      const binding = this.modules.get(file)?.imports.get(member.receiver.text);
       if (binding?.kind === "local-namespace") {
-        const resolved = this.resolveExport(binding.file, node.name.text, stack, { file, node });
+        const resolved = this.resolveExport(binding.file, member.name, stack, { file, node });
         if (resolved === FAIL) return FAIL;
-        const callable = "fn" in resolved ||
-          ts.isArrowFunction(resolved.expr) || ts.isFunctionExpression(resolved.expr) ||
-          ts.isIdentifier(resolved.expr);
-        if (!callable) {
-          return this.diag("EC009", file, node,
-            `handler "${node.name.text}" exported by ${binding.file} is not a function`,
-            "point the handler at a function declaration or const arrow export");
+        if (!("fn" in resolved)) {
+          const initializer = unwrapExpression(resolved.expr);
+          if (ts.isIdentifier(initializer)) {
+            const inner = this.resolveHandler(initializer, resolved.file, stack, seen);
+            if (inner === FAIL) return FAIL;
+          } else if (!ts.isArrowFunction(initializer) && !ts.isFunctionExpression(initializer)) {
+            return this.diag("EC009", file, node,
+              `handler "${member.name}" exported by ${binding.file} is not a function`,
+              "point the handler at a function declaration or const arrow export");
+          }
         }
-        if (!("fn" in resolved) && ts.isIdentifier(resolved.expr)) {
-          const inner = this.resolveHandler(resolved.expr, resolved.file, stack, seen);
-          if (inner === FAIL) return FAIL;
-        }
-        return { file: binding.file, name: node.name.text };
+        return { file: binding.file, name: member.name };
       }
     }
     const derefed = this.deref(node, file, stack);
@@ -1213,19 +1264,6 @@ class Extractor {
         "routes must be built with route(...) imported from @edgecap/contract",
         "import { route } from \"@edgecap/contract\"; local/forged route factories are rejected");
     }
-    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
-      const binding = this.modules.get(file)?.imports.get(node.expression.text);
-      if (binding?.kind === "local-namespace") {
-        const resolved = this.resolveExport(binding.file, node.name.text, stack, { file, node });
-        if (resolved === FAIL) return FAIL;
-        if ("fn" in resolved) {
-          return this.diag("EC003", file, node,
-            `"${node.name.text}" is a function, not a route descriptor`,
-            "register route(...) descriptors only");
-        }
-        return this.resolveRouteElement(resolved.expr, resolved.file, stack);
-      }
-    }
     return this.diag("EC003", file, node,
       "route registration must be a route(...) call or an identifier referencing one",
       "register routes statically in the defineApp routes array; loops/conditionals/maps are dynamic registration");
@@ -1334,8 +1372,7 @@ class Extractor {
       }
       if (ts.isCallExpression(current)) {
         const callee = this.contractCallee(current, file);
-        const schemaKind = this.schemaKindOf(current, file) ??
-          this.namespaceSchemaKindOf(current, file);
+        const schemaKind = this.schemaKindOf(current, file);
         if (callee === "defineApp" && file !== entry) {
           this.diag("EC003", file, current,
             "defineApp(...) in an imported module (only the entry registers the app)",
@@ -1398,18 +1435,18 @@ class Extractor {
       }
       node.forEachChild(visit);
     };
+    const addDirectCall = (initializer: ts.Expression): void => {
+      const candidate = unwrapExpression(initializer);
+      if (ts.isCallExpression(candidate) && this.contractCallee(candidate, entry) === "defineApp") {
+        directCalls.add(candidate);
+      }
+    };
     for (const stmt of entryMod.source.statements) {
       if (ts.isVariableStatement(stmt)) {
         for (const decl of stmt.declarationList.declarations) {
-          if (decl.initializer && ts.isCallExpression(decl.initializer) &&
-              this.contractCallee(decl.initializer, entry) === "defineApp") {
-            directCalls.add(decl.initializer);
-          }
+          if (decl.initializer) addDirectCall(decl.initializer);
         }
-      } else if (ts.isExportAssignment(stmt) && ts.isCallExpression(stmt.expression) &&
-          this.contractCallee(stmt.expression, entry) === "defineApp") {
-        directCalls.add(stmt.expression);
-      }
+      } else if (ts.isExportAssignment(stmt)) addDirectCall(stmt.expression);
       visit(stmt);
     }
     if (defineAppCalls.length !== 1) {
