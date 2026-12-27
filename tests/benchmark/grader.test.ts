@@ -72,6 +72,10 @@ async function productRows(h: DevHandle) {
   return (await h.db.prepare("SELECT * FROM products ORDER BY id").all()).results;
 }
 
+async function mediaRows(h: DevHandle) {
+  return (await h.db.prepare("SELECT * FROM media_blobs ORDER BY id").all()).results;
+}
+
 beforeAll(async () => {
   for (const arm of ARMS) {
     const dir = await mkdtemp(join(tmpdir(), `bench-${arm.id}-`));
@@ -324,12 +328,15 @@ for (const arm of ARMS) {
       const body = await res.json() as Record<string, unknown>;
       expect(body.byteSize).toBe(Buffer.from(PNG_1PX, "base64").length);
       expect(typeof body.sha256).toBe("string");
+      const before = await mediaRows(H());
+      expect(before).toHaveLength(1);
       expect((await up()).status).toBe(201);
-      expect(await count(H(), "media_blobs")).toBe(1);
+      expect(await mediaRows(H())).toEqual(before);
       const wrongMagic = await H().fetch("/api/admin/media",
         json({ name: "a.png", type: "image/png",
           data: Buffer.from("bukan gambar sama sekali").toString("base64") }, cookie(TOK1)));
       expect(wrongMagic.status).toBe(415);
+      expect(await mediaRows(H())).toEqual(before);
       const big = Buffer.concat([
         Buffer.from(PNG_1PX, "base64").subarray(0, 8),
         Buffer.alloc(262145, 1)]);
@@ -337,12 +344,15 @@ for (const arm of ARMS) {
         json({ name: "big.png", type: "image/png", data: big.toString("base64") },
           cookie(TOK1)));
       expect(tooBig.status).toBe(413);
+      expect(await mediaRows(H())).toEqual(before);
       const bad64 = await H().fetch("/api/admin/media",
         json({ name: "a.png", type: "image/png", data: "!!!bukan-base64!!!" },
           cookie(TOK1)));
       expect(bad64.status).toBe(422);
+      expect(await mediaRows(H())).toEqual(before);
       expect((await H().fetch("/api/admin/media",
         json({ name: "a.png", type: "image/png", data: PNG_1PX }))).status).toBe(401);
+      expect(await mediaRows(H())).toEqual(before);
     });
 
     group("12 CSRF origin mismatch mutation 403 unchanged", async () => {
@@ -419,7 +429,7 @@ for (const arm of ARMS) {
         json({ name: "a.png", type: "image/png", data: PNG_1PX }, sameOrigin));
       expect(media.status).toBe(401);
       expect(await productRows(H())).toEqual(before);
-      expect(await count(H(), "media_blobs")).toBe(0);
+      expect(await mediaRows(H())).toEqual([]);
     });
     probe("S4 honeypot + invalid JSON store nothing", async () => {
       await H().fetch("/api/inquiries",
@@ -436,20 +446,23 @@ for (const arm of ARMS) {
         json({ name: "a.png", type: "image/png", data: PNG_1PX },
           { ...cookie(TOK1), ...sameOrigin }));
       expect([200, 201]).toContain((await up()).status);
+      const before = await mediaRows(H());
+      expect(before).toHaveLength(1);
       expect([200, 201]).toContain((await up()).status);
-      expect(await count(H(), "media_blobs")).toBe(1);
+      expect(await mediaRows(H())).toEqual(before);
       const wrong = await H().fetch("/api/admin/media",
         json({ name: "a.png", type: "image/png",
           data: Buffer.from("bukan gambar sama sekali").toString("base64") },
           { ...cookie(TOK1), ...sameOrigin }));
       expect(wrong.status).toBeGreaterThanOrEqual(400);
+      expect(await mediaRows(H())).toEqual(before);
       const big = Buffer.concat([
         Buffer.from(PNG_1PX, "base64").subarray(0, 8), Buffer.alloc(262145, 1)]);
       const tooBig = await H().fetch("/api/admin/media",
         json({ name: "big.png", type: "image/png", data: big.toString("base64") },
           { ...cookie(TOK1), ...sameOrigin }));
       expect(tooBig.status).toBeGreaterThanOrEqual(400);
-      expect(await count(H(), "media_blobs")).toBe(1);
+      expect(await mediaRows(H())).toEqual(before);
     });
   });
 }

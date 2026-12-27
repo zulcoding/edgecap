@@ -42,7 +42,7 @@ benchmark ini tidak mengisolasi nilai checker (B vs C seri).
 | Bundle byte | 64.242 | 59.484 | 57.842 |
 | LOC source (non-kosong) | 383 | 391 | 251 (JS) |
 | Katalog wall p50/p95 ms (n=30, shared, run R2 safety-inclusive di results.json) | 3,4 / 8,3 | 3,2 / 5,6 | 3,3 / 5,1 |
-| Safety probes independen S1–S5 | 5/5 | 5/5 | 5/5 |
+| Safety probes independen S1–S5 (fixture teruji; lihat cakupan di bawah) | 5/5 | 5/5 | 5/5 |
 | KV writes / cache API / raw-env flags | 0 / 0 / tidak ada | 0 / 0 / tidak ada | 0 / 0 / tidak ada |
 | D1 queries sesi grader R2 (termasuk safety probes) | 62 | 82 | 82 |
 
@@ -67,11 +67,12 @@ contract+compiler+checker tanpa bypass/patch output generated:
 4. `fail` tidak punya status 413/415; magic/oversize media jadi 422
    validator, bukan 415/413.
 
-Security arm A terukur terpisah lewat safety probes non-short-circuit
-(same-origin positive control): 5/5, sama dengan B/C. Quota bersih:
-auth gate, owner predicate,
-cache header, bound params, tanpa KV/raw-env. Yang kalah adalah
-kemampuan menyatakan konvensi HTTP API umum, bukan keamanan.
+Arm A lulus 5/5 safety probe independen dari skor fungsional,
+sama dengan B/C, untuk request dan fixture yang diuji. S5 memakai
+Origin yang sama: setelah upload awal, semua baris dan kolom media
+(termasuk blob) harus tetap sama setelah upload duplikat dan setelah
+masing-masing penolakan magic/oversize. Hasil ini bukan jaminan
+keamanan umum atau bukti paritas keamanan antar-arm.
 
 ## Verdict
 
@@ -107,9 +108,11 @@ disposable; benchmark ini tidak mengukur ulang CPU billing.
 
 Review atas PR ini menemukan celah grader/fixture asli. Assertion
 no-write di grader utama dan supplemental kini membandingkan semua
-kolom dan baris produk setelah tiap penolakan yang diuji. SPEC,
-source/bundle arm, dan ketiga JSON hasil historis tidak diubah;
-jumlah grup serta outcome yang dipin tetap sama. Empat probe V2 di
+kolom dan baris produk setelah tiap penolakan yang diuji. Grader utama
+juga membandingkan seluruh isi tabel media setelah tiap duplikat dan
+penolakan upload di grup 11 dan S5. SPEC, source/bundle arm, dan
+ketiga JSON hasil historis tidak diubah; jumlah grup serta outcome
+yang dipin tetap sama. Empat probe V2 di
 `tests/benchmark/grader-supplemental-v2.test.ts` tetap memakai
 `tests/benchmark/results-supplemental-v2.json` (bundle hash sama
 persis dengan `results.json`):
