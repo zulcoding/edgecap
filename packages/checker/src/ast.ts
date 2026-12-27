@@ -268,11 +268,16 @@ function objectProps(node: ts.Node | undefined): Map<string, ts.Expression> | un
 }
 
 function literalString(node: ts.Expression | undefined): string | undefined {
-  return node && ts.isStringLiteral(node) ? node.text : undefined;
+  if (!node) return undefined;
+  const unwrapped = unwrapExpression(node);
+  return ts.isStringLiteral(unwrapped) ||
+    ts.isNoSubstitutionTemplateLiteral(unwrapped)
+    ? unwrapped.text : undefined;
 }
 
 function literalNumber(node: ts.Expression | undefined): number | undefined {
   if (!node) return undefined;
+  node = unwrapExpression(node);
   if (ts.isNumericLiteral(node)) return Number(node.text);
   if (ts.isBinaryExpression(node)) {
     const l = literalNumber(node.left);
@@ -537,7 +542,7 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         // route(config) skip EC101/EC110 entirely (Dot PR26 P1). A named,
         // computed, or missing config is now EC110 inside the check.
         if (isEdgecapDefineAppCall(node, imports)) {
-          checkDefineAppConfig(mod, node, diagnostics, safeMode);
+          checkDefineAppConfig(mod, node, diagnostics, safeMode, modulesByCanon, duplicatePaths);
         }
         if (isContractCall(node, imports, "fail", imports.failNames)) {
           checkFailCall(sf, node, diagnostics);
@@ -2213,86 +2218,191 @@ function checkErrorShapeAndCsrf(
 /**
  * defineApp config props in every extractor-supported static form:
  * inline object literal, `as const`/`satisfies`/parenthesized literal,
- * or a top-level unmutated `const config = { ... }` (alias chains of
- * top-level consts included). Mutable, shadowed, imported, computed,
- * or spread configs stay unproven (undefined -> EC110 in safe mode),
- * matching what the extractor can statically register.
+ * a top-level unmutated `const config = { ... }` (alias chains
+ * included), or an imported const config from a supplied relative
+ * module (named/default/namespace member, barrel re-export chains
+ * included). Mutable, shadowed, unsupplied, computed, or spread
+ * configs stay unproven (undefined -> EC110 in safe mode), matching
+ * what the extractor can statically register.
  */
-function defineAppConfigProps(
-  mod: ModuleCtx, arg: ts.Expression | undefined,
-): Map<string, ts.Expression> | undefined {
-  if (arg === undefined) return undefined;
-  const node = unwrapExpression(arg);
-  if (ts.isObjectLiteralExpression(node)) return objectProps(node);
-  if (!ts.isIdentifier(node)) return undefined;
-  // A nested binding of the same name shadows the top-level const.
+type ConfigProps = Map<string, ts.Expression>;
+
+function resolveImportedConfigProps(
+  from: ModuleCtx, spec: string, original: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): ConfigProps | undefined {
+  if (!spec.startsWith(".")) return undefined;
+  const { resolved, escapes, explicitExtension } =
+    resolveRelativeSpecifier(from.sf, spec);
+  if (escapes || resolved === undefined) return undefined;
+  const canon = modulesByCanon.has(resolved) ? resolved
+    : !explicitExtension && modulesByCanon.has(`${resolved}/index`)
+      ? `${resolved}/index` : undefined;
+  if (canon === undefined || duplicatePaths.has(canon)) return undefined;
+  const target = modulesByCanon.get(canon);
+  return target
+    ? resolveExportedConfigProps(target, original, modulesByCanon, duplicatePaths, seen)
+    : undefined;
+}
+
+function resolveLocalConfigProps(
+  mod: ModuleCtx, name: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): ConfigProps | undefined {
+  const key = `${mod.canon ?? mod.file.path}@${name}`;
+  if (seen.has(key) || mod.mutatedNames.has(name)) return undefined;
+  seen.add(key);
+  let found: ts.VariableDeclaration | undefined;
+  let count = 0;
+  for (const stmt of mod.sf.statements) {
+    if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+        stmt.name?.text === name) return undefined;
+    if (!ts.isVariableStatement(stmt)) continue;
+    const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!bindingNames(decl.name).includes(name)) continue;
+      count++;
+      if (!isConst || !ts.isIdentifier(decl.name)) return undefined;
+      found = decl;
+    }
+  }
+  if (count > 1) return undefined;
+  if (count === 1) {
+    if (found?.initializer === undefined) return undefined;
+    const init = unwrapExpression(found.initializer);
+    if (ts.isObjectLiteralExpression(init)) return objectProps(init);
+    if (ts.isIdentifier(init)) {
+      return resolveLocalConfigProps(
+        mod, init.text, modulesByCanon, duplicatePaths, seen);
+    }
+    return undefined;
+  }
+  const detail = mod.imports.details.get(name);
+  if (detail && !detail.namespace) {
+    return resolveImportedConfigProps(
+      mod, detail.spec, detail.original, modulesByCanon, duplicatePaths, seen);
+  }
+  return undefined;
+}
+
+function resolveExportedConfigProps(
+  mod: ModuleCtx, name: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): ConfigProps | undefined {
+  const key = `${mod.canon ?? mod.file.path}#${name}`;
+  if (seen.has(key) || mod.ambiguousExports.has(name)) return undefined;
+  seen.add(key);
+  const entry = mod.exports.get(name);
+  if (entry) {
+    if (entry.local !== undefined) {
+      return resolveLocalConfigProps(
+        mod, entry.local, modulesByCanon, duplicatePaths, seen);
+    }
+    if (entry.spec !== undefined && entry.original !== undefined &&
+        entry.original !== "*") {
+      return resolveImportedConfigProps(
+        mod, entry.spec, entry.original, modulesByCanon, duplicatePaths, seen);
+    }
+    if (name === "default") {
+      // export default { ... } / export default config (as const)
+      for (const stmt of mod.sf.statements) {
+        if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+          const expr = unwrapExpression(stmt.expression);
+          if (ts.isObjectLiteralExpression(expr)) return objectProps(expr);
+          if (ts.isIdentifier(expr)) {
+            return resolveLocalConfigProps(
+              mod, expr.text, modulesByCanon, duplicatePaths, seen);
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+  if (name === "default") return undefined;
+  const found: ConfigProps[] = [];
+  for (const spec of mod.starExports) {
+    const resolved = resolveImportedConfigProps(
+      mod, spec, name, modulesByCanon, duplicatePaths, new Set(seen));
+    if (resolved && !found.includes(resolved)) found.push(resolved);
+  }
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/** Is `name` shadowed by a nested binding enclosing `node`? */
+function shadowedAt(node: ts.Node, name: string): boolean {
   let cursor: ts.Node | undefined = node.parent;
   while (cursor !== undefined && !ts.isSourceFile(cursor)) {
     if (isFunctionLikeNode(cursor)) {
       const fn = cursor as ts.FunctionLikeDeclaration;
-      if (fn.parameters.some((p) => bindingNames(p.name).includes(node.text))) {
-        return undefined;
+      if (fn.parameters.some((p) => bindingNames(p.name).includes(name))) {
+        return true;
       }
     }
     if ((ts.isFunctionExpression(cursor) || ts.isClassExpression(cursor)) &&
-        cursor.name?.text === node.text) return undefined;
+        cursor.name?.text === name) return true;
     if (ts.isCatchClause(cursor) && cursor.variableDeclaration &&
-        bindingNames(cursor.variableDeclaration.name).includes(node.text)) {
-      return undefined;
+        bindingNames(cursor.variableDeclaration.name).includes(name)) {
+      return true;
     }
     if ((ts.isForStatement(cursor) || ts.isForOfStatement(cursor) ||
          ts.isForInStatement(cursor)) &&
         cursor.initializer !== undefined &&
         ts.isVariableDeclarationList(cursor.initializer) &&
         cursor.initializer.declarations.some((d) =>
-          bindingNames(d.name).includes(node.text))) return undefined;
+          bindingNames(d.name).includes(name))) return true;
     if (ts.isBlock(cursor) || ts.isModuleBlock(cursor)) {
       for (const stmt of cursor.statements) {
         if (ts.isVariableStatement(stmt) &&
             stmt.declarationList.declarations.some((d) =>
-              bindingNames(d.name).includes(node.text))) return undefined;
+              bindingNames(d.name).includes(name))) return true;
         if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
-            stmt.name?.text === node.text) return undefined;
+            stmt.name?.text === name) return true;
       }
     }
     cursor = cursor.parent;
   }
-  const seen = new Set<string>();
-  let name = node.text;
-  for (;;) {
-    if (seen.has(name) || mod.mutatedNames.has(name)) return undefined;
-    seen.add(name);
-    let found: ts.VariableDeclaration | undefined;
-    let count = 0;
-    for (const stmt of mod.sf.statements) {
-      if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
-          stmt.name?.text === name) return undefined;
-      if (!ts.isVariableStatement(stmt)) continue;
-      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
-      for (const decl of stmt.declarationList.declarations) {
-        if (!bindingNames(decl.name).includes(name)) continue;
-        count++;
-        if (!isConst || !ts.isIdentifier(decl.name)) return undefined;
-        found = decl;
-      }
-    }
-    if (count !== 1 || found?.initializer === undefined) return undefined;
-    const init = unwrapExpression(found.initializer);
-    if (ts.isObjectLiteralExpression(init)) return objectProps(init);
-    if (!ts.isIdentifier(init)) return undefined;
-    name = init.text;
+  return false;
+}
+
+function defineAppConfigProps(
+  mod: ModuleCtx, arg: ts.Expression | undefined,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+): ConfigProps | undefined {
+  if (arg === undefined) return undefined;
+  const node = unwrapExpression(arg);
+  if (ts.isObjectLiteralExpression(node)) return objectProps(node);
+  if (ts.isIdentifier(node)) {
+    if (shadowedAt(node, node.text)) return undefined;
+    return resolveLocalConfigProps(
+      mod, node.text, modulesByCanon, duplicatePaths, new Set());
   }
+  if ((ts.isPropertyAccessExpression(node) ||
+       ts.isElementAccessExpression(node)) &&
+      ts.isIdentifier(node.expression)) {
+    const member = accessedName(node);
+    const detail = mod.imports.details.get(node.expression.text);
+    if (member === undefined || !detail?.namespace ||
+        shadowedAt(node.expression, node.expression.text)) return undefined;
+    return resolveImportedConfigProps(
+      mod, detail.spec, member, modulesByCanon, duplicatePaths, new Set());
+  }
+  return undefined;
 }
 
 function checkDefineAppConfig(
   mod: ModuleCtx, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
 ): void {
   const sf = mod.sf;
-  const props = defineAppConfigProps(mod, node.arguments[0]);
+  const props = defineAppConfigProps(
+    mod, node.arguments[0], modulesByCanon, duplicatePaths);
   if (!props) {
     if (safeMode) out.push(diag(sf, node, "EC110", "error",
       "defineApp() config is not a static object literal or top-level const config: app errorShape/csrf policy is UNPROVEN.",
-      "Write defineApp({ routes: [...], errorShape?, csrf? }) inline, or pass a top-level const config object literal, with literal policy fields."));
+      "Write defineApp({ routes: [...], errorShape?, csrf? }) inline, or pass a top-level/imported const config object literal from a supplied file, with literal policy fields."));
     return;
   }
   for (const key of props.keys()) {

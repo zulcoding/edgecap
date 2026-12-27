@@ -814,6 +814,53 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
       function fail(status, code) { return { status, code }; }
       export const handler = () => fail(415, "has space");
     `)).not.toContain("EC115");
+    // Template-literal and as-const spellings are still literals.
+    expect(codes(
+      "import { fail } from \"@edgecap/contract\";\n" +
+      "export const handler = () => fail(415, `has space`);",
+    )).toContain("EC115");
+    expect(codes(`
+      import { fail } from "@edgecap/contract";
+      export const handler = () => fail(415, "has space" as const);
+    `)).toContain("EC115");
+  });
+
+  it("defineApp imported const config resolves across supplied files", () => {
+    const routeDecl = `
+      import { route, s } from "@edgecap/contract";
+      export const r = route({ method: "POST", path: "/items", auth: "public", cache: "none",
+        budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+        output: s.obj({ ok: s.bool() }), handler: () => ({ ok: true }) });
+    `;
+    const checkFiles = (files: { path: string; source: string }[]) =>
+      checkSourceFiles({ files });
+    const app = (extra: string) => `
+      import { defineApp } from "@edgecap/contract";
+      import { config } from "./config.js";
+      export const app = defineApp(config); ${extra}`;
+    // Imported export const config (as const) checks like inline.
+    expect(checkFiles([
+      { path: "src/app.ts", source: app("") },
+      { path: "src/config.ts", source: `${routeDecl}
+        export const config = { routes: [r] } as const;` },
+    ]).diagnostics).toEqual([]);
+    // Policy inside the imported config is still checked.
+    expect(checkFiles([
+      { path: "src/app.ts", source: app("") },
+      { path: "src/config.ts", source: `${routeDecl}
+        export const config = { routes: [r], tenant: "x" };` },
+    ]).diagnostics.map((d) => d.code)).toContain("EC115");
+    // Barrel re-export chain resolves too.
+    expect(checkFiles([
+      { path: "src/app.ts", source: app("") },
+      { path: "src/config.ts", source: `export { config } from "./real.js";` },
+      { path: "src/real.ts", source: `${routeDecl}
+        export const config = { routes: [r] };` },
+    ]).diagnostics).toEqual([]);
+    // Unsupplied imported config stays unproven EC110.
+    expect(checkFiles([
+      { path: "src/app.ts", source: app("") },
+    ]).diagnostics.map((d) => d.code)).toContain("EC110");
   });
 });
 
@@ -878,6 +925,19 @@ describe("generated Worker: file validation wire status + warm-cache status", ()
         input: {
           body: obj({
             file: { kind: "file", max: 20, types: ["image/png"] } as ManifestSchema,
+          }),
+        },
+        handler: { file: "src/handlers.ts", name: "mutate" },
+      }),
+      mroute({
+        method: "POST", path: "/upload-many", auth: "session", status: 201,
+        budget: { internal: 10, external: 0, maxBytes: 16384 },
+        input: {
+          body: obj({
+            files: {
+              kind: "arr", max: 30,
+              item: { kind: "file", max: 20, types: ["image/png"] },
+            } as ManifestSchema,
           }),
         },
         handler: { file: "src/handlers.ts", name: "mutate" },
@@ -954,6 +1014,33 @@ describe("generated Worker: file validation wire status + warm-cache status", ()
       diagnostics: Array<{ code: string }>;
     };
     expect(crowdedTypeBody.diagnostics.map((d) => d.code))
+      .toContain("EC_VAL_FILE_TYPE");
+
+    // Multiple file errors: the status-determining diagnostic wins
+    // retention even when 20 lower-status file errors precede it.
+    const uploadMany = (files: unknown[]) => worker.fetch(
+      req("/upload-many", jsonPost({ files },
+        { ...cookie, origin: "https://shop.example" })), env);
+    const gif = { name: "a.gif", type: "image/gif", data: b64(exact) };
+    const oversized = {
+      name: "a.png", type: "image/png", data: b64([...PNG_HEAD, 0, ...PNG_TAIL]),
+    };
+    const manyTypeThenOver = await uploadMany(
+      [...Array.from({ length: 20 }, () => gif), oversized]);
+    expect(manyTypeThenOver.status).toBe(413);
+    const manyBody = (await manyTypeThenOver.json()) as {
+      diagnostics: Array<{ code: string }>;
+    };
+    expect(manyBody.diagnostics.map((d) => d.code))
+      .toContain("EC_VAL_FILE_TOO_LARGE");
+    const empty = { name: "a.png", type: "image/png", data: "" };
+    const manyEmptyThenType = await uploadMany(
+      [...Array.from({ length: 20 }, () => empty), gif]);
+    expect(manyEmptyThenType.status).toBe(415);
+    const manyEmptyBody = (await manyEmptyThenType.json()) as {
+      diagnostics: Array<{ code: string }>;
+    };
+    expect(manyEmptyBody.diagnostics.map((d) => d.code))
       .toContain("EC_VAL_FILE_TYPE");
   });
 

@@ -527,18 +527,24 @@ const __edgecap_validators_FAIL: unique symbol = Symbol("edgecap.validation.fail
 const __edgecap_validators_MAX_DIAGNOSTICS = 20;
 
 function __edgecap_validators_fail(d: __edgecap_validators_Diag, code: string, path: string, reason: string, suggestedFix: string): typeof __edgecap_validators_FAIL {
-  // File diagnostics carry the wire status (413/415): at the cap they
-  // displace a non-file diagnostic instead of being truncated away,
-  // so retention never changes the HTTP status selection.
+  // File diagnostics carry the wire status (413 over 415 over other
+  // file errors over non-file): at the cap a higher-status diagnostic
+  // displaces the lowest-status retained one instead of being
+  // truncated away, so retention never changes status selection —
+  // the highest-status diagnostic seen is always retained.
+  const rank = (c: string): number =>
+    c === "EC_VAL_FILE_TOO_LARGE" ? 3
+    : c === "EC_VAL_FILE_TYPE" || c === "EC_VAL_FILE_MAGIC" ? 2
+    : c.startsWith("EC_VAL_FILE_") ? 1 : 0;
   if (d.length < __edgecap_validators_MAX_DIAGNOSTICS) {
     d.push({ code, path, reason, suggestedFix });
-  } else if (code.startsWith("EC_VAL_FILE_") &&
-      !d.some((kept) => kept.code === code)) {
-    for (let i = d.length - 1; i >= 0; i--) {
-      if (!d[i]!.code.startsWith("EC_VAL_FILE_")) {
-        d[i] = { code, path, reason, suggestedFix };
-        break;
-      }
+  } else if (rank(code) > 0) {
+    let lowest = 0;
+    for (let i = 1; i < d.length; i++) {
+      if (rank(d[i]!.code) <= rank(d[lowest]!.code)) lowest = i;
+    }
+    if (rank(code) > rank(d[lowest]!.code)) {
+      d[lowest] = { code, path, reason, suggestedFix };
     }
   }
   return __edgecap_validators_FAIL;

@@ -898,13 +898,20 @@ async function __edgecap_worker_dispatchMatched(
           diagnostic.code === "EC_VAL_FILE_MAGIC") fileType = true;
       if (diagnostics.length < 20) {
         diagnostics.push(diagnostic);
-      } else if (isFile &&
-          !diagnostics.some((kept) => kept.code === diagnostic.code)) {
-        for (let i = diagnostics.length - 1; i >= 0; i--) {
-          if (!diagnostics[i]!.code.startsWith("EC_VAL_FILE_")) {
-            diagnostics[i] = diagnostic;
-            break;
-          }
+      } else if (isFile) {
+        // Status-ranked retention (413 > 415 > other file > non-file),
+        // mirroring the validators: the status-determining diagnostic
+        // is always among the retained 20.
+        const rank = (c: string): number =>
+          c === "EC_VAL_FILE_TOO_LARGE" ? 3
+          : c === "EC_VAL_FILE_TYPE" || c === "EC_VAL_FILE_MAGIC" ? 2
+          : c.startsWith("EC_VAL_FILE_") ? 1 : 0;
+        let lowest = 0;
+        for (let i = 1; i < diagnostics.length; i++) {
+          if (rank(diagnostics[i]!.code) <= rank(diagnostics[lowest]!.code)) lowest = i;
+        }
+        if (rank(diagnostic.code) > rank(diagnostics[lowest]!.code)) {
+          diagnostics[lowest] = diagnostic;
         }
       }
     }
