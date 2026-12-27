@@ -315,10 +315,11 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       const uploadBody = (await upload.json()) as { mediaId: string; mime: string };
       expect(uploadBody.mime).toBe("image/png");
       const storedMedia = await dev.db
-        .prepare("SELECT id, byte_size, width, height FROM media_blobs")
-        .all<{ id: string; byte_size: number; width: number; height: number }>();
+        .prepare("SELECT id, byte_size, width, height, lower(hex(bytes)) AS bytes_hex FROM media_blobs")
+        .all<{ id: string; byte_size: number; width: number; height: number; bytes_hex: string }>();
       expect(storedMedia.results).toEqual([
-        { id: uploadBody.mediaId, byte_size: 200 * 1024, width: 800, height: 600 },
+        { id: uploadBody.mediaId, byte_size: 200 * 1024, width: 800, height: 600,
+          bytes_hex: Buffer.from(png200k).toString("hex") },
       ]);
       // Identical re-upload dedupes by sha256 to the same media id.
       const reupload = await dev.fetch("/api/admin/media", {

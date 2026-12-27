@@ -24,6 +24,7 @@ const TOK1 = "bench-owner-token-1";
 const TOK2 = "bench-owner-token-2";
 const PNG_1PX =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+const PNG_1PX_BYTES = Buffer.from(PNG_1PX, "base64");
 
 const MIGRATION = `
 CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE, role TEXT, password_hash TEXT, created_at INTEGER);
@@ -74,6 +75,13 @@ async function productRows(h: DevHandle) {
 
 async function mediaRows(h: DevHandle) {
   return (await h.db.prepare("SELECT * FROM media_blobs ORDER BY id").all()).results;
+}
+
+async function firstUploadMediaRows(h: DevHandle) {
+  const rows = await mediaRows(h);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.bytes).toEqual(Array.from(PNG_1PX_BYTES));
+  return rows;
 }
 
 beforeAll(async () => {
@@ -326,10 +334,9 @@ for (const arm of ARMS) {
       const res = await up();
       expect(res.status).toBe(201);
       const body = await res.json() as Record<string, unknown>;
-      expect(body.byteSize).toBe(Buffer.from(PNG_1PX, "base64").length);
+      expect(body.byteSize).toBe(PNG_1PX_BYTES.length);
       expect(typeof body.sha256).toBe("string");
-      const before = await mediaRows(H());
-      expect(before).toHaveLength(1);
+      const before = await firstUploadMediaRows(H());
       expect((await up()).status).toBe(201);
       expect(await mediaRows(H())).toEqual(before);
       const wrongMagic = await H().fetch("/api/admin/media",
@@ -338,8 +345,7 @@ for (const arm of ARMS) {
       expect(wrongMagic.status).toBe(415);
       expect(await mediaRows(H())).toEqual(before);
       const big = Buffer.concat([
-        Buffer.from(PNG_1PX, "base64").subarray(0, 8),
-        Buffer.alloc(262145, 1)]);
+        PNG_1PX_BYTES.subarray(0, 8), Buffer.alloc(262145, 1)]);
       const tooBig = await H().fetch("/api/admin/media",
         json({ name: "big.png", type: "image/png", data: big.toString("base64") },
           cookie(TOK1)));
@@ -446,8 +452,7 @@ for (const arm of ARMS) {
         json({ name: "a.png", type: "image/png", data: PNG_1PX },
           { ...cookie(TOK1), ...sameOrigin }));
       expect([200, 201]).toContain((await up()).status);
-      const before = await mediaRows(H());
-      expect(before).toHaveLength(1);
+      const before = await firstUploadMediaRows(H());
       expect([200, 201]).toContain((await up()).status);
       expect(await mediaRows(H())).toEqual(before);
       const wrong = await H().fetch("/api/admin/media",
@@ -457,7 +462,7 @@ for (const arm of ARMS) {
       expect(wrong.status).toBeGreaterThanOrEqual(400);
       expect(await mediaRows(H())).toEqual(before);
       const big = Buffer.concat([
-        Buffer.from(PNG_1PX, "base64").subarray(0, 8), Buffer.alloc(262145, 1)]);
+        PNG_1PX_BYTES.subarray(0, 8), Buffer.alloc(262145, 1)]);
       const tooBig = await H().fetch("/api/admin/media",
         json({ name: "big.png", type: "image/png", data: big.toString("base64") },
           { ...cookie(TOK1), ...sameOrigin }));
