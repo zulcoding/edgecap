@@ -527,7 +527,20 @@ const __edgecap_validators_FAIL: unique symbol = Symbol("edgecap.validation.fail
 const __edgecap_validators_MAX_DIAGNOSTICS = 20;
 
 function __edgecap_validators_fail(d: __edgecap_validators_Diag, code: string, path: string, reason: string, suggestedFix: string): typeof __edgecap_validators_FAIL {
-  if (d.length < __edgecap_validators_MAX_DIAGNOSTICS) d.push({ code, path, reason, suggestedFix });
+  // File diagnostics carry the wire status (413/415): at the cap they
+  // displace a non-file diagnostic instead of being truncated away,
+  // so retention never changes the HTTP status selection.
+  if (d.length < __edgecap_validators_MAX_DIAGNOSTICS) {
+    d.push({ code, path, reason, suggestedFix });
+  } else if (code.startsWith("EC_VAL_FILE_") &&
+      !d.some((kept) => kept.code === code)) {
+    for (let i = d.length - 1; i >= 0; i--) {
+      if (!d[i]!.code.startsWith("EC_VAL_FILE_")) {
+        d[i] = { code, path, reason, suggestedFix };
+        break;
+      }
+    }
+  }
   return __edgecap_validators_FAIL;
 }
 

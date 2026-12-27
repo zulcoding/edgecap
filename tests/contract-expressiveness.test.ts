@@ -55,6 +55,9 @@ export function createItem(ctx) {
   if (ctx.input.body.name === "method") {
     return { kind: "problem", status: 405, body: { code: "method_not_allowed" } };
   }
+  if (ctx.input.body.name === "bad-code") {
+    return { kind: "problem", status: 415, body: { code: "unsupported-media-type" } };
+  }
   return { id: "1", name: ctx.input.body.name };
 }
 export function deleteItem(ctx) {
@@ -63,6 +66,10 @@ export function deleteItem(ctx) {
   if (ctx.input.params.id === "missing") {
     return { kind: "problem", status: 404, body: { code: "item_not_found" } };
   }
+  return undefined;
+}
+export function counted204() {
+  globalThis.__edgecap204Calls = (globalThis.__edgecap204Calls ?? 0) + 1;
   return undefined;
 }
 export function queueJob() { return { queued: true }; }
@@ -211,6 +218,13 @@ describe("contract runtime: status / errorShape / csrf / fail", () => {
     for (const status of [405, 406, 408, 410, 412, 428, 431, 502, 504] as const) {
       expect(fail(status, "some_code").status).toBe(status);
       expect(fail(status, "some_code").body.title.length).toBeGreaterThan(0);
+    }
+    // Code format is one contract across construction/checker/Worker:
+    // [A-Za-z0-9_-]{1,64} (hyphen/uppercase codes are wire-valid).
+    expect(fail(415, "unsupported-media-type").body.code).toBe("unsupported-media-type");
+    expect(fail(415, "Unsupported_Media").body.code).toBe("Unsupported_Media");
+    for (const bad of ["", "has space", "slash/code", "dot.code", "x".repeat(65)]) {
+      expect(() => fail(415, bad), bad).toThrow(RangeError);
     }
     // @ts-expect-error teapot stays inexpressible.
     expect(() => fail(418, "teapot")).toThrow(RangeError);
@@ -391,6 +405,10 @@ describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () 
     const invalidBody = (await invalid.json()) as Record<string, unknown>;
     expect(invalidBody).toMatchObject({ code: "validation_failed", status: 422 });
     expect(Array.isArray(invalidBody["diagnostics"])).toBe(true);
+    // Hyphenated fail code is wire-valid, never collapsed to 500.
+    const badCode = await worker.fetch(req("/items", jsonPost({ name: "bad-code" })), env);
+    expect(badCode.status).toBe(415);
+    await expect(badCode.json()).resolves.toMatchObject({ code: "unsupported-media-type" });
     const method = await worker.fetch(req("/items", jsonPost({ name: "method" })), env);
     expect(method.status).toBe(405);
     // Handler 405 Allow names sibling methods on the same path
@@ -742,6 +760,61 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
       export function make(ec) { return ec.defineApp({ routes: [], tenant: "x" }); }
     `)).not.toContain("EC115");
   });
+
+  it("defineApp named const config and as-const config check like inline", () => {
+    const head = `
+      import { defineApp, route, s } from "@edgecap/contract";
+      const r = route({ method: "POST", path: "/items", auth: "public", cache: "none",
+        budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+        output: s.obj({ ok: s.bool() }), handler: () => ({ ok: true }) });
+    `;
+    // Extractor-supported forms must not EC110 in the checker.
+    expect(check(`${head}
+      const config = { routes: [r] };
+      export const app = defineApp(config);
+    `).diagnostics).toEqual([]);
+    expect(check(`${head}
+      export const app = defineApp({ routes: [r] } as const);
+    `).diagnostics).toEqual([]);
+    // Policy inside those forms is still checked.
+    expect(check(`${head}
+      const config = { routes: [r], tenant: "x" };
+      export const app = defineApp(config);
+    `).diagnostics.map((d) => d.code)).toContain("EC115");
+    expect(check(`${head}
+      export const app = defineApp({ routes: [r], csrf: "off" } as const);
+    `).diagnostics.map((d) => d.code)).toContain("EC115");
+    // Mutable / shadowed config stays unproven EC110.
+    expect(check(`${head}
+      let config = { routes: [r] };
+      export const app = defineApp(config);
+    `).diagnostics.map((d) => d.code)).toContain("EC110");
+    expect(check(`${head}
+      const config = { routes: [r] };
+      export function make(config) { return defineApp(config); }
+    `).diagnostics.map((d) => d.code)).toContain("EC110");
+  });
+
+  it("contract fail() code literal format is EC115 when invalid", () => {
+    const codes = (source: string) => check(source).diagnostics.map((d) => d.code);
+    expect(codes(`
+      import { fail } from "@edgecap/contract";
+      export const handler = () => fail(415, "unsupported-media-type");
+    `)).not.toContain("EC115");
+    expect(codes(`
+      import { fail } from "@edgecap/contract";
+      export const handler = () => fail(415, "has space");
+    `)).toContain("EC115");
+    expect(codes(`
+      import * as ec from "@edgecap/contract";
+      export const handler = () => ec.fail(418, "teapot");
+    `)).toContain("EC115");
+    // Unrelated local fail is not the contract's.
+    expect(codes(`
+      function fail(status, code) { return { status, code }; }
+      export const handler = () => fail(415, "has space");
+    `)).not.toContain("EC115");
+  });
 });
 
 describe("template-umkm: declared statuses + honest media fail", () => {
@@ -855,6 +928,33 @@ describe("generated Worker: file validation wire status + warm-cache status", ()
       env,
     );
     expect(unauth.status).toBe(401);
+
+    // Diagnostic truncation must not change the wire status: 25
+    // unknown sibling fields cannot push the file diagnostic out.
+    const unknowns = Object.fromEntries(
+      Array.from({ length: 25 }, (_, i) => [`unknown${i}`, i]));
+    const crowded = (file: unknown) => worker.fetch(
+      req("/upload", jsonPost({ file, ...unknowns },
+        { ...cookie, origin: "https://shop.example" })), env);
+    const crowdedOver = await crowded({
+      name: "a.gif", type: "image/gif", data: b64([...PNG_HEAD, 0, ...PNG_TAIL]),
+    });
+    expect(crowdedOver.status).toBe(413);
+    const crowdedOverBody = (await crowdedOver.json()) as {
+      diagnostics: Array<{ code: string }>;
+    };
+    expect(crowdedOverBody.diagnostics.length).toBeLessThanOrEqual(20);
+    expect(crowdedOverBody.diagnostics.map((d) => d.code))
+      .toContain("EC_VAL_FILE_TOO_LARGE");
+    const crowdedType = await crowded({
+      name: "a.gif", type: "image/gif", data: b64(exact),
+    });
+    expect(crowdedType.status).toBe(415);
+    const crowdedTypeBody = (await crowdedType.json()) as {
+      diagnostics: Array<{ code: string }>;
+    };
+    expect(crowdedTypeBody.diagnostics.map((d) => d.code))
+      .toContain("EC_VAL_FILE_TYPE");
   });
 
   it("warm previous-generation edge cache cannot override declared status (GET+HEAD)", async () => {
@@ -886,17 +986,24 @@ describe("generated Worker: file validation wire status + warm-cache status", ()
         version: 1,
         routes: [mroute({
           method: "GET", path: "/thing", cache, status: 204, output: obj({}),
-          handler: { file: "src/handlers.ts", name: "deleteItem" },
+          handler: { file: "src/handlers.ts", name: "counted204" },
         })],
       };
-      // deleteItem with no params returns undefined: a valid 204.
+      // counted204 returns undefined: a valid 204. The 204 response
+      // itself is edge-cached: repeat GET/HEAD serve the warm entry
+      // without re-running the handler.
+      (globalThis as Record<string, unknown>)["__edgecap204Calls"] = 0;
       const w2 = await materialize(v2);
       const get204 = await w2.fetch(req("/thing"), env);
       expect(get204.status).toBe(204);
       expect(await get204.text()).toBe("");
+      expect([...store.values()][0]?.status).toBe(204);
+      const get204Again = await w2.fetch(req("/thing"), env);
+      expect(get204Again.status).toBe(204);
       const head204 = await w2.fetch(req("/thing", { method: "HEAD" }), env);
       expect(head204.status).toBe(204);
       expect(await head204.text()).toBe("");
+      expect((globalThis as Record<string, unknown>)["__edgecap204Calls"]).toBe(1);
 
       // And 201: warm 200 entry is a miss, handler status wins, and
       // the stored entry is overwritten with the declared status.

@@ -537,7 +537,10 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         // route(config) skip EC101/EC110 entirely (Dot PR26 P1). A named,
         // computed, or missing config is now EC110 inside the check.
         if (isEdgecapDefineAppCall(node, imports)) {
-          checkDefineAppConfig(sf, node, diagnostics, safeMode);
+          checkDefineAppConfig(mod, node, diagnostics, safeMode);
+        }
+        if (isContractCall(node, imports, "fail", imports.failNames)) {
+          checkFailCall(sf, node, diagnostics);
         }
         if (isEdgecapRouteCall(node, imports)) {
           childRoute = checkEdgecapRoute(
@@ -898,6 +901,8 @@ interface ImportBindings {
   routeNames: Set<string>;
   /** Local names that invoke the edgecap defineApp constructor. */
   defineAppNames: Set<string>;
+  /** Local names that invoke the edgecap fail constructor. */
+  failNames: Set<string>;
   /** Local name -> import origin, for named-handler resolution. */
   details: Map<string, { spec: string; original: string; namespace: boolean }>;
 }
@@ -918,6 +923,7 @@ function collectImports(sf: ts.SourceFile): ImportBindings {
     // No name-based default: an unrelated local `defineApp` must not
     // inherit contract app-config checks (EC115/EC206).
     defineAppNames: new Set(),
+    failNames: new Set(),
     details: new Map(),
   };
   for (const stmt of sf.statements) {
@@ -931,6 +937,7 @@ function collectImports(sf: ts.SourceFile): ImportBindings {
       (approved ? out.allowed : out.unproven).add(local);
       if (original === "route") out.routeNames.add(local);
       if (original === "defineApp" && isContractSpecifier(spec)) out.defineAppNames.add(local);
+      if (original === "fail" && isContractSpecifier(spec)) out.failNames.add(local);
       out.details.set(local, { spec, original, namespace });
     };
     if (clause.name) bind(clause.name.text, "default");
@@ -2096,27 +2103,63 @@ function handlerTextHasCache(sf: ts.SourceFile, handler: ts.Node | undefined): b
 }
 
 /**
- * Contract `defineApp` only, bound by import — never by name alone.
- * Plain/aliased named import from the contract, or `ns.defineApp` /
- * `ns["defineApp"]` on a contract namespace import; a local function,
+ * Contract export only, bound by import — never by name alone.
+ * Plain/aliased named import from the contract, or `ns.<export>` /
+ * `ns["<export>"]` on a contract namespace import; a local function,
  * an unrelated object's method, a same-named import from another
- * module, or a shadowed binding is not the contract's defineApp and
- * gets no EC115/EC206 app-config checks.
+ * module, or a shadowed binding is not the contract's export and
+ * gets no contract EC115/EC206 checks.
  */
-function isEdgecapDefineAppCall(node: ts.CallExpression, imports: ImportBindings): boolean {
+function isContractCall(
+  node: ts.CallExpression, imports: ImportBindings,
+  exportName: string, localNames: Set<string>,
+): boolean {
   const callee = node.expression;
   if (ts.isIdentifier(callee)) {
-    return imports.defineAppNames.has(callee.text) &&
+    return localNames.has(callee.text) &&
       !lexicallyBound(callee, callee.text, false);
   }
   if ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
-      accessedName(callee) === "defineApp" && ts.isIdentifier(callee.expression)) {
+      accessedName(callee) === exportName && ts.isIdentifier(callee.expression)) {
     const detail = imports.details.get(callee.expression.text);
     return detail !== undefined && detail.namespace &&
       isContractSpecifier(detail.spec) &&
       !lexicallyBound(callee.expression, callee.expression.text, false);
   }
   return false;
+}
+
+function isEdgecapDefineAppCall(node: ts.CallExpression, imports: ImportBindings): boolean {
+  return isContractCall(node, imports, "defineApp", imports.defineAppNames);
+}
+
+const FAIL_STATUSES = new Set([
+  400, 401, 403, 404, 405, 406, 408, 409, 410, 412,
+  413, 415, 422, 428, 429, 431, 500, 502, 503, 504,
+]);
+
+/**
+ * Literal fail(status, code) alignment: the same status allowlist and
+ * `[A-Za-z0-9_-]{1,64}` code format contract construction and the
+ * generated Worker enforce, caught at check time as EC115 instead of
+ * a runtime throw / wire 500. Non-literal arguments are left to the
+ * contract type + runtime validation.
+ */
+function checkFailCall(
+  sf: ts.SourceFile, node: ts.CallExpression, out: Diagnostic[],
+): void {
+  const status = literalNumber(node.arguments[0]);
+  if (status !== undefined && !FAIL_STATUSES.has(status)) {
+    out.push(diag(sf, node.arguments[0] ?? node, "EC115", "error",
+      `fail() status ${status} is not an expressible failure status.`,
+      "Use an allowlisted fail status (400/401/403/404/405/406/408/409/410/412/413/415/422/428/429/431/500/502/503/504)."));
+  }
+  const code = literalString(node.arguments[1]);
+  if (code !== undefined && !/^[A-Za-z0-9_-]{1,64}$/.test(code)) {
+    out.push(diag(sf, node.arguments[1] ?? node, "EC115", "error",
+      `fail() code ${JSON.stringify(code)} does not match [A-Za-z0-9_-]{1,64}: contract construction rejects it and the generated Worker would collapse it to a 500.`,
+      "Use a stable machine code like \"media_too_large\" or \"unsupported-media-type\" (letters, digits, underscore, hyphen; max 64 chars)."));
+  }
 }
 
 const ROUTE_FIELDS = new Set([
@@ -2167,14 +2210,89 @@ function checkErrorShapeAndCsrf(
   }
 }
 
+/**
+ * defineApp config props in every extractor-supported static form:
+ * inline object literal, `as const`/`satisfies`/parenthesized literal,
+ * or a top-level unmutated `const config = { ... }` (alias chains of
+ * top-level consts included). Mutable, shadowed, imported, computed,
+ * or spread configs stay unproven (undefined -> EC110 in safe mode),
+ * matching what the extractor can statically register.
+ */
+function defineAppConfigProps(
+  mod: ModuleCtx, arg: ts.Expression | undefined,
+): Map<string, ts.Expression> | undefined {
+  if (arg === undefined) return undefined;
+  const node = unwrapExpression(arg);
+  if (ts.isObjectLiteralExpression(node)) return objectProps(node);
+  if (!ts.isIdentifier(node)) return undefined;
+  // A nested binding of the same name shadows the top-level const.
+  let cursor: ts.Node | undefined = node.parent;
+  while (cursor !== undefined && !ts.isSourceFile(cursor)) {
+    if (isFunctionLikeNode(cursor)) {
+      const fn = cursor as ts.FunctionLikeDeclaration;
+      if (fn.parameters.some((p) => bindingNames(p.name).includes(node.text))) {
+        return undefined;
+      }
+    }
+    if ((ts.isFunctionExpression(cursor) || ts.isClassExpression(cursor)) &&
+        cursor.name?.text === node.text) return undefined;
+    if (ts.isCatchClause(cursor) && cursor.variableDeclaration &&
+        bindingNames(cursor.variableDeclaration.name).includes(node.text)) {
+      return undefined;
+    }
+    if ((ts.isForStatement(cursor) || ts.isForOfStatement(cursor) ||
+         ts.isForInStatement(cursor)) &&
+        cursor.initializer !== undefined &&
+        ts.isVariableDeclarationList(cursor.initializer) &&
+        cursor.initializer.declarations.some((d) =>
+          bindingNames(d.name).includes(node.text))) return undefined;
+    if (ts.isBlock(cursor) || ts.isModuleBlock(cursor)) {
+      for (const stmt of cursor.statements) {
+        if (ts.isVariableStatement(stmt) &&
+            stmt.declarationList.declarations.some((d) =>
+              bindingNames(d.name).includes(node.text))) return undefined;
+        if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+            stmt.name?.text === node.text) return undefined;
+      }
+    }
+    cursor = cursor.parent;
+  }
+  const seen = new Set<string>();
+  let name = node.text;
+  for (;;) {
+    if (seen.has(name) || mod.mutatedNames.has(name)) return undefined;
+    seen.add(name);
+    let found: ts.VariableDeclaration | undefined;
+    let count = 0;
+    for (const stmt of mod.sf.statements) {
+      if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+          stmt.name?.text === name) return undefined;
+      if (!ts.isVariableStatement(stmt)) continue;
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      for (const decl of stmt.declarationList.declarations) {
+        if (!bindingNames(decl.name).includes(name)) continue;
+        count++;
+        if (!isConst || !ts.isIdentifier(decl.name)) return undefined;
+        found = decl;
+      }
+    }
+    if (count !== 1 || found?.initializer === undefined) return undefined;
+    const init = unwrapExpression(found.initializer);
+    if (ts.isObjectLiteralExpression(init)) return objectProps(init);
+    if (!ts.isIdentifier(init)) return undefined;
+    name = init.text;
+  }
+}
+
 function checkDefineAppConfig(
-  sf: ts.SourceFile, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
+  mod: ModuleCtx, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
 ): void {
-  const props = objectProps(node.arguments[0]);
+  const sf = mod.sf;
+  const props = defineAppConfigProps(mod, node.arguments[0]);
   if (!props) {
     if (safeMode) out.push(diag(sf, node, "EC110", "error",
-      "defineApp() config is not an inline static object literal: app errorShape/csrf policy is UNPROVEN.",
-      "Write defineApp({ routes: [...], errorShape?, csrf? }) inline with literal policy fields."));
+      "defineApp() config is not a static object literal or top-level const config: app errorShape/csrf policy is UNPROVEN.",
+      "Write defineApp({ routes: [...], errorShape?, csrf? }) inline, or pass a top-level const config object literal, with literal policy fields."));
     return;
   }
   for (const key of props.keys()) {

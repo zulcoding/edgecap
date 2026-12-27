@@ -871,8 +871,16 @@ async function __edgecap_worker_dispatchMatched(
     hasParams: route.hasParams, hasQuery: route.hasQuery, hasBody: route.hasBody,
   }) as { ok?: unknown; value?: unknown; diagnostics?: unknown } | null;
   if (!verdict || verdict.ok !== true) {
-    const raw = Array.isArray(verdict?.diagnostics) ? verdict.diagnostics.slice(0, 20) : [];
+    // Status selection scans the full diagnostic set (bounded), never
+    // just the retained slice: truncation must not turn a 413/415
+    // into a 422 because unknown-field diagnostics crowded out the
+    // file diagnostic. Retention keeps the file diagnostic inside
+    // the 20-diagnostic cap by displacing a non-file entry.
+    const raw = Array.isArray(verdict?.diagnostics)
+      ? verdict.diagnostics.slice(0, 1000) : [];
     const diagnostics: __edgecap_worker_ValidationDiagnostic[] = [];
+    let fileTooLarge = false;
+    let fileType = false;
     for (const entry of raw) {
       if (typeof entry !== "object" || entry === null) continue;
       const d = entry as Record<string, unknown>;
@@ -883,18 +891,31 @@ async function __edgecap_worker_dispatchMatched(
         path: clean(d["path"], 256), reason: clean(d["reason"], 256),
         suggestedFix: clean(d["suggestedFix"], 256),
       };
-      if (/^[A-Z0-9_]+$/.test(diagnostic.code) && diagnostic.path.length > 0) {
+      if (!/^[A-Z0-9_]+$/.test(diagnostic.code) || diagnostic.path.length === 0) continue;
+      const isFile = diagnostic.code.startsWith("EC_VAL_FILE_");
+      if (diagnostic.code === "EC_VAL_FILE_TOO_LARGE") fileTooLarge = true;
+      if (diagnostic.code === "EC_VAL_FILE_TYPE" ||
+          diagnostic.code === "EC_VAL_FILE_MAGIC") fileType = true;
+      if (diagnostics.length < 20) {
         diagnostics.push(diagnostic);
+      } else if (isFile &&
+          !diagnostics.some((kept) => kept.code === diagnostic.code)) {
+        for (let i = diagnostics.length - 1; i >= 0; i--) {
+          if (!diagnostics[i]!.code.startsWith("EC_VAL_FILE_")) {
+            diagnostics[i] = diagnostic;
+            break;
+          }
+        }
       }
     }
     // File validation carries its true HTTP status: decoded oversize
     // is 413, unsupported/mismatched media type is 415 (413 wins when
     // both); every other validation failure stays 422. Diagnostics
     // ride along in whichever envelope the route declared.
-    if (diagnostics.some((d) => d.code === "EC_VAL_FILE_TOO_LARGE")) {
+    if (fileTooLarge) {
       throw new __edgecap_worker_HttpProblem(413, "payload_too_large", diagnostics);
     }
-    if (diagnostics.some((d) => d.code === "EC_VAL_FILE_TYPE" || d.code === "EC_VAL_FILE_MAGIC")) {
+    if (fileType) {
       throw new __edgecap_worker_HttpProblem(415, "unsupported_media_type", diagnostics);
     }
     throw new __edgecap_worker_HttpProblem(422, "validation_failed", diagnostics);
@@ -927,7 +948,7 @@ async function __edgecap_worker_dispatchMatched(
   if (__edgecap_worker_isProblemResult(result)) {
     const status = result.status;
     const code = result.body["code"];
-    if (!(status in __edgecap_worker_TITLES) || typeof code !== "string" || !/^[a-z0-9_]{1,64}$/.test(code)) {
+    if (!(status in __edgecap_worker_TITLES) || typeof code !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(code)) {
       return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
     }
     const detail = result.body["detail"];
@@ -954,7 +975,16 @@ async function __edgecap_worker_dispatchMatched(
     const headers = __edgecap_worker_securityHeaders(new Headers({
       "cache-control": __edgecap_worker_cacheControl(route, request),
     }));
-    return new Response(null, { status: 204, headers });
+    const response = new Response(null, { status: 204, headers });
+    // A cacheable public GET 204 is edge-cached like any declared
+    // status: repeat GET/HEAD serve the warm 204 (status-checked on
+    // hit) instead of re-running the handler every time.
+    if (cacheStore && cacheKey && method === "GET" && !response.headers.has("set-cookie")) {
+      const stored = new Response(null, { status: 204, headers: new Headers(headers) });
+      const put = cacheStore.put(cacheKey, stored).catch(() => undefined);
+      if (exec) exec.waitUntil(put);
+    }
+    return response;
   }
   let payload: string;
   try {

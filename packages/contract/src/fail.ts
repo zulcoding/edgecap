@@ -64,7 +64,10 @@ const TITLES: Readonly<Record<ProblemStatus, string>> = {
 /**
  * Build a typed problem result. `code` is the stable machine-readable
  * identifier clients branch on; `detail` is human-readable and must never
- * contain secrets or stack traces.
+ * contain secrets or stack traces. One code format everywhere —
+ * construction, checker (EC115 on literals), and the generated Worker
+ * all enforce `[A-Za-z0-9_-]{1,64}` — so a code that constructs here
+ * can never collapse to a Worker 500 on the wire.
  */
 export function fail<const Status extends ProblemStatus, const Code extends string>(
   status: Status,
@@ -74,8 +77,9 @@ export function fail<const Status extends ProblemStatus, const Code extends stri
   if (!(status in TITLES)) {
     throw new RangeError(`fail status must be one of ${Object.keys(TITLES).join(", ")}, got ${status}`);
   }
-  if (code.length === 0) {
-    throw new RangeError("fail code must be a non-empty string");
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(code)) {
+    throw new RangeError(
+      `fail code must match [A-Za-z0-9_-]{1,64}, got ${JSON.stringify(code)}`);
   }
   const body: ProblemBody<Status, Code> = {
     type: "about:blank",
