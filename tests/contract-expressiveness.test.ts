@@ -12,8 +12,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { checkSourceFiles, RULES } from "../packages/checker/src/index.js";
+import { checkApp } from "../packages/cli/src/index.js";
 import {
   emitClient,
   emitWorker,
@@ -25,6 +26,9 @@ import {
 import { defineApp, fail, route, s } from "../packages/contract/src/index.js";
 import { createUmkmApp, umkmApp } from "../packages/template-umkm/src/index.js";
 import type { UmkmRepository } from "../packages/template-umkm/src/index.js";
+
+// Only the CLI's static checkApp is used here; don't load its dev runtime.
+vi.mock("../packages/dev/src/index.js", () => ({}));
 
 const obj = (shape: Record<string, ManifestSchema>) => ({ kind: "obj" as const, shape });
 const str = { kind: "str" as const, max: 128 };
@@ -43,7 +47,9 @@ function mroute(
   };
 }
 
+const DATE_HANDLER = `export function returnDate() { return new Date(0); }`;
 const HANDLERS = `
+${DATE_HANDLER}
 export function createItem(ctx) {
   if (ctx.input.body.name === "too-big") {
     return { kind: "problem", status: 413, body: { code: "media_too_large", detail: "over the cap" } };
@@ -399,6 +405,26 @@ describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () 
     expect(missing.status).toBe(404);
   });
 
+  it("rejects a Date result on a 204 route instead of silently dropping it", async () => {
+    const checked = checkApp({ dir: ".", entry: "src/app.ts", files: {
+      "src/app.ts": `
+        import { defineApp, route, s } from "@edgecap/contract";
+        import { returnDate } from "./handlers.js";
+        export default defineApp({ routes: [route({
+          method: "DELETE", path: "/date", auth: "public", cache: "none",
+          budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+          output: s.obj({}), status: 204, handler: returnDate,
+        })] });`,
+      "src/handlers.ts": DATE_HANDLER,
+    } });
+    expect(checked.diagnostics).toEqual([]);
+    expect(checked.ok).toBe(true);
+    const worker = await materialize(checked.manifest!);
+    const result = await worker.fetch(req("/date", { method: "DELETE" }), env);
+    expect(result.status).toBe(500);
+    await expect(result.json()).resolves.toMatchObject({ code: "internal_error" });
+  });
+
   it("default envelope stays RFC 9457 problem+json incl. fail 413/415 and 500 no-leak", async () => {
     const worker = await materialize(MANIFEST);
     const tooBig = await worker.fetch(req("/items", jsonPost({ name: "too-big" })), env);
@@ -476,25 +502,31 @@ describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () 
     expect(options.headers.get("allow")).toBe(wrongMethod.headers.get("allow"));
   });
 
-  it("handler 405 does not advertise HEAD via a refused GET, but keeps explicit HEAD", async () => {
+  it("handler 405 omits both GET and its fallback HEAD, but keeps independent routes", async () => {
+    const routeFor = (path: string, method: "GET" | "HEAD", name: string) =>
+      mroute({ method, path, handler: { file: "src/handlers.ts", name } });
     const worker = await materialize({
       version: 1,
       routes: [
-        ...["/fallback", "/explicit"].map((path) => mroute({
-          method: "GET", path, handler: { file: "src/handlers.ts", name: "refuseMethod" },
-        })),
-        mroute({ method: "HEAD", path: "/explicit", handler: { file: "src/handlers.ts", name: "plain" } }),
+        routeFor("/fallback", "GET", "refuseMethod"),
+        routeFor("/explicit-head", "GET", "refuseMethod"),
+        routeFor("/explicit-head", "HEAD", "plain"),
+        routeFor("/explicit-get", "GET", "plain"),
+        routeFor("/explicit-get", "HEAD", "refuseMethod"),
       ],
     });
     for (const [path, method, allow] of [
       ["/fallback", "GET", "OPTIONS"],
-      ["/fallback", "HEAD", "GET, OPTIONS"],
-      ["/explicit", "GET", "HEAD, OPTIONS"],
+      ["/fallback", "HEAD", "OPTIONS"],
+      ["/explicit-head", "GET", "HEAD, OPTIONS"],
+      ["/explicit-get", "HEAD", "GET, OPTIONS"],
     ] as const) {
       const refused = await worker.fetch(req(path, { method }), env);
       expect(refused.status).toBe(405);
       expect(refused.headers.get("allow")).toBe(allow);
     }
+    expect((await worker.fetch(req("/explicit-head", { method: "HEAD" }), env)).status).toBe(200);
+    expect((await worker.fetch(req("/explicit-get"), env)).status).toBe(200);
   });
 
   it("errorShape error: handler fail, validation, auth, CSRF, 500 all use {error}", async () => {
@@ -757,6 +789,61 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
       expect(extracted.manifest!.routes[0]).toMatchObject({ status: 204, output: obj({}) });
       expect(checked.diagnostics).toEqual([]);
     }
+  });
+
+  it.each([
+    ["the same bindings", true],
+    ["distinct const aliases", false],
+  ] as const)("checks a 204 schema and app config through star paths to %s", (_label, valid) => {
+    const diamond = (name: string) => ({
+      [`src/${name}-barrel.ts`]: `export * from "./${name}-left.js"; export * from "./${name}-right.js";`,
+      [`src/${name}-left.ts`]: `export { ${name} } from "./${name}.js";`,
+      [`src/${name}-right.ts`]: valid
+        ? `import { ${name} as value } from "./${name}.js"; export { value as ${name} };`
+        : `import { ${name} as value } from "./${name}.js"; export const ${name} = value;`,
+    });
+    const entry = "src/app.ts";
+    const files = {
+      [entry]: `
+        import { defineApp } from "@edgecap/contract";
+        import { config } from "./config-barrel.js";
+        export default defineApp(config);`,
+      ...diamond("config"),
+      ...diamond("empty"),
+      "src/empty.ts": 'import { s } from "@edgecap/contract"; export const empty = s.obj({});',
+      "src/config.ts": `
+        import { route } from "@edgecap/contract";
+        import { empty } from "./empty-barrel.js";
+        import { handler } from "./handlers.js";
+        const r = route({ method: "DELETE", path: "/items", auth: "public", cache: "none",
+          budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+          output: empty, status: 204, handler });
+        export const config = { routes: [r] } as const;`,
+      "src/handlers.ts": "export function handler() { return undefined; }",
+    };
+    if (valid) {
+      const extracted = extractManifest({ entry, files });
+      expect(extracted.ok).toBe(true);
+      expect(extracted.manifest!.routes[0]).toMatchObject({ status: 204, output: obj({}) });
+    }
+    const checked = checkApp({ dir: ".", entry, files });
+    expect(checked.diagnostics.map((d) => d.code).sort()).toEqual(valid ? [] : ["EC110", "EC115"]);
+    expect(checked.ok).toBe(valid);
+  });
+
+  it.each([
+    ["handler-local binding", "let empty = 0; empty += 1;", true],
+    ["outer binding", "[empty] = [];", false],
+    ["outer binding in a computed method name", "const obj = { [(empty = 0, 'method')](empty) {} };", false],
+  ] as const)("checks a 204 schema with an assignment to the %s", (_label, assignment, valid) => {
+    const entry = "src/app.ts";
+    const source = routeSrc("status: 204,", "empty", "handler").replace(
+      "export const app =", `const empty = s.obj({});\nfunction handler() {
+        ${assignment} return undefined;
+      }\nexport default`);
+    const checked = checkApp({ dir: ".", entry, files: { [entry]: source } });
+    expect(checked.diagnostics.map((d) => d.code)).toEqual(valid ? [] : ["EC115"]);
+    expect(checked.ok).toBe(valid);
   });
 
   it("app-level relaxed csrf warns; invalid values and 204 body are EC115", () => {
@@ -1117,6 +1204,19 @@ describe("generated Worker: file validation wire status + warm-cache status", ()
     };
     expect(manyEmptyBody.diagnostics.map((d) => d.code))
       .toContain("EC_VAL_FILE_TYPE");
+  });
+
+  it.each([
+    ["missing", {}],
+    ["non-string", { type: 42 }],
+  ])("keeps a %s file MIME field a 422 validation error", async (_label, metadata) => {
+    const worker = await materialize(uploadManifest);
+    const result = await upload(worker, { name: "a.png", data: b64([...PNG_HEAD, ...PNG_TAIL]), ...metadata });
+    expect(result.status).toBe(422);
+    await expect(result.json()).resolves.toMatchObject({
+      code: "validation_failed",
+      diagnostics: [expect.objectContaining({ code: "EC_VAL_TYPE", path: "body.file.type" })],
+    });
   });
 
   it.each([

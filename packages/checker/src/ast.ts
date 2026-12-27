@@ -219,8 +219,8 @@ interface ModuleCtx {
   exports: Map<string, ExportEntry>;
   ambiguousExports: Set<string>;
   starExports: string[];
-  /** Names assigned anywhere in the file: binding identity unproven. */
-  mutatedNames: Set<string>;
+  /** Assignment sites by name, for conservative or scope-aware lookups. */
+  assignmentsByName: Map<string, ts.Identifier[]>;
 }
 
 function diag(
@@ -1809,7 +1809,7 @@ function buildModule(file: SourceFileInput): ModuleCtx {
   return {
     file, sf, canon: canonicalPath(file.path), imports, delegates, ioFunctions,
     functions, ambiguousFunctions: ambiguous, exports, ambiguousExports,
-    starExports, mutatedNames: collectMutatedNames(sf),
+    starExports, assignmentsByName: collectAssignments(sf),
   };
 }
 
@@ -1900,59 +1900,63 @@ function collectExports(sf: ts.SourceFile): {
 }
 
 /** Every identifier rebound by an assignment target, incl. destructuring. */
-function collectAssignmentTargetNames(node: ts.Node, out: Set<string>): void {
+function visitAssignmentTargets(node: ts.Node, add: (id: ts.Identifier) => void): void {
   if (ts.isIdentifier(node)) {
-    out.add(node.text);
+    add(node);
   } else if (ts.isParenthesizedExpression(node)) {
-    collectAssignmentTargetNames(node.expression, out);
+    visitAssignmentTargets(node.expression, add);
   } else if (ts.isObjectLiteralExpression(node)) {
     // ({ handler } = obj) / ({ x: handler } = obj) / ({ handler = d } = obj)
     for (const prop of node.properties) {
       if (ts.isPropertyAssignment(prop)) {
-        collectAssignmentTargetNames(prop.initializer, out);
+        visitAssignmentTargets(prop.initializer, add);
       } else if (ts.isShorthandPropertyAssignment(prop)) {
-        out.add(prop.name.text);
+        add(prop.name);
       } else if (ts.isSpreadAssignment(prop)) {
-        collectAssignmentTargetNames(prop.expression, out);
+        visitAssignmentTargets(prop.expression, add);
       }
     }
   } else if (ts.isArrayLiteralExpression(node)) {
     // [handler] = [evil] / [...handler] = evil
-    for (const el of node.elements) collectAssignmentTargetNames(el, out);
+    for (const el of node.elements) visitAssignmentTargets(el, add);
   } else if (ts.isSpreadElement(node)) {
-    collectAssignmentTargetNames(node.expression, out);
+    visitAssignmentTargets(node.expression, add);
   } else if (ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
     // Destructuring default: [handler = fallback] / ({ x: handler = f })
-    collectAssignmentTargetNames(node.left, out);
+    visitAssignmentTargets(node.left, add);
   }
   // Property/element targets (handler.foo = ...) mutate a property,
   // not the handler binding identity itself.
 }
 
-/** Names whose binding is assigned after declaration anywhere in file. */
-function collectMutatedNames(sf: ts.SourceFile): Set<string> {
-  const out = new Set<string>();
+function collectAssignments(sf: ts.SourceFile): Map<string, ts.Identifier[]> {
+  const out = new Map<string, ts.Identifier[]>();
+  const add = (id: ts.Identifier): void => {
+    const targets = out.get(id.text);
+    if (targets) targets.push(id);
+    else out.set(id.text, [id]);
+  };
   const walk = (node: ts.Node): void => {
     if (ts.isBinaryExpression(node) &&
         node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
         node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-      collectAssignmentTargetNames(node.left, out);
+      visitAssignmentTargets(node.left, add);
     }
     // for (handler of [...]) / for ({ handler } of [...]) rebinds an
     // existing binding; a declaration list would shadow instead.
     if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
         !ts.isVariableDeclarationList(node.initializer)) {
-      collectAssignmentTargetNames(node.initializer, out);
+      visitAssignmentTargets(node.initializer, add);
     }
     if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
         (node.operator === ts.SyntaxKind.PlusPlusToken ||
           node.operator === ts.SyntaxKind.MinusMinusToken) &&
         ts.isIdentifier(node.operand)) {
-      out.add(node.operand.text);
+      add(node.operand);
     }
     if (ts.isDeleteExpression(node) && ts.isIdentifier(node.expression)) {
-      out.add(node.expression.text);
+      add(node.expression);
     }
     ts.forEachChild(node, walk);
   };
@@ -1983,7 +1987,7 @@ function resolveLocalHandler(
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
   seen: Set<string>,
 ): ResolvedHandler | undefined {
-  if (mod.mutatedNames.has(local) || mod.ambiguousFunctions.has(local)) return undefined;
+  if (mod.assignmentsByName.has(local) || mod.ambiguousFunctions.has(local)) return undefined;
   const fn = mod.functions.get(local);
   if (fn) return { mod, fn };
   const detail = mod.imports.details.get(local);
@@ -2221,11 +2225,17 @@ interface StaticExpression {
   expr: ts.Expression;
 }
 
+// Re-export identity is the declaration, not the dereferenced value:
+// `export const alias = value` creates a distinct ESM binding.
+type StaticBinding = StaticExpression & { binding: ts.Node };
+// undefined = not found along this path; null = ambiguous or not static.
+type StaticExport = StaticBinding | null | undefined;
+
 function resolveImportedStaticExpression(
   from: ModuleCtx, spec: string, original: string,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
   seen: Set<string>,
-): StaticExpression | undefined {
+): StaticExport {
   if (!spec.startsWith(".")) return undefined;
   const { resolved, escapes, explicitExtension } =
     resolveRelativeSpecifier(from.sf, spec);
@@ -2244,9 +2254,11 @@ function resolveLocalStaticExpression(
   mod: ModuleCtx, name: string,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
   seen: Set<string>,
-): StaticExpression | undefined {
+): StaticBinding | undefined {
   const key = `${mod.canon ?? mod.file.path}@${name}`;
-  if (seen.has(key) || mod.mutatedNames.has(name)) return undefined;
+  if (seen.has(key) || mod.assignmentsByName.get(name)?.some((id) => !shadowedAt(id, name))) {
+    return undefined;
+  }
   seen.add(key);
   let found: ts.VariableDeclaration | undefined;
   let count = 0;
@@ -2265,12 +2277,13 @@ function resolveLocalStaticExpression(
   if (count > 1) return undefined;
   if (count === 1) {
     if (found?.initializer === undefined) return undefined;
-    return resolveStaticExpression(mod, found.initializer, modulesByCanon, duplicatePaths, seen);
+    const value = resolveStaticExpression(mod, found.initializer, modulesByCanon, duplicatePaths, seen);
+    return value && { ...value, binding: found };
   }
   const detail = mod.imports.details.get(name);
   if (detail && !detail.namespace) {
     return resolveImportedStaticExpression(
-      mod, detail.spec, detail.original, modulesByCanon, duplicatePaths, seen);
+      mod, detail.spec, detail.original, modulesByCanon, duplicatePaths, seen) ?? undefined;
   }
   return undefined;
 }
@@ -2279,48 +2292,53 @@ function resolveExportedStaticExpression(
   mod: ModuleCtx, name: string,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
   seen: Set<string>,
-): StaticExpression | undefined {
+): StaticExport {
   const key = `${mod.canon ?? mod.file.path}#${name}`;
-  if (seen.has(key) || mod.ambiguousExports.has(name)) return undefined;
+  if (seen.has(key)) return undefined;
+  if (mod.ambiguousExports.has(name)) return null;
   seen.add(key);
   const entry = mod.exports.get(name);
   if (entry) {
+    if (name === "default") {
+      // An export default expression has its own synthetic binding.
+      for (const stmt of mod.sf.statements) {
+        if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+          const value = resolveStaticExpression(mod, stmt.expression, modulesByCanon, duplicatePaths, seen);
+          return value ? { ...value, binding: stmt } : null;
+        }
+      }
+    }
     if (entry.local !== undefined) {
       return resolveLocalStaticExpression(
-        mod, entry.local, modulesByCanon, duplicatePaths, seen);
+        mod, entry.local, modulesByCanon, duplicatePaths, seen) ?? null;
     }
     if (entry.spec !== undefined && entry.original !== undefined &&
         entry.original !== "*") {
       return resolveImportedStaticExpression(
-        mod, entry.spec, entry.original, modulesByCanon, duplicatePaths, seen);
+        mod, entry.spec, entry.original, modulesByCanon, duplicatePaths, seen) ?? null;
     }
-    if (name === "default") {
-      // export default { ... } / export default config (as const)
-      for (const stmt of mod.sf.statements) {
-        if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-          return resolveStaticExpression(mod, stmt.expression, modulesByCanon, duplicatePaths, seen);
-        }
-      }
-    }
-    return undefined;
+    return null;
   }
   if (name === "default") return undefined;
-  const found: StaticExpression[] = [];
+  let found: StaticBinding | undefined;
   for (const spec of mod.starExports) {
     const resolved = resolveImportedStaticExpression(
       mod, spec, name, modulesByCanon, duplicatePaths, new Set(seen));
-    if (resolved) found.push(resolved);
+    if (resolved === null || (resolved && found && resolved.binding !== found.binding)) return null;
+    if (resolved) found = resolved;
   }
-  return found.length === 1 ? found[0] : undefined;
+  return found;
 }
 
 /** Is `name` shadowed by a nested binding enclosing `node`? */
 function shadowedAt(node: ts.Node, name: string): boolean {
+  let child = node;
   let cursor: ts.Node | undefined = node.parent;
   while (cursor !== undefined && !ts.isSourceFile(cursor)) {
     if (isFunctionLikeNode(cursor)) {
       const fn = cursor as ts.FunctionLikeDeclaration;
-      if (fn.parameters.some((p) => bindingNames(p.name).includes(name))) {
+      // A computed method/accessor name runs outside its parameter scope.
+      if (child !== fn.name && fn.parameters.some((p) => bindingNames(p.name).includes(name))) {
         return true;
       }
     }
@@ -2345,6 +2363,7 @@ function shadowedAt(node: ts.Node, name: string): boolean {
             stmt.name?.text === name) return true;
       }
     }
+    child = cursor;
     cursor = cursor.parent;
   }
   return false;
@@ -2371,7 +2390,7 @@ function resolveStaticExpression(
     if (member === undefined || !detail?.namespace ||
         shadowedAt(node.expression, node.expression.text)) return undefined;
     return resolveImportedStaticExpression(
-      mod, detail.spec, member, modulesByCanon, duplicatePaths, seen);
+      mod, detail.spec, member, modulesByCanon, duplicatePaths, seen) ?? undefined;
   }
   return { mod, expr: node };
 }
@@ -3620,7 +3639,7 @@ function verifyRepositoryCapabilityUncached(
 function localConstObject(
   mod: ModuleCtx, name: string,
 ): { mod: ModuleCtx; object: ts.ObjectLiteralExpression } | undefined {
-  if (mod.mutatedNames.has(name)) return undefined;
+  if (mod.assignmentsByName.has(name)) return undefined;
   let found: ts.ObjectLiteralExpression | undefined;
   for (const stmt of mod.sf.statements) {
     if (!ts.isVariableStatement(stmt) ||
@@ -3831,7 +3850,7 @@ function analyzeCapabilityBindings(
       ts.forEachChild(node, walkCtx);
     };
     walkCtx(fn.body);
-    if (ctxBindings > 0 || mod.mutatedNames.has(ctxName)) {
+    if (ctxBindings > 0 || mod.assignmentsByName.has(ctxName)) {
       out.repoMethods = undefined; out.depsMethods = undefined; out.repositoryResolvers.clear(); return out;
     }
   }
@@ -3881,7 +3900,7 @@ function analyzeCapabilityBindings(
   // parameter, catch) means a call site may not reach the governed
   // value, so the name proves nothing.
   for (const [name, candidate] of candidates) {
-    if (mod.mutatedNames.has(name)) continue;
+    if (mod.assignmentsByName.has(name)) continue;
     let bindings = 0;
     const walk = (node: ts.Node): void => {
       if (ts.isVariableDeclaration(node) && bindingNames(node.name).includes(name)) {

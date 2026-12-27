@@ -796,7 +796,7 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
   const methods = new Set(pathMatches.map((m) => m.route.method));
   const allowHeader = (refused?: string): string => {
     const allow = [...methods].filter((candidate) => candidate !== refused);
-    if (allow.includes("GET") && !methods.has("HEAD") && refused !== "HEAD") allow.push("HEAD");
+    if (allow.includes("GET") && !methods.has("HEAD")) allow.push("HEAD");
     allow.push("OPTIONS");
     return allow.sort().join(", ");
   };
@@ -960,8 +960,9 @@ async function __edgecap_worker_dispatchMatched(
       return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
     }
     const detail = result.body["detail"];
-    // Keep the matched-path siblings, but not the method just refused.
-    const extra = status === 405 ? { allow: allowHeader(method) } : undefined;
+    // Exclude the refusing route's method. For a fallback HEAD that
+    // also removes its source GET and therefore the implicit HEAD.
+    const extra = status === 405 ? { allow: allowHeader(route.method) } : undefined;
     return __edgecap_worker_problem(status, code, extra,
       typeof detail === "string" && detail.length <= 256 ? detail : undefined,
       undefined, route.errorShape);
@@ -971,10 +972,10 @@ async function __edgecap_worker_dispatchMatched(
   }
   if (route.status === 204) {
     // No Content is enforced, not just declared: only undefined or an
-    // empty object may succeed, and no body/content-type is sent.
+    // empty plain object may succeed, and no body/content-type is sent.
+    const proto = typeof result === "object" && result !== null ? Object.getPrototypeOf(result) : undefined;
     const empty = result === undefined ||
-      (typeof result === "object" && result !== null && !Array.isArray(result) &&
-       Object.keys(result).length === 0);
+      ((proto === Object.prototype || proto === null) && Reflect.ownKeys(result as object).length === 0);
     if (!empty) {
       return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
     }
