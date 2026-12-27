@@ -2215,34 +2215,17 @@ function checkErrorShapeAndCsrf(
   }
 }
 
-/**
- * defineApp config props in every extractor-supported static form:
- * inline object literal, `as const`/`satisfies`/parenthesized literal,
- * a top-level unmutated `const config = { ... }` (alias chains
- * included), or an imported const config from a supplied relative
- * module (named/default/namespace member, barrel re-export chains
- * included). Mutable, shadowed, unsupplied, computed, or spread
- * configs stay unproven (undefined -> EC110 in safe mode), matching
- * what the extractor can statically register.
- */
-interface ConfigProps {
-  props: Map<string, ts.Expression>;
-  /** Source file declaring the config object literal (diagnostic origin). */
-  sf: ts.SourceFile;
+/** A static expression with its declaring module for further lookups. */
+interface StaticExpression {
+  mod: ModuleCtx;
+  expr: ts.Expression;
 }
 
-function configPropsOf(
-  mod: ModuleCtx, node: ts.ObjectLiteralExpression,
-): ConfigProps | undefined {
-  const props = objectProps(node);
-  return props ? { props, sf: mod.sf } : undefined;
-}
-
-function resolveImportedConfigProps(
+function resolveImportedStaticExpression(
   from: ModuleCtx, spec: string, original: string,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
   seen: Set<string>,
-): ConfigProps | undefined {
+): StaticExpression | undefined {
   if (!spec.startsWith(".")) return undefined;
   const { resolved, escapes, explicitExtension } =
     resolveRelativeSpecifier(from.sf, spec);
@@ -2253,15 +2236,15 @@ function resolveImportedConfigProps(
   if (canon === undefined || duplicatePaths.has(canon)) return undefined;
   const target = modulesByCanon.get(canon);
   return target
-    ? resolveExportedConfigProps(target, original, modulesByCanon, duplicatePaths, seen)
+    ? resolveExportedStaticExpression(target, original, modulesByCanon, duplicatePaths, seen)
     : undefined;
 }
 
-function resolveLocalConfigProps(
+function resolveLocalStaticExpression(
   mod: ModuleCtx, name: string,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
   seen: Set<string>,
-): ConfigProps | undefined {
+): StaticExpression | undefined {
   const key = `${mod.canon ?? mod.file.path}@${name}`;
   if (seen.has(key) || mod.mutatedNames.has(name)) return undefined;
   seen.add(key);
@@ -2282,62 +2265,51 @@ function resolveLocalConfigProps(
   if (count > 1) return undefined;
   if (count === 1) {
     if (found?.initializer === undefined) return undefined;
-    const init = unwrapExpression(found.initializer);
-    if (ts.isObjectLiteralExpression(init)) return configPropsOf(mod, init);
-    if (ts.isIdentifier(init)) {
-      return resolveLocalConfigProps(
-        mod, init.text, modulesByCanon, duplicatePaths, seen);
-    }
-    return undefined;
+    return resolveStaticExpression(mod, found.initializer, modulesByCanon, duplicatePaths, seen);
   }
   const detail = mod.imports.details.get(name);
   if (detail && !detail.namespace) {
-    return resolveImportedConfigProps(
+    return resolveImportedStaticExpression(
       mod, detail.spec, detail.original, modulesByCanon, duplicatePaths, seen);
   }
   return undefined;
 }
 
-function resolveExportedConfigProps(
+function resolveExportedStaticExpression(
   mod: ModuleCtx, name: string,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
   seen: Set<string>,
-): ConfigProps | undefined {
+): StaticExpression | undefined {
   const key = `${mod.canon ?? mod.file.path}#${name}`;
   if (seen.has(key) || mod.ambiguousExports.has(name)) return undefined;
   seen.add(key);
   const entry = mod.exports.get(name);
   if (entry) {
     if (entry.local !== undefined) {
-      return resolveLocalConfigProps(
+      return resolveLocalStaticExpression(
         mod, entry.local, modulesByCanon, duplicatePaths, seen);
     }
     if (entry.spec !== undefined && entry.original !== undefined &&
         entry.original !== "*") {
-      return resolveImportedConfigProps(
+      return resolveImportedStaticExpression(
         mod, entry.spec, entry.original, modulesByCanon, duplicatePaths, seen);
     }
     if (name === "default") {
       // export default { ... } / export default config (as const)
       for (const stmt of mod.sf.statements) {
         if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-          const expr = unwrapExpression(stmt.expression);
-          if (ts.isObjectLiteralExpression(expr)) return configPropsOf(mod, expr);
-          if (ts.isIdentifier(expr)) {
-            return resolveLocalConfigProps(
-              mod, expr.text, modulesByCanon, duplicatePaths, seen);
-          }
+          return resolveStaticExpression(mod, stmt.expression, modulesByCanon, duplicatePaths, seen);
         }
       }
     }
     return undefined;
   }
   if (name === "default") return undefined;
-  const found: ConfigProps[] = [];
+  const found: StaticExpression[] = [];
   for (const spec of mod.starExports) {
-    const resolved = resolveImportedConfigProps(
+    const resolved = resolveImportedStaticExpression(
       mod, spec, name, modulesByCanon, duplicatePaths, new Set(seen));
-    if (resolved && !found.includes(resolved)) found.push(resolved);
+    if (resolved) found.push(resolved);
   }
   return found.length === 1 ? found[0] : undefined;
 }
@@ -2378,17 +2350,18 @@ function shadowedAt(node: ts.Node, name: string): boolean {
   return false;
 }
 
-function defineAppConfigProps(
+/** Unwrap static expressions and follow unshadowed, top-level const aliases. */
+function resolveStaticExpression(
   mod: ModuleCtx, arg: ts.Expression | undefined,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
-): ConfigProps | undefined {
+  seen = new Set<string>(),
+): StaticExpression | undefined {
   if (arg === undefined) return undefined;
   const node = unwrapExpression(arg);
-  if (ts.isObjectLiteralExpression(node)) return configPropsOf(mod, node);
   if (ts.isIdentifier(node)) {
     if (shadowedAt(node, node.text)) return undefined;
-    return resolveLocalConfigProps(
-      mod, node.text, modulesByCanon, duplicatePaths, new Set());
+    return resolveLocalStaticExpression(
+      mod, node.text, modulesByCanon, duplicatePaths, seen);
   }
   if ((ts.isPropertyAccessExpression(node) ||
        ts.isElementAccessExpression(node)) &&
@@ -2397,10 +2370,10 @@ function defineAppConfigProps(
     const detail = mod.imports.details.get(node.expression.text);
     if (member === undefined || !detail?.namespace ||
         shadowedAt(node.expression, node.expression.text)) return undefined;
-    return resolveImportedConfigProps(
-      mod, detail.spec, member, modulesByCanon, duplicatePaths, new Set());
+    return resolveImportedStaticExpression(
+      mod, detail.spec, member, modulesByCanon, duplicatePaths, seen);
   }
-  return undefined;
+  return { mod, expr: node };
 }
 
 function checkDefineAppConfig(
@@ -2408,22 +2381,23 @@ function checkDefineAppConfig(
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
 ): void {
   const sf = mod.sf;
-  const resolved = defineAppConfigProps(
+  const resolved = resolveStaticExpression(
     mod, node.arguments[0], modulesByCanon, duplicatePaths);
-  if (!resolved) {
+  const props = objectProps(resolved?.expr);
+  if (!resolved || !props) {
     if (safeMode) out.push(diag(sf, node, "EC110", "error",
       "defineApp() config is not a static object literal or top-level const config: app errorShape/csrf policy is UNPROVEN.",
       "Write defineApp({ routes: [...], errorShape?, csrf? }) inline, or pass a top-level/imported const config object literal from a supplied file, with literal policy fields."));
     return;
   }
-  for (const key of resolved.props.keys()) {
+  for (const key of props.keys()) {
     if (!APP_FIELDS.has(key)) {
       out.push(diag(sf, node, "EC115", "error",
         `defineApp() declares unknown field ${JSON.stringify(key)}: it is ignored at runtime, so a typo here silently drops policy.`,
         "defineApp fields are routes, errorShape, csrf; fix the spelling or remove the field."));
     }
   }
-  checkErrorShapeAndCsrf(resolved.sf, resolved.props, out, safeMode, "defineApp()");
+  checkErrorShapeAndCsrf(resolved.mod.sf, props, out, safeMode, "defineApp()");
 }
 
 /**
@@ -2474,14 +2448,26 @@ function check204HandlerReturns(
   for (const expr of returns) inspect(expr);
 }
 
-/** Inline `s.obj({})` (or `ec.s.obj({})`): the only 204 output shape. */
-function isEmptyObjSchema(node: ts.Expression | undefined): boolean {
-  if (!node || !ts.isCallExpression(node)) return false;
-  if (!ts.isPropertyAccessExpression(node.expression) ||
-      node.expression.name.text !== "obj") return false;
-  const arg = node.arguments[0];
-  return node.arguments.length === 1 && arg !== undefined &&
-    ts.isObjectLiteralExpression(arg) && arg.properties.length === 0;
+/** A 204 output must resolve to `s.obj` with an empty object shape. */
+function isEmptyObjSchema(
+  mod: ModuleCtx, output: ts.Expression | undefined,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+): boolean {
+  const schema = resolveStaticExpression(mod, output, modulesByCanon, duplicatePaths);
+  if (!schema || !ts.isCallExpression(schema.expr)) return false;
+  const call = schema.expr;
+  if (!ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== "obj" ||
+      call.arguments.length !== 1) return false;
+  const receiver = call.expression.expression;
+  const namespace = ts.isPropertyAccessExpression(receiver) && receiver.name.text === "s";
+  const binding = namespace ? receiver.expression : receiver;
+  if (!ts.isIdentifier(binding) || shadowedAt(binding, binding.text)) return false;
+  const imported = schema.mod.imports.details.get(binding.text);
+  if (!imported || !isContractSpecifier(imported.spec) ||
+      (namespace ? !imported.namespace : imported.original !== "s")) return false;
+  const shape = resolveStaticExpression(schema.mod, call.arguments[0], modulesByCanon, duplicatePaths);
+  return shape !== undefined && ts.isObjectLiteralExpression(shape.expr) &&
+    shape.expr.properties.length === 0;
 }
 
 function checkEdgecapRoute(
@@ -2555,10 +2541,11 @@ function checkEdgecapRoute(
       out.push(diag(sf, statusNode, "EC115", "error",
         `route() status ${status} is not an expressible success status (redirects need a Location the contract cannot express yet).`,
         "Use status: 201 for creates, 202 for accepted work, 204 for no-content, or omit status for 200."));
-    } else if (status === 204 && !isEmptyObjSchema(props.get("output"))) {
+    } else if (status === 204 &&
+        !isEmptyObjSchema(mod, props.get("output"), modulesByCanon, duplicatePaths)) {
       out.push(diag(sf, props.get("output") ?? statusNode, "EC115", "error",
-        "route() status 204 (No Content) declares a body output schema: a 204 response has no body to describe or send.",
-        "Set output: s.obj({}) inline and return undefined from the handler, or declare a body-carrying status (200/201/202)."));
+        "route() status 204 (No Content) requires an empty object output schema: a 204 response has no body to describe or send.",
+        "Set output: s.obj({}) (inline or through a static const) and return undefined from the handler, or declare a body-carrying status (200/201/202)."));
     }
   }
   checkErrorShapeAndCsrf(sf, props, out, safeMode, "route()");

@@ -432,7 +432,8 @@ class Codegen {
           `  }`,
           `  const type = v["type"];`,
           `  const allowedTypes = new Set(${q(types)});`,
-          `  if (typeof type !== "string" || !allowedTypes.has(type)) {`,
+          `  const typeAllowed = typeof type === "string" && allowedTypes.has(type);`,
+          `  if (!typeAllowed) {`,
           `    __edgecap_validators_fail(d, "EC_VAL_FILE_TYPE", p + ".type", ${q(`expected one of: ${types.join(", ")}`)}, ${q(`send an image of type: ${types.join(", ")}`)});`,
           `    bad = true;`,
           `  }`,
@@ -441,25 +442,15 @@ class Codegen {
           `    __edgecap_validators_fail(d, "EC_VAL_TYPE", p + ".data", "expected canonical base64 string", "base64-encode the file bytes");`,
           `    return __edgecap_validators_FAIL;`,
           `  }`,
-          // Canonical base64 length ceiling checked before decoding so
-          // an oversize payload never allocates the decoded buffer.
-          `  const maxEncoded = ${4 * Math.ceil((schema.max as number) / 3)};`,
-          `  if (data.length > maxEncoded) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FILE_TOO_LARGE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
-          `    return __edgecap_validators_FAIL;`,
-          `  }`,
+          // Prove canonical encoding and exact decoded length before
+          // allocating; malformed data is never a decoded oversize.
+          `  const size = __edgecap_validators_base64Size(data);`,
+          `  if (size === null) return __edgecap_validators_fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
+          `  if (size > ${schema.max}) return __edgecap_validators_fail(d, "EC_VAL_FILE_TOO_LARGE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
+          `  if (size === 0) return __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", "file must be at least 1 byte", "send a non-empty image file");`,
           `  const bytes = __edgecap_validators_decodeBase64(data);`,
-          `  if (bytes === null) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
-          `    return __edgecap_validators_FAIL;`,
-          `  }`,
-          `  if (bytes.length > ${schema.max}) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FILE_TOO_LARGE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
-          `    bad = true;`,
-          `  } else if (bytes.length < 1) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", "file must be at least 1 byte", "send a non-empty image file");`,
-          `    bad = true;`,
-          `  } else if (!bad && !__edgecap_validators_magicMatches(type as string, bytes)) {`,
+          `  if (bytes === null) return __edgecap_validators_fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
+          `  if (typeAllowed && !__edgecap_validators_magicMatches(type, bytes)) {`,
           `    __edgecap_validators_fail(d, "EC_VAL_FILE_MAGIC", p + ".data", "file bytes do not match the declared image type", "send real image bytes matching the declared type; renamed or polyglot files are rejected");`,
           `    bad = true;`,
           `  }`,
@@ -560,7 +551,7 @@ function __edgecap_validators_has(v: Record<string, unknown>, key: string): bool
   return Object.prototype.hasOwnProperty.call(v, key);
 }
 
-function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
+function __edgecap_validators_base64Size(data: string): number | null {
   if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return null;
   // Canonical form only, checked in O(1) at the tail: with one "="
   // the last meaningful char carries 2 unused bits, with "==" it
@@ -568,13 +559,17 @@ function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
   // (Re-encoding the whole payload to compare cost ~19ms CPU at
   // 256KiB in the 2026-12-26 live spike -- over the 10ms Free
   // limit by itself. Alphabet/padding shape is proven by the regex
-  // above; atob below rejects anything else.)
+  // above.)
   const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
   if (pad > 0) {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const lastValue = alphabet.indexOf(data[data.length - pad - 1] as string);
     if (lastValue < 0 || (lastValue & (pad === 1 ? 0b11 : 0b1111)) !== 0) return null;
   }
+  return (data.length / 4) * 3 - pad;
+}
+
+function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
   // Native decode where the runtime offers it (workerd does):
   // strict last-chunk handling also rejects non-canonical padding
   // bits. The regex above already rejected whitespace/alternate

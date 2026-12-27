@@ -74,9 +74,11 @@ export function fail<const Status extends ProblemStatus, const Code extends stri
   code: Code,
   detail?: string,
 ): FailResult<Status, Code> {
-  if (!(status in TITLES)) {
+  if (typeof status !== "number") throw new TypeError("fail status must be a number");
+  if (!Object.prototype.hasOwnProperty.call(TITLES, status)) {
     throw new RangeError(`fail status must be one of ${Object.keys(TITLES).join(", ")}, got ${status}`);
   }
+  if (typeof code !== "string") throw new TypeError("fail code must be a string");
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(code)) {
     throw new RangeError(
       `fail code must match [A-Za-z0-9_-]{1,64}, got ${JSON.stringify(code)}`);

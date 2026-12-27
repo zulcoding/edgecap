@@ -55,8 +55,11 @@ export function createItem(ctx) {
   if (ctx.input.body.name === "method") {
     return { kind: "problem", status: 405, body: { code: "method_not_allowed" } };
   }
-  if (ctx.input.body.name === "bad-code") {
+  if (ctx.input.body.name === "hyphen-code") {
     return { kind: "problem", status: 415, body: { code: "unsupported-media-type" } };
+  }
+  if (ctx.input.body.name === "numeric-code") {
+    return { kind: "problem", status: 415, body: { code: 123 } };
   }
   return { id: "1", name: ctx.input.body.name };
 }
@@ -74,6 +77,7 @@ export function counted204() {
 }
 export function queueJob() { return { queued: true }; }
 export function plain() { return { ok: true }; }
+export function refuseMethod() { return { kind: "problem", status: 405, body: { code: "method_not_allowed" } }; }
 export function mutate() { return { ok: true }; }
 export function errRoute(ctx) {
   if (ctx.input.body?.name === "boom") throw new Error("secret-db-password-hunter2");
@@ -230,6 +234,15 @@ describe("contract runtime: status / errorShape / csrf / fail", () => {
     expect(() => fail(418, "teapot")).toThrow(RangeError);
     // @ts-expect-error redirect is not a failure status.
     expect(() => fail(302, "elsewhere")).toThrow(RangeError);
+  });
+
+  it("fail() rejects status and code values that only pass by coercion", () => {
+    // Model a JavaScript or otherwise untyped caller.
+    const untyped = fail as (status: unknown, code: unknown) => unknown;
+    expect(() => untyped(415, 123)).toThrow(TypeError);
+    expect(() => untyped(415, new String("valid_code"))).toThrow(TypeError);
+    expect(() => untyped("415", "valid_code")).toThrow(TypeError);
+    expect(() => untyped(new Number(415), "valid_code")).toThrow(TypeError);
   });
 });
 
@@ -406,14 +419,16 @@ describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () 
     expect(invalidBody).toMatchObject({ code: "validation_failed", status: 422 });
     expect(Array.isArray(invalidBody["diagnostics"])).toBe(true);
     // Hyphenated fail code is wire-valid, never collapsed to 500.
-    const badCode = await worker.fetch(req("/items", jsonPost({ name: "bad-code" })), env);
-    expect(badCode.status).toBe(415);
-    await expect(badCode.json()).resolves.toMatchObject({ code: "unsupported-media-type" });
+    const hyphenCode = await worker.fetch(req("/items", jsonPost({ name: "hyphen-code" })), env);
+    expect(hyphenCode.status).toBe(415);
+    await expect(hyphenCode.json()).resolves.toMatchObject({ code: "unsupported-media-type" });
+    const numericCode = await worker.fetch(req("/items", jsonPost({ name: "numeric-code" })), env);
+    expect(numericCode.status).toBe(500);
+    await expect(numericCode.json()).resolves.toMatchObject({ code: "internal_error" });
     const method = await worker.fetch(req("/items", jsonPost({ name: "method" })), env);
     expect(method.status).toBe(405);
-    // Handler 405 Allow names sibling methods on the same path
-    // (GET /items exists beside POST /items), plus HEAD/OPTIONS.
-    expect(method.headers.get("allow")).toBe("GET, HEAD, OPTIONS, POST");
+    // Keep the sibling GET and its implicit HEAD, not the refused POST.
+    expect(method.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
     const boom = await worker.fetch(req("/items", jsonPost({ name: "boom" })), env);
     expect(boom.status).toBe(500);
     expect(await boom.text()).not.toContain("hunter2");
@@ -424,8 +439,7 @@ describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () 
 
   it("handler 405 Allow covers overlapping static/param routes matching the path", async () => {
     // POST /items/new (static) overlaps GET+DELETE /items/:id (param):
-    // a handler-decided 405 on the static route must name every method
-    // the concrete path matches, exactly like dispatch-level 405.
+    // a handler-decided 405 keeps the overlapping siblings but not POST.
     const manifest: Manifest = {
       version: 1,
       routes: [
@@ -451,12 +465,36 @@ describe("generated Worker: status, error shape, CSRF matrix, fail 413/415", () 
     const worker = await materialize(manifest);
     const method = await worker.fetch(req("/items/new", jsonPost({ name: "method" })), env);
     expect(method.status).toBe(405);
-    expect(method.headers.get("allow")).toBe("DELETE, GET, HEAD, OPTIONS, POST");
-    // Dispatch-level 405 for the same concrete path agrees.
+    expect(method.headers.get("allow")).toBe("DELETE, GET, HEAD, OPTIONS");
+    // A dispatcher rejection or OPTIONS still advertises declared POST.
     const wrongMethod = await worker.fetch(
       req("/items/new", { method: "PUT" }), env);
     expect(wrongMethod.status).toBe(405);
     expect(wrongMethod.headers.get("allow")).toBe("DELETE, GET, HEAD, OPTIONS, POST");
+    const options = await worker.fetch(req("/items/new", { method: "OPTIONS" }), env);
+    expect(options.status).toBe(204);
+    expect(options.headers.get("allow")).toBe(wrongMethod.headers.get("allow"));
+  });
+
+  it("handler 405 does not advertise HEAD via a refused GET, but keeps explicit HEAD", async () => {
+    const worker = await materialize({
+      version: 1,
+      routes: [
+        ...["/fallback", "/explicit"].map((path) => mroute({
+          method: "GET", path, handler: { file: "src/handlers.ts", name: "refuseMethod" },
+        })),
+        mroute({ method: "HEAD", path: "/explicit", handler: { file: "src/handlers.ts", name: "plain" } }),
+      ],
+    });
+    for (const [path, method, allow] of [
+      ["/fallback", "GET", "OPTIONS"],
+      ["/fallback", "HEAD", "GET, OPTIONS"],
+      ["/explicit", "GET", "HEAD, OPTIONS"],
+    ] as const) {
+      const refused = await worker.fetch(req(path, { method }), env);
+      expect(refused.status).toBe(405);
+      expect(refused.headers.get("allow")).toBe(allow);
+    }
   });
 
   it("errorShape error: handler fail, validation, auth, CSRF, 500 all use {error}", async () => {
@@ -691,6 +729,34 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
     expect(relaxed.diagnostics[0]!.fix).toContain("strict");
     expect(RULES.find((r) => r.code === "EC206")?.severity).toBe("warning");
     expect(RULES.find((r) => r.code === "EC115")?.severity).toBe("error");
+  });
+
+  it.each([
+    ["parenthesized", "(s.obj(({})))", "", true],
+    ["asserted", "(s.obj({} as const) as ReturnType<typeof s.obj<{}>>)", "", true],
+    ["local aliases", "empty", "const shape = {} as const; const schema = s.obj(shape); const empty = schema;", true],
+    ["imported alias", "empty", 'import { empty } from "./empty.js";', true],
+    ["nonempty alias", "nonempty", "const nonempty = s.obj({ ok: s.bool() });", false],
+    ["non-contract builder", "other.obj({})", "const other = { obj: () => s.obj({ ok: s.bool() }) };", false],
+  ])("agrees with extraction for a 204 output using %s", (_label, output, declarations, valid) => {
+    const source = routeSrc("status: 204,", output, "handler").replace(
+      "export const app =", `${declarations}\nexport function handler() { return undefined; }\nexport default`);
+    const files = {
+      "src/app.ts": source,
+      "src/empty.ts": 'import * as ec from "@edgecap/contract"; export const empty = ec.s.obj({});',
+    };
+    const extracted = extractManifest({ entry: "src/app.ts", files });
+    const checked = checkSourceFiles({
+      files: Object.entries(files).map(([path, source]) => ({ path, source })),
+    });
+    if (!valid) {
+      expect(extracted.ok).toBe(false);
+      expect(checked.diagnostics.map((d) => d.code)).toEqual(["EC115"]);
+    } else {
+      expect(extracted.ok).toBe(true);
+      expect(extracted.manifest!.routes[0]).toMatchObject({ status: 204, output: obj({}) });
+      expect(checked.diagnostics).toEqual([]);
+    }
   });
 
   it("app-level relaxed csrf warns; invalid values and 204 body are EC115", () => {
@@ -1051,6 +1117,21 @@ describe("generated Worker: file validation wire status + warm-cache status", ()
     };
     expect(manyEmptyBody.diagnostics.map((d) => d.code))
       .toContain("EC_VAL_FILE_TYPE");
+  });
+
+  it.each([
+    ["magic mismatch with an unknown key", { extra: true }, b64([0xff, 0xd8, 0xff, 0xd9]), 415, "EC_VAL_FILE_MAGIC"],
+    ["magic mismatch with an invalid name", { name: "../a.png" }, b64([0xff, 0xd8, 0xff, 0xd9]), 415, "EC_VAL_FILE_MAGIC"],
+    ["valid image with an unknown key", { extra: true }, b64([...PNG_HEAD, ...PNG_TAIL]), 422, "EC_VAL_UNKNOWN_KEY"],
+    ["over-length malformed alphabet", {}, "!".repeat(32), 422, "EC_VAL_FORMAT"],
+    ["over-length noncanonical pad bits", {}, "A".repeat(29) + "B==", 422, "EC_VAL_FORMAT"],
+    ["over-length canonical base64", {}, b64([...PNG_HEAD, 0, 0, ...PNG_TAIL]), 413, "EC_VAL_FILE_TOO_LARGE"],
+  ])("classifies %s by the real validation failure", async (_label, metadata, data, status, code) => {
+    const worker = await materialize(uploadManifest);
+    const result = await upload(worker, { name: "a.png", type: "image/png", data, ...metadata });
+    expect(result.status).toBe(status);
+    const body = (await result.json()) as { diagnostics: Array<{ code: string }> };
+    expect(body.diagnostics.map((d) => d.code)).toContain(code);
   });
 
   it("warm previous-generation edge cache cannot override declared status (GET+HEAD)", async () => {

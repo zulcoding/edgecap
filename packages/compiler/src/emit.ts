@@ -792,19 +792,19 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
     return __edgecap_worker_problem(404, "not_found");
   }
 
-  // One matched-path method set for every Allow this dispatch emits
-  // (OPTIONS, dispatch 405, handler-decided 405): overlapping routes
-  // all count — a static /items/new and a param /items/:id both match
-  // the concrete path, so both methods belong in Allow.
-  const allow = [...new Set(pathMatches.map((m) => m.route.method))];
-  if (allow.includes("GET") && !allow.includes("HEAD")) allow.push("HEAD");
-  allow.push("OPTIONS");
-  const allowHeader = allow.sort().join(", ");
+  // All routes matching the concrete path count (including overlaps).
+  const methods = new Set(pathMatches.map((m) => m.route.method));
+  const allowHeader = (refused?: string): string => {
+    const allow = [...methods].filter((candidate) => candidate !== refused);
+    if (allow.includes("GET") && !methods.has("HEAD") && refused !== "HEAD") allow.push("HEAD");
+    allow.push("OPTIONS");
+    return allow.sort().join(", ");
+  };
   if (method === "OPTIONS") {
     return new Response(null, {
       status: 204,
       headers: __edgecap_worker_securityHeaders(new Headers({
-        allow: allowHeader, "cache-control": "no-store",
+        allow: allowHeader(), "cache-control": "no-store",
       })),
     });
   }
@@ -813,7 +813,7 @@ async function __edgecap_worker_dispatch(request: Request, env: __edgecap_worker
   const match = pathMatches.find((m) => m.route.method === method) ??
     (method === "HEAD" ? pathMatches.find((m) => m.route.method === "GET") : undefined);
   if (!match) {
-    return __edgecap_worker_problem(405, "method_not_allowed", { allow: allowHeader }, undefined, undefined, __edgecap_worker_APP_ERROR_SHAPE);
+    return __edgecap_worker_problem(405, "method_not_allowed", { allow: allowHeader() }, undefined, undefined, __edgecap_worker_APP_ERROR_SHAPE);
   }
   const route = match.route;
   try {
@@ -833,7 +833,7 @@ async function __edgecap_worker_dispatchMatched(
   request: Request, env: __edgecap_worker_Env,
   exec: __edgecap_worker_ExecCtx | undefined, url: URL, method: string,
   segments: string[], route: __edgecap_worker_Route,
-  params: Record<string, string>, allowHeader: string,
+  params: Record<string, string>, allowHeader: (refused: string) => string,
 ): Promise<Response> {
   // Auth and CSRF run before the body is touched: an unauthenticated
   // oversized body is rejected without a single byte being read.
@@ -955,14 +955,13 @@ async function __edgecap_worker_dispatchMatched(
   if (__edgecap_worker_isProblemResult(result)) {
     const status = result.status;
     const code = result.body["code"];
-    if (!(status in __edgecap_worker_TITLES) || typeof code !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(code)) {
+    if (!Object.prototype.hasOwnProperty.call(__edgecap_worker_TITLES, status) ||
+        typeof code !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(code)) {
       return __edgecap_worker_problem(500, "internal_error", undefined, undefined, undefined, route.errorShape);
     }
     const detail = result.body["detail"];
-    // A handler-decided 405 still owes an Allow header (RFC 9110):
-    // reuse the matched-path method set from dispatch, so overlapping
-    // static/param routes (/items/new beside /items/:id) all count.
-    const extra = status === 405 ? { allow: allowHeader } : undefined;
+    // Keep the matched-path siblings, but not the method just refused.
+    const extra = status === 405 ? { allow: allowHeader(method) } : undefined;
     return __edgecap_worker_problem(status, code, extra,
       typeof detail === "string" && detail.length <= 256 ? detail : undefined,
       undefined, route.errorShape);
