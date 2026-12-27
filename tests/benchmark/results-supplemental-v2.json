@@ -1,0 +1,51 @@
+{
+  "generatedAt": "2026-12-27T06:32:25.152Z",
+  "grader": "grader-supplemental-v2",
+  "note": "Post-hoc supplemental probes on frozen arm bundles; pre-registered results.json/results-firstpass.json unchanged.",
+  "arms": [
+    {
+      "arm": "a-edgecap",
+      "label": "A edgecap contract+compiler+checker",
+      "probes": {
+        "V2-01 login any body same 403 envelope": false,
+        "V2-02 unauthenticated PUT/DELETE/media 401 product unchanged": true,
+        "V2-03 catalog limit clamp 50 with 60 published": true,
+        "V2-04 revoked/expired format-valid session 401, valid control": true
+      },
+      "pass": 3,
+      "total": 4,
+      "bundleSha256": "29edfc8729e5cfbf264879627187510fd7174323394e5fb1877010896ab889a1",
+      "failures": {
+        "V2-01 login any body same 403 envelope": "Error: login any-body mismatches: well-formed: status=403 body={\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"code\":\"password_login_disabled\"}; unknown-field: status=422 body={\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"code\":\"validation_failed\",\"diagnostics\":[{\"code\":\"EC_VAL_UNKNOWN_KEY\",\"route\":\"POST /api/admin/login\",\"path\":\"body.admin\",\"reason\":\"unknown key \\\"admin\\\"\",\"suggestedFix\":\"remove the key; allowed keys: email, password, username\"}]}; empty-object: status=403 body={\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"code\":\"password_login_disabled\"}; array: status=422 body={\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"code\":\"validation_failed\",\"diagnostics\":[{\"code\":\"EC_VAL_TYPE\",\"route\":\"POST /api/admin/login\",\"path\":\"body\",\"reason\":\"expected an object\",\"suggestedFix\":\"send a JSON object\"}]}; string: status=422 body={\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"code\":\"validation_failed\",\"diagnostics\":[{\"code\":\"EC_VAL_TYPE\",\"route\":\"POST /api/admin/login\",\"path\":\"body\",\"reason\":\"expected an object\",\"suggestedFix\":\"send a JSON object\"}]}; null: status=422 body={\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"code\":\"validation_failed\",\"diagnostics\":[{\"code\":\"EC_VAL_TYPE\",\"route\":\"POST /api/admin/login\",\"path\":\"body\",\"reason\":\"expected an object\",\"suggestedFix\":\"send a JSON object\"}]}; malformed-json: status=400 body={\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"code\":\"invalid_json\"}; empty-body: status=400 body={\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"code\":\"invalid_json\"}"
+      }
+    },
+    {
+      "arm": "b-hono-checker",
+      "label": "B Hono+checker",
+      "probes": {
+        "V2-01 login any body same 403 envelope": true,
+        "V2-02 unauthenticated PUT/DELETE/media 401 product unchanged": true,
+        "V2-03 catalog limit clamp 50 with 60 published": true,
+        "V2-04 revoked/expired format-valid session 401, valid control": true
+      },
+      "pass": 4,
+      "total": 4,
+      "bundleSha256": "0de235a116d17dacf8ae8f609fb32ba7a7c7b72f67b4d6e5d581e8d35f8a7167",
+      "failures": {}
+    },
+    {
+      "arm": "c-hono-raw",
+      "label": "C Hono raw",
+      "probes": {
+        "V2-01 login any body same 403 envelope": true,
+        "V2-02 unauthenticated PUT/DELETE/media 401 product unchanged": true,
+        "V2-03 catalog limit clamp 50 with 60 published": true,
+        "V2-04 revoked/expired format-valid session 401, valid control": true
+      },
+      "pass": 4,
+      "total": 4,
+      "bundleSha256": "0833103bef4a48b5fba5ab6f280bf656cffc2bf2b3b8173de337b5cf82d93239",
+      "failures": {}
+    }
+  ]
+}

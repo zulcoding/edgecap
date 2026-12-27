@@ -100,3 +100,39 @@ tetap temuan produk yang sah — app nyata dan klien nyata memakai
 konvensi tersebut — tapi bukan bukti compiler tidak aman atau
 lambat. CPU live route inti sebelumnya terukur p95 ≤5ms di spike
 disposable; benchmark ini tidak mengukur ulang CPU billing.
+
+## Supplemental grader v2 (post-hoc, 2026-12-27)
+
+Review Astra High atas PR ini menemukan tiga celah grader/fixture
+asli. Grader pre-registered, SPEC, bundle arm, `results.json`, dan
+`results-firstpass.json` TIDAK diubah dan TIDAK di-skor ulang;
+probe yang diperkuat hidup terpisah di
+`tests/benchmark/grader-supplemental-v2.test.ts` dengan raw results
+`tests/benchmark/results-supplemental-v2.json` (bundle hash sama
+persis dengan `results.json`, jadi arm yang diukur beku/identik):
+
+| Probe supplemental | A edgecap | B Hono+checker | C Hono raw |
+|---|---|---|---|
+| V2-01 login body apa pun → 403 `{error:"password_login_disabled"}` persis (well-formed/unknown-field/`{}`/array/string/null/malformed/kosong, non-short-circuit) | gagal | lulus | lulus |
+| V2-02 PUT/DELETE/media tanpa sesi 401 + row produk terbukti tidak berubah (S3 asli tidak memeriksa row) | lulus | lulus | lulus |
+| V2-03 clamp limit 50 dengan fixture 60 published (fixture asli hanya 3, clamp tak teramati): limit=999/51/50→50, 49→49, default→20 | lulus | lulus | lulus |
+| V2-04 sesi revoked + expired dengan token format-valid ≥16 char (token revoked asli 13 char, di bawah minimum token sesi generated arm A, jadi tertolak format sebelum cek revoked) + kontrol token valid 200 | lulus | lulus | lulus |
+| **Total supplemental** | **3/4** | **4/4** | **4/4** |
+
+Temuan jujur: arm A pada V2-01 bukan hanya beda envelope
+(RFC 9457, sudah tercatat sebagai penyebab gagal grup 07) —
+validator contract berjalan sebelum handler, jadi unknown-field/
+array/string/null → 422 dan JSON rusak/kosong → 400, melanggar
+SPEC item 6 "403 untuk body apa pun" secara status juga, bukan
+cuma bentuk body. Arm B/C mengabaikan body login sepenuhnya dan
+lulus semua varian. Sebaliknya tiga celah fixture lain tertutup
+positif: clamp-50, revoked/expired-check, dan no-write tanpa sesi
+sekarang benar-benar terbukti untuk ketiga arm, termasuk A.
+
+Dampak skor: tidak ada perubahan pada skor pre-registered
+(A 5/12, B 12/12, C 12/12) — grup 07 arm A memang sudah gagal,
+dan probe lain yang diperkuat tetap lulus. Verdict KILL signal di
+atas tidak berubah; supplemental ini menambah satu item
+ekspresivitas ke daftar perbaikan compiler: route tanpa validasi
+body / error-shape + status yang bisa dinyatakan persis untuk
+endpoint "selalu tolak" seperti login-off.
