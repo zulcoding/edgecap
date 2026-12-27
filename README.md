@@ -3,11 +3,12 @@
 Zero-runtime TypeScript contract, compiler, quota simulator, and local-first
 dev stack for Cloudflare Free.
 
-> **Status: pre-alpha.** The `@edgecap/contract` package implements the
-> five declarative exports (`defineApp` / `route` / `s` / `fail` / `sql`)
-> with compile-time policy checks; the remaining packages are still stubs.
-> There is no checker/compiler/dev runtime, no deploy path, and no npm
-> packages yet. Product direction is conditional on benchmark + pilot
+> **Status: pre-alpha, local-first slices implemented.** Contract,
+> checker, compiler, dev quota simulation, UMKM template, export, and CLI
+> slices exist with tests; see `docs/PRD.md` for scope and gates. There is
+> no authorized live deploy path and no npm publish yet: deploy, live
+> Cloudflare use, OAuth, spend, and publish each need separate owner
+> approval. Product direction stays conditional on benchmark + pilot
 > gates described in `docs/PRD.md`.
 
 ## Why
@@ -28,7 +29,8 @@ packages/
   compiler/       manifest extraction + Worker/client emission
   dev/            embedded Miniflare + local D1 + quota HUD
   template-umkm/  catalog / inquiry / admin template (ID/EN)
-  deploy/         Temporary / OAuth / token adapters + ZIP export
+  deploy/         Temporary / OAuth / token adapters (deploy HOLD)
+  export/         app ZIP + database SQL export/import
   cli/            thin command surface
 docs/
   PRD.md
