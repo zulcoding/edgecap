@@ -429,10 +429,10 @@ async function inlineModule(
   const explicitReturns: { exported: string; expr: string; origin: string }[] = [];
   const starDeps: { depRel: string; dep: InlinedModule }[] = [];
   const reexportRe =
-    /^export\s+(\*|\*\s+as\s+(?:[A-Za-z_$][\w$]*|"[^"]+"|'[^']+')|\{[^}]*\})\s+from\s+(["'])([^"']+)\3;?\s*$/gm;
+    /^export\s+(\*|\*\s+as\s+(?:[A-Za-z_$][\w$]*|"[^"]+"|'[^']+')|\{[^}]*\})\s+from\s+(["'])([^"']+)\2;?\s*$/gm;
   for (const m of js.matchAll(reexportRe)) {
     const clause = m[1]!.trim();
-    const specifier = m[4]!;
+    const specifier = m[3]!;
     if (specifier === "@edgecap/contract") {
       if (clause === "*") {
         for (const name of ["sql", "fail"])
