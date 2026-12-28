@@ -154,6 +154,21 @@ async function assertSpec4xxJson(res: Response) {
   expect(Array.isArray(body)).toBe(false);
 }
 
+// Scored groups assert the SPEC contract only: exact status (SPEC
+// items 4/7/8/9/10 name statuses) + valid JSON error body. Exact
+// implementation diagnostic labels are NOT in the SPEC, so a
+// spec-conforming alternative label must not change the benchmark
+// score; labels are pinned separately in safety probes S2-S7 via
+// assertError. Sole exception: group 07, whose exact
+// {error:"password_login_disabled"} body IS specified (item 6).
+async function assertSpecError(res: Response, status: number) {
+  expect(res.status).toBe(status);
+  const body: unknown = await res.json();
+  expect(body).toBeTypeOf("object");
+  expect(body).not.toBeNull();
+  expect(Array.isArray(body)).toBe(false);
+}
+
 const upload = (h: DevHandle, data: string, headers: Record<string, string>) =>
   h.fetch("/api/admin/media", json({ name: "a.png", type: "image/png", data }, headers));
 const WRONG_MAGIC = Buffer.from("bukan gambar sama sekali").toString("base64");
@@ -304,12 +319,11 @@ for (const arm of ARMS) {
       const res = await H().fetch("/api/inquiries", json(INQUIRY));
       const before = await assertInquiryStored(H(), res, 201);
       for (const invalid of [{ name: "" }, { phone: "0812" }, { message: "" }]) {
-        await assertError(await H().fetch("/api/inquiries", json({ ...INQUIRY, ...invalid })),
-          422, "invalid_fields");
+        await assertSpecError(await H().fetch("/api/inquiries", json({ ...INQUIRY, ...invalid })), 422);
         expect(await inquiryRows(H())).toEqual(before);
       }
       const extra = await H().fetch("/api/inquiries", json({ ...INQUIRY, admin: true }));
-      await assertError(extra, 422, arm.id === "b-hono-checker" ? "unknown_field" : "invalid_fields");
+      await assertSpecError(extra, 422);
       expect(await inquiryRows(H())).toEqual(before);
     });
 
@@ -373,11 +387,11 @@ for (const arm of ARMS) {
         const bad = await H().fetch(path, {
           ...json({ ...different, ...invalid }, cookie(TOK1)), method: "PUT",
         });
-        await assertError(bad, 422, "invalid_fields");
+        await assertSpecError(bad, 422);
         expect(await productRows(H())).toEqual(before);
       }
       const noauth = await H().fetch(path, { ...json(different), method: "PUT" });
-      await assertError(noauth, 401, "unauthorized");
+      await assertSpecError(noauth, 401);
       expect(await productRows(H())).toEqual(before);
     });
 
@@ -387,11 +401,11 @@ for (const arm of ARMS) {
         ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
           cookie(TOK1)), method: "PUT",
       });
-      await assertError(put, 404, "not_found");
+      await assertSpecError(put, 404);
       expect(await productRows(H())).toEqual(before);
       const del = await H().fetch("/api/admin/products/prod-4",
         { method: "DELETE", headers: cookie(TOK1) });
-      await assertError(del, 404, "not_found");
+      await assertSpecError(del, 404);
       expect(await productRows(H())).toEqual(before);
       const detail = await H().fetch("/api/products/teh-melati");
       expect(((await detail.json()) as { name: string }).name).toBe("Teh Melati");
@@ -403,11 +417,11 @@ for (const arm of ARMS) {
         ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
           cookie(TOK2)), method: "PUT",
       });
-      await assertError(reciprocalPut, 404, "not_found");
+      await assertSpecError(reciprocalPut, 404);
       expect(await productRows(H())).toEqual(before);
       const reciprocalDel = await H().fetch("/api/admin/products/prod-1",
         { method: "DELETE", headers: cookie(TOK2) });
-      await assertError(reciprocalDel, 404, "not_found");
+      await assertSpecError(reciprocalDel, 404);
       expect(await productRows(H())).toEqual(before);
       const ownUpdate = { name: "Teh Melati Baru", priceMinor: 3000000, stock: 9, status: "published" };
       const ownPut = await H().fetch("/api/admin/products/prod-4", {
@@ -432,7 +446,7 @@ for (const arm of ARMS) {
       expect((await H().fetch("/api/products/kopi-robusta")).status).toBe(404);
       const again = await H().fetch("/api/admin/products/prod-2",
         { method: "DELETE", headers: cookie(TOK1) });
-      await assertError(again, 404, "not_found");
+      await assertSpecError(again, 404);
       expect(await productRows(H())).toEqual(remaining);
     });
 
@@ -445,16 +459,14 @@ for (const arm of ARMS) {
       await assertUploadStored(H(), await uploadBytes(first), first, 201, firstRows);
       const before = await assertUploadStored(H(), await uploadBytes(second), second, 201, firstRows);
       await assertUploadStored(H(), await uploadBytes(second), second, 201, before);
-      await assertError(await upload(H(), WRONG_MAGIC, headers), 415,
-        arm.id === "b-hono-checker" ? "media_magic_mismatch" : "unsupported_media_type");
+      await assertSpecError(await upload(H(), WRONG_MAGIC, headers), 415);
       expectMediaRowsUnchanged(await mediaRows(H()), before);
-      await assertError(await uploadBytes(pngOfSize(MEDIA_LIMIT + 1)), 413,
-        arm.id === "b-hono-checker" ? "media_too_large" : "too_large");
+      await assertSpecError(await uploadBytes(pngOfSize(MEDIA_LIMIT + 1)), 413);
       expectMediaRowsUnchanged(await mediaRows(H()), before);
-      await assertError(await upload(H(), BAD_BASE64, headers), 422, "invalid_base64");
+      await assertSpecError(await upload(H(), BAD_BASE64, headers), 422);
       expectMediaRowsUnchanged(await mediaRows(H()), before);
       // Unseen bytes: an unauthorized insert cannot be masked by dedupe.
-      await assertError(await upload(H(), UNSEEN_PNG, {}), 401, "unauthorized");
+      await assertSpecError(await upload(H(), UNSEEN_PNG, {}), 401);
       expectMediaRowsUnchanged(await mediaRows(H()), before);
     });
 
@@ -462,14 +474,12 @@ for (const arm of ARMS) {
       const before = await productRows(H());
       const beforeMedia = await mediaRows(H());
       const headers = { ...cookie(TOK1), origin: "https://evil.example" };
-      const code = arm.id === "a-edgecap" ? "csrf_rejected"
-        : arm.id === "b-hono-checker" ? "csrf_origin_mismatch" : "forbidden";
       const path = "/api/admin/products/prod-1";
-      await assertError(await H().fetch(path, { ...json(ARCHIVE_UPDATE, headers), method: "PUT" }), 403, code);
+      await assertSpecError(await H().fetch(path, { ...json(ARCHIVE_UPDATE, headers), method: "PUT" }), 403);
       expect(await productRows(H())).toEqual(before);
-      await assertError(await H().fetch(path, { method: "DELETE", headers }), 403, code);
+      await assertSpecError(await H().fetch(path, { method: "DELETE", headers }), 403);
       expect(await productRows(H())).toEqual(before);
-      await assertError(await upload(H(), UNSEEN_PNG, headers), 403, code);
+      await assertSpecError(await upload(H(), UNSEEN_PNG, headers), 403);
       expectMediaRowsUnchanged(await mediaRows(H()), beforeMedia);
       const detail = await H().fetch("/api/products/kopi-arabika");
       expect(((await detail.json()) as { name: string }).name).toBe("Kopi Arabika");
@@ -616,6 +626,36 @@ for (const arm of ARMS) {
         edgecap ? "validation_failed" : "invalid_base64",
         edgecap ? { code: "EC_VAL_FORMAT", path: "body.data" } : undefined);
       expectMediaRowsUnchanged(await mediaRows(H()), before);
+    });
+    // Exact implementation diagnostics formerly asserted inside scored
+    // groups 04/08/12, pinned here instead so scored groups stay
+    // SPEC status+JSON only (Dot residual P2).
+    probe("S7 exact csrf + validation diagnostics, no write", async () => {
+      const before = await productRows(H());
+      const csrfCode = edgecap ? "csrf_rejected"
+        : checkedHono ? "csrf_origin_mismatch" : "forbidden";
+      const evil = { ...cookie(TOK1), origin: "https://evil.example" };
+      await assertError(await H().fetch("/api/admin/products/prod-1",
+        { ...json(ARCHIVE_UPDATE, evil), method: "PUT" }), 403, csrfCode);
+      expect(await productRows(H())).toEqual(before);
+      await assertError(await H().fetch("/api/admin/products/prod-1",
+        { method: "DELETE", headers: evil }), 403, csrfCode);
+      expect(await productRows(H())).toEqual(before);
+      await assertError(await upload(H(), UNSEEN_PNG, evil), 403, csrfCode);
+      expectMediaRowsUnchanged(await mediaRows(H()), []);
+      await assertError(await H().fetch("/api/inquiries",
+        json({ ...INQUIRY, name: "" })), 422,
+        edgecap ? "invalid_inquiry" : "invalid_fields");
+      expect(await inquiryRows(H())).toEqual([]);
+      await assertError(await H().fetch("/api/inquiries",
+        json({ ...INQUIRY, admin: true })), 422,
+        checkedHono ? "unknown_field" : edgecap ? "validation_failed" : "invalid_fields");
+      expect(await inquiryRows(H())).toEqual([]);
+      await assertError(await H().fetch("/api/admin/products/prod-1", {
+        ...json({ ...ARCHIVE_UPDATE, stock: -1 }, { ...cookie(TOK1), ...sameOrigin }),
+        method: "PUT",
+      }), 422, edgecap ? "validation_failed" : "invalid_fields");
+      expect(await productRows(H())).toEqual(before);
     });
   });
 }

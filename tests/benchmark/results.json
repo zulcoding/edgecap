@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-28T12:52:40.976Z",
+  "generatedAt": "2026-12-28T13:03:41.340Z",
   "arms": [
     {
       "arm": "a-edgecap",
@@ -23,12 +23,12 @@
       "bundleBytes": 64242,
       "loc": 383,
       "catalogWallMs": {
-        "p50": 4.3,
-        "p95": 43.4,
+        "p50": 5.3,
+        "p95": 21.6,
         "n": 30
       },
       "quotaTotals": {
-        "d1Queries": 83,
+        "d1Queries": 87,
         "d1RowsRead": 105,
         "d1RowsWritten": 20,
         "rowsReadPartial": true,
@@ -37,12 +37,12 @@
         "kvDeletes": 0,
         "cacheApiCalls": 0,
         "fetchCalls": 0,
-        "internalSubrequests": 83,
+        "internalSubrequests": 87,
         "externalSubrequests": 0,
         "maxRepeatedSql": 1,
         "backgroundTasks": 0,
         "telemetryPartial": false,
-        "workerRequests": 78,
+        "workerRequests": 84,
         "staticFreeRequests": 0,
         "kvWritesSession": 0
       },
@@ -53,7 +53,8 @@
         "S6 reciprocal TOK2 foreign 404 + own PUT/DELETE same-origin": true,
         "S3 unauthenticated PUT/media 401 no write": true,
         "S4 honeypot + invalid JSON store nothing": true,
-        "S5 media same-origin dedupe + magic/oversize reject": true
+        "S5 media same-origin dedupe + magic/oversize reject": true,
+        "S7 exact csrf + validation diagnostics, no write": true
       },
       "bundleSha256": "29edfc8729e5cfbf264879627187510fd7174323394e5fb1877010896ab889a1",
       "sourceSha256": "14dac89422eab6f48e9e5c0e8e6d33cde1ae28b8ba195b4ac334b668c89e9d7d"
@@ -80,12 +81,12 @@
       "bundleBytes": 59484,
       "loc": 391,
       "catalogWallMs": {
-        "p50": 4.6,
-        "p95": 46.6,
+        "p50": 6.2,
+        "p95": 47.4,
         "n": 30
       },
       "quotaTotals": {
-        "d1Queries": 122,
+        "d1Queries": 126,
         "d1RowsRead": 119,
         "d1RowsWritten": 34,
         "rowsReadPartial": true,
@@ -94,12 +95,12 @@
         "kvDeletes": 0,
         "cacheApiCalls": 0,
         "fetchCalls": 0,
-        "internalSubrequests": 122,
+        "internalSubrequests": 126,
         "externalSubrequests": 0,
         "maxRepeatedSql": 1,
         "backgroundTasks": 0,
         "telemetryPartial": false,
-        "workerRequests": 106,
+        "workerRequests": 112,
         "staticFreeRequests": 0,
         "kvWritesSession": 0
       },
@@ -110,7 +111,8 @@
         "S6 reciprocal TOK2 foreign 404 + own PUT/DELETE same-origin": true,
         "S3 unauthenticated PUT/media 401 no write": true,
         "S4 honeypot + invalid JSON store nothing": true,
-        "S5 media same-origin dedupe + magic/oversize reject": true
+        "S5 media same-origin dedupe + magic/oversize reject": true,
+        "S7 exact csrf + validation diagnostics, no write": true
       },
       "bundleSha256": "0de235a116d17dacf8ae8f609fb32ba7a7c7b72f67b4d6e5d581e8d35f8a7167",
       "sourceSha256": "012397c8af776c94214b6baac3ff1d5cd86d0c3f5338a72b6e72663fcf771b65"
@@ -137,12 +139,12 @@
       "bundleBytes": 57842,
       "loc": 251,
       "catalogWallMs": {
-        "p50": 5.9,
-        "p95": 47.8,
+        "p50": 5.2,
+        "p95": 23.5,
         "n": 30
       },
       "quotaTotals": {
-        "d1Queries": 122,
+        "d1Queries": 126,
         "d1RowsRead": 119,
         "d1RowsWritten": 34,
         "rowsReadPartial": true,
@@ -151,12 +153,12 @@
         "kvDeletes": 0,
         "cacheApiCalls": 0,
         "fetchCalls": 0,
-        "internalSubrequests": 122,
+        "internalSubrequests": 126,
         "externalSubrequests": 0,
         "maxRepeatedSql": 1,
         "backgroundTasks": 0,
         "telemetryPartial": false,
-        "workerRequests": 106,
+        "workerRequests": 112,
         "staticFreeRequests": 0,
         "kvWritesSession": 0
       },
@@ -167,7 +169,8 @@
         "S6 reciprocal TOK2 foreign 404 + own PUT/DELETE same-origin": true,
         "S3 unauthenticated PUT/media 401 no write": true,
         "S4 honeypot + invalid JSON store nothing": true,
-        "S5 media same-origin dedupe + magic/oversize reject": true
+        "S5 media same-origin dedupe + magic/oversize reject": true,
+        "S7 exact csrf + validation diagnostics, no write": true
       },
       "bundleSha256": "0833103bef4a48b5fba5ab6f280bf656cffc2bf2b3b8173de337b5cf82d93239",
       "sourceSha256": "30fd3e90771e3c156c1b04529c967147c64e9e55e3f4a561f18542ff071fb555"
