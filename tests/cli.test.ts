@@ -444,6 +444,45 @@ export function getThing(ctx) {
     expect(refused.status).toBe(415);
   }, 60_000);
 
+  it("bundles same-binding diamond: named-default + named export via two barrels", async () => {
+    // Dot P2: `export default function getThing` + `export { getThing }`
+    // is one binding; re-exporting it as `default as getThing` through
+    // one barrel and `getThing` through another, then star-merging both
+    // barrels, is unambiguous in ESM. Origin identity module:default vs
+    // module:getThing made it false-ambiguous and dropped the handler.
+    const app = `
+import { defineApp, route, s } from "@edgecap/contract";
+import { getThing } from "./barrel.js";
+export default defineApp({
+  routes: [
+    route({
+      method: "GET", path: "/api/thing", auth: "public", cache: "none",
+      budget: { internal: 10, external: 0, maxBytes: 1024 },
+      input: {},
+      output: s.obj({ ok: s.bool() }),
+      handler: getThing,
+    }),
+  ],
+});
+`;
+    const handlers = `
+export default function getThing(ctx) { return { ok: true }; }
+export { getThing };
+`;
+    const dir = await fixtureApp(app, handlers, {
+      "src/barrel-a.ts": `export { default as getThing } from "./handlers.js";\n`,
+      "src/barrel-b.ts": `export { getThing } from "./handlers.js";\n`,
+      "src/barrel.ts":
+        `export * from "./barrel-a.js";\nexport * from "./barrel-b.js";\n`,
+    });
+    expect(await runCli(["build", "--dir", dir, "--json"], io(dir))).toBe(0);
+    const worker = (await import(pathToFileURL(join(dir, ".edge/bundle.js")).href))
+      .default as { fetch: (req: Request, env: object) => Promise<Response> };
+    const ok = await worker.fetch(new Request("http://local/api/thing"), {});
+    expect(ok.status).toBe(200);
+    await expect(ok.json()).resolves.toEqual({ ok: true });
+  }, 60_000);
+
   it("bundle inlines single-quoted side-effect imports", async () => {
     const bundle = await bundleWorker(
       {

@@ -745,6 +745,19 @@ async function inlineModule(
   // `export { default as x }` refers to this module's default binding,
   // however it was declared.
   const listDefaultLocal = exportNames.find((e) => e.exported === "default")?.local;
+  // Canonical default identity is the declaration-local binding when
+  // there is one: `export default function handler() {}` plus
+  // `export { handler }` is ONE binding, so a diamond re-exporting it
+  // as `default as handler` via one barrel and `handler` via another
+  // is unambiguous. Recording `module:default` vs `module:handler`
+  // made that valid diamond false-ambiguous and dropped the handler.
+  // Anonymous/expression defaults keep the synthetic module:default.
+  const defaultOrigin =
+    defaultExpr !== undefined && declaredNames.includes(defaultExpr)
+      ? (localOrigins.get(defaultExpr) ?? `${relPath}:${defaultExpr}`)
+      : listDefaultLocal !== undefined && listDefaultLocal !== "default"
+        ? (localOrigins.get(listDefaultLocal) ?? `${relPath}:${listDefaultLocal}`)
+        : `${relPath}:default`;
   for (const e of exportNames) {
     let expr = e.local;
     if (e.local === "default") {
@@ -765,14 +778,16 @@ async function inlineModule(
     explicitReturns.push({
       exported: e.exported,
       expr,
-      origin: localOrigins.get(e.local) ?? `${relPath}:${e.local}`,
+      origin: e.local === "default"
+        ? defaultOrigin
+        : (localOrigins.get(e.local) ?? `${relPath}:${e.local}`),
     });
   }
   if (hasDefault)
     explicitReturns.push({
       exported: "default",
       expr: defaultExpr ?? "__default",
-      origin: `${relPath}:default`,
+      origin: defaultOrigin,
     });
   {
     const seenExports = new Set<string>();
