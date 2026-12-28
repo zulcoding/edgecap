@@ -374,6 +374,19 @@ describe("extractor: expressiveness fields + back-compat manifest bytes", () => 
     expect(() =>
       emitWorker({ version: 1, errorShape: null as never, routes: MANIFEST.routes }),
     ).toThrow(/errorShape/);
+    // Missing required input/output (e.g. a JSON manifest with the
+    // field omitted) is a structured issue in every emitter, never a
+    // raw TypeError from dereferencing the absent field.
+    for (const field of ["output", "input"] as const) {
+      const manifest = JSON.parse(JSON.stringify(
+        forged({ method: "POST", status: 201 }))) as Manifest;
+      delete (manifest.routes[0] as Partial<ManifestRoute>)[field];
+      for (const [emit, ErrorType] of [[emitWorker, EmitError],
+        [emitValidators, ValidatorsError], [emitClient, ValidatorsError]] as const) {
+        expect(() => emit(manifest)).toThrow(ErrorType);
+        expect(() => emit(manifest)).toThrow(new RegExp(`${field} is required`));
+      }
+    }
   });
 });
 
@@ -980,6 +993,47 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
   ] as const)("checks 204 handler body keys in %s", (handler, valid) => {
     const result = check(routeSrc("status: 204,", "s.obj({})", `(${handler})`));
     expect(result.diagnostics.map((d) => d.code)).toEqual(valid ? [] : ["EC115"]);
+  });
+
+  it.each([
+    ["() => ({ __proto__: null })", true],
+    ["() => ({ '__proto__': null })", true],
+    ["() => ({ __proto__: 1 })", true],
+    ["() => ({ __proto__: { ok: true } })", false],
+    ["() => ({ __proto__: null, ok: true })", false],
+    ["() => ({ ['__proto__']: null })", false],
+  ] as const)("checks 204 __proto__ return %s", (handler, valid) => {
+    const result = check(routeSrc("status: 204,", "s.obj({})", `(${handler})`));
+    expect(result.diagnostics.map((d) => d.code)).toEqual(valid ? [] : ["EC115"]);
+  });
+
+  it("extractor ignores a shadowed defineApp helper in a handler", () => {
+    const entry = "src/app.ts";
+    const source = `
+      import { defineApp, route, s } from "@edgecap/contract";
+      export function handler() {
+        const defineApp = (n) => n + 1;
+        return { ok: (defineApp)(1) === 2 };
+      }
+      export function byParam(defineApp) { return (defineApp)(1); }
+      export function byBlock() { { const defineApp = (n) => n; return (defineApp)(1); } }
+      export default defineApp({ routes: [
+        route({ method: "GET", path: "/x", auth: "public", cache: "none",
+          budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+          output: s.obj({ ok: s.bool() }), handler }),
+      ] });`;
+    const files = { [entry]: source };
+    expect(checkApp({ dir: ".", entry, files }).diagnostics).toEqual([]);
+    const extracted = extractManifest({ entry, files });
+    expect(extracted.diagnostics).toEqual([]);
+    expect(extracted.manifest!.routes).toHaveLength(1);
+    // An unshadowed second registration still fails closed.
+    const twice = extractManifest({
+      entry,
+      files: { [entry]: `${source}\nexport const other = defineApp({ routes: [] });` },
+    });
+    expect(twice.ok).toBe(false);
+    expect(twice.diagnostics.map((d) => d.code)).toContain("EC003");
   });
 
   it("checks wrapped route, defineApp and schema callees in the same static subset", () => {

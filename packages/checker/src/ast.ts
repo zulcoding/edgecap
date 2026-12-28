@@ -2431,9 +2431,22 @@ function check204HandlerReturns(
       inspect(node.whenFalse);
       return;
     }
+    // Direct return: a __proto__ setter with a null/primitive value is
+    // ignored or nulls the prototype (empty, Worker-accepted); an
+    // object value installs a custom prototype the Worker rejects.
+    const isBodyProp = (prop: ts.ObjectLiteralElementLike): boolean => {
+      if (addsOwnKey(prop)) return true;
+      if (!ts.isPropertyAssignment(prop)) return false;
+      const value = unwrapExpression(prop.initializer);
+      return !(value.kind === ts.SyntaxKind.NullKeyword ||
+        value.kind === ts.SyntaxKind.TrueKeyword ||
+        value.kind === ts.SyntaxKind.FalseKeyword ||
+        ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value) ||
+        ts.isNumericLiteral(value) ||
+        (ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand)));
+    };
     const isBody =
-      (ts.isObjectLiteralExpression(node) && node.properties.some((prop) =>
-        !ts.isSpreadAssignment(prop) || spreadAddsKeys(prop.expression))) ||
+      (ts.isObjectLiteralExpression(node) && node.properties.some(isBodyProp)) ||
       ts.isArrayLiteralExpression(node) ||
       ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
       ts.isTemplateExpression(node) || ts.isNumericLiteral(node) ||

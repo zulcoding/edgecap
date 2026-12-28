@@ -220,6 +220,15 @@ export function manifestSchemaIssues(manifest: Manifest): string[] {
         route.csrf !== "same-origin-or-absent") {
       issues.push(`${key}: csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(route.csrf)}`);
     }
+    // input/output are required manifest fields: a forged/JSON manifest
+    // omitting either must fail here with a structured issue, never a
+    // raw TypeError from client/worker emission dereferencing them.
+    if (!isRecord(route.input)) {
+      issues.push(`${key}: input is required (object with optional params/query/body)`);
+    }
+    if (route.output === undefined) {
+      issues.push(`${key}: output is required (s.obj({}) for a 204 route)`);
+    }
     for (const section of ["params", "query"] as const) {
       const schema = route.input?.[section];
       if (schema !== undefined) {

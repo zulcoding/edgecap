@@ -227,6 +227,36 @@ function staticMember(node: ts.Expression): { receiver: ts.Expression; name: str
   return undefined;
 }
 
+/** Names bound by a binding element/pattern (params, declarations). */
+function bindingNames(name: ts.BindingName, out: Set<string> = new Set()): Set<string> {
+  if (ts.isIdentifier(name)) out.add(name.text);
+  else for (const el of name.elements)
+    if (ts.isBindingElement(el)) bindingNames(el.name, out);
+  return out;
+}
+
+function isFunctionLike(node: ts.Node): node is ts.FunctionLikeDeclaration {
+  return ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) || ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node);
+}
+
+/** `var` names hoisted to the enclosing function (not nested functions). */
+function hoistedVarNames(node: ts.Node, out: Set<string> = new Set()): Set<string> {
+  const walk = (current: ts.Node): void => {
+    if (current !== node && (isFunctionLike(current) || ts.isClassDeclaration(current) ||
+        ts.isClassExpression(current))) return;
+    if (ts.isVariableDeclarationList(current) &&
+        (current.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0) {
+      for (const decl of current.declarations) bindingNames(decl.name, out);
+    }
+    current.forEachChild(walk);
+  };
+  walk(node);
+  return out;
+}
+
 interface ModuleInfo {
   file: string;
   source: ts.SourceFile;
@@ -1429,11 +1459,67 @@ class Extractor {
     // the manifest claim an app that may never register at runtime.
     const defineAppCalls: ts.CallExpression[] = [];
     const directCalls = new Set<ts.Node>();
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) && this.contractCallee(node, entry) === "defineApp") {
-        defineAppCalls.push(node);
+    // Scope-aware: a local binding shadowing the contract import (param,
+    // local helper, block/catch/for/class binding, hoisted var) is not
+    // the contract's defineApp, however it is spelled. contractCallee
+    // alone matches by import spelling, so shadowed roots are skipped.
+    const calleeRoot = (call: ts.CallExpression): string | null => {
+      const callee = unwrapExpression(call.expression);
+      if (ts.isIdentifier(callee)) return callee.text;
+      const member = staticMember(callee);
+      return member && ts.isIdentifier(member.receiver) ? member.receiver.text : null;
+    };
+    const visit = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
+      if (ts.isCallExpression(node)) {
+        const root = calleeRoot(node);
+        if ((root === null || !shadowed.has(root)) &&
+            this.contractCallee(node, entry) === "defineApp") {
+          defineAppCalls.push(node);
+        }
       }
-      node.forEachChild(visit);
+      let inner: ReadonlySet<string> = shadowed;
+      const extend = (names: Iterable<string>): void => {
+        const next = new Set(inner);
+        for (const name of names) next.add(name);
+        inner = next;
+      };
+      if (isFunctionLike(node)) {
+        const names = new Set<string>();
+        for (const param of node.parameters) bindingNames(param.name, names);
+        if (ts.isFunctionExpression(node) && node.name) names.add(node.name.text);
+        if (node.body) hoistedVarNames(node.body, names);
+        extend(names);
+      } else if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isModuleBlock(node)) {
+        // Lexical declarations shadow for the whole block (TDZ included).
+        const names = new Set<string>();
+        for (const stmt of node.statements) {
+          if (ts.isVariableStatement(stmt) &&
+              (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0) {
+            for (const decl of stmt.declarationList.declarations) bindingNames(decl.name, names);
+          } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+            names.add(stmt.name.text);
+          }
+        }
+        extend(names);
+      } else if (ts.isCatchClause(node) && node.variableDeclaration) {
+        extend(bindingNames(node.variableDeclaration.name));
+      } else if ((ts.isForStatement(node) || ts.isForInStatement(node) ||
+          ts.isForOfStatement(node)) && node.initializer &&
+          ts.isVariableDeclarationList(node.initializer)) {
+        const names = new Set<string>();
+        for (const decl of node.initializer.declarations) bindingNames(decl.name, names);
+        extend(names);
+      } else if (ts.isClassExpression(node) && node.name) {
+        extend([node.name.text]);
+      }
+      if (ts.isClassExpression(node) && node.name) {
+        // Heritage clauses evaluate outside the class-name scope.
+        for (const heritage of node.heritageClauses ?? []) visit(heritage, shadowed);
+        for (const member of node.members) visit(member, inner);
+        for (const decorator of ts.getDecorators(node) ?? []) visit(decorator, shadowed);
+        return;
+      }
+      node.forEachChild((child) => visit(child, inner));
     };
     const addDirectCall = (initializer: ts.Expression): void => {
       const candidate = unwrapExpression(initializer);
@@ -1447,7 +1533,7 @@ class Extractor {
           if (decl.initializer) addDirectCall(decl.initializer);
         }
       } else if (ts.isExportAssignment(stmt)) addDirectCall(stmt.expression);
-      visit(stmt);
+      visit(stmt, new Set());
     }
     if (defineAppCalls.length !== 1) {
       this.diag("EC003", entry, entryMod.source,

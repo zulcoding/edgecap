@@ -15,6 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   bundleWorker,
@@ -396,6 +397,46 @@ export const SUFFIX = "susu";
     expect(broken.err.join(" ")).toMatch(/no archive written/);
     expect(await exists(join(dir, "broken.zip"))).toBe(false);
   }, 60_000);
+  it("bundles a multi-star handler barrel and wrapped namespace fail()", async () => {
+    const app = `
+import { defineApp, route, s } from "@edgecap/contract";
+import { getThing } from "./barrel.js";
+export default defineApp({
+  routes: [
+    route({
+      method: "GET", path: "/api/thing", auth: "public", cache: "none",
+      budget: { internal: 10, external: 0, maxBytes: 1024 },
+      input: { query: s.obj({ kind: s.opt(s.str({ max: 16 })) }) },
+      output: s.obj({ ok: s.bool() }),
+      handler: getThing,
+    }),
+  ],
+});
+`;
+    const handlers = `
+import * as ec from "@edgecap/contract";
+export function getThing(ctx) {
+  if (ctx.input.query.kind === "bad") return ((ec)["fail"])(415, "unsupported_type");
+  return { ok: true };
+}
+`;
+    const dir = await fixtureApp(app, handlers, {
+      "src/barrel.ts": `export * from "./handlers.js";\nexport * from "./other.js";\n`,
+      "src/other.ts": `export const unrelated = 1;\n`,
+    });
+    expect(await runCli(["build", "--dir", dir, "--json"], io(dir))).toBe(0);
+    const bundle = await readFile(join(dir, ".edge/bundle.js"), "utf8");
+    expect(bundle).not.toMatch(/^export\s+\*/m);
+    const worker = (await import(pathToFileURL(join(dir, ".edge/bundle.js")).href))
+      .default as { fetch: (req: Request, env: object) => Promise<Response> };
+    const ok = await worker.fetch(new Request("http://local/api/thing"), {});
+    expect(ok.status).toBe(200);
+    await expect(ok.json()).resolves.toEqual({ ok: true });
+    const refused = await worker.fetch(
+      new Request("http://local/api/thing?kind=bad"), {});
+    expect(refused.status).toBe(415);
+  }, 60_000);
+
   it("bundle refuses relative imports escaping app src/", async () => {
     await expect(
       bundleWorker(

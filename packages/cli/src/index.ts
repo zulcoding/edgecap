@@ -310,7 +310,17 @@ interface InlinedModule {
   ownNamespace: string;
   /** Dependency definitions (deduped, first includer emits) + own namespace. */
   code: string;
+  /** Exported names (including "default" when present). */
+  exportNames: string[];
+  /** Exported name -> defining binding identity, for star ambiguity. */
+  exportOrigins: Map<string, string>;
 }
+
+const IDENT_RE = /^[A-Za-z_$][\w$]*$/;
+const memberExpr = (ns: string, name: string): string =>
+  IDENT_RE.test(name) ? `${ns}.${name}` : `${ns}[${JSON.stringify(name)}]`;
+const keyExpr = (name: string): string =>
+  IDENT_RE.test(name) ? name : JSON.stringify(name);
 
 /** Inline one app module + relative deps as namespace IIFE. Fail closed
  *  on anything except relative src modules and contract {sql, fail}.
@@ -333,9 +343,38 @@ async function inlineModule(
   const js = transpile(source);
   const prelude: string[] = [];
   const depCodes: string[] = [];
+  // Local binding -> defining identity, so `export { imported }` and
+  // star re-exports keep ESM ambiguity semantics (same binding via two
+  // star paths is unambiguous; two different bindings are excluded).
+  const localOrigins = new Map<string, string>();
+  const inlineDep = async (specifier: string): Promise<{ depRel: string; dep: InlinedModule }> => {
+    if (!specifier.startsWith("./") && !specifier.startsWith("../"))
+      throw new CliError(
+        `cannot bundle: unsupported import "${specifier}" in ${relPath} (relative src + contract sql/fail only)`,
+      );
+    const depAbs = resolve(dirname(join(app.dir, relPath)), specifier);
+    const srcRoot = join(app.dir, "src");
+    if (depAbs !== srcRoot && !depAbs.startsWith(srcRoot + sep))
+      throw new CliError(
+        `cannot bundle: relative import "${specifier}" in ${relPath} escapes app src/`,
+      );
+    const depRel = posix(depAbs.slice(app.dir.length + 1)).replace(/\.js$/, ".ts");
+    const isNew = !seen.has(depRel);
+    const dep = await inlineModule(depRel, app, seen, [...stack, relPath]);
+    if (isNew) depCodes.push(dep.code);
+    return { depRel, dep };
+  };
   for (const imp of parseImports(js)) {
     const bindings = namedBindings(imp.clause);
+    const defaultBinding = imp.clause.startsWith("{")
+      ? undefined
+      : imp.clause.match(/^([A-Za-z_$][\w$]*)\s*(?:,|$)/)?.[1];
+    const nsBinding = imp.clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/)?.[1];
     if (imp.specifier === "@edgecap/contract") {
+      if (defaultBinding)
+        throw new CliError(
+          `cannot bundle: @edgecap/contract has no default export (imported as "${defaultBinding}" in ${relPath})`,
+        );
       for (const b of bindings) {
         if (b.imported !== "sql" && b.imported !== "fail")
           throw new CliError(
@@ -344,33 +383,97 @@ async function inlineModule(
         prelude.push(
           `const ${b.local} = ${b.imported === "sql" ? "__contractSql" : "__contractFail"};`,
         );
+        localOrigins.set(b.local, `@edgecap/contract:${b.imported}`);
+      }
+      // Namespace import: the local bundle's contract runtime is
+      // { sql, fail }; define the namespace so wrapped calls like
+      // ((ec)["fail"])(415, ...) resolve instead of ReferenceError.
+      if (nsBinding) {
+        prelude.push(`const ${nsBinding} = __contract;`);
+        localOrigins.set(nsBinding, "@edgecap/contract:*");
       }
       continue;
     }
-    if (!imp.specifier.startsWith("./") && !imp.specifier.startsWith("../"))
-      throw new CliError(
-        `cannot bundle: unsupported import "${imp.specifier}" in ${relPath} (relative src + contract sql/fail only)`,
-      );
-    const depAbs = resolve(dirname(join(app.dir, relPath)), imp.specifier);
-    const srcRoot = join(app.dir, "src");
-    if (depAbs !== srcRoot && !depAbs.startsWith(srcRoot + sep))
-      throw new CliError(
-        `cannot bundle: relative import "${imp.specifier}" in ${relPath} escapes app src/`,
-      );
-    const depRel = posix(depAbs.slice(app.dir.length + 1)).replace(/\.js$/, ".ts");
-    const isNew = !seen.has(depRel);
-    const dep = await inlineModule(depRel, app, seen, [...stack, relPath]);
-    if (isNew) depCodes.push(dep.code);
+    const { depRel, dep } = await inlineDep(imp.specifier);
     const depNs = dep.ownNamespace;
-    for (const b of bindings) prelude.push(`const ${b.local} = ${depNs}.${b.imported};`);
-    const defaultBinding = imp.clause.match(/^([A-Za-z_$][\w$]*)\s*(?:,|$)/)?.[1];
-    if (defaultBinding && !imp.clause.startsWith("{"))
+    for (const b of bindings) {
+      prelude.push(`const ${b.local} = ${memberExpr(depNs, b.imported)};`);
+      localOrigins.set(b.local, dep.exportOrigins.get(b.imported) ?? `${depRel}:${b.imported}`);
+    }
+    if (defaultBinding) {
       prelude.push(`const ${defaultBinding} = ${depNs}.default;`);
-    const nsBinding = imp.clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/)?.[1];
-    if (nsBinding) prelude.push(`const ${nsBinding} = ${depNs};`);
+      localOrigins.set(defaultBinding, dep.exportOrigins.get("default") ?? `${depRel}:default`);
+    }
+    if (nsBinding) {
+      prelude.push(`const ${nsBinding} = ${depNs};`);
+      localOrigins.set(nsBinding, `${depRel}:*`);
+    }
+  }
+  // Side-effect imports evaluate the dependency module.
+  for (const m of js.matchAll(/^import\s+"([^"]+)";?\s*$/gm)) {
+    if (m[1] !== "@edgecap/contract") await inlineDep(m[1]!);
+  }
+  // Re-exports (barrels): `export * from`, `export * as ns from`, and
+  // `export { a, b as c } from` inline the dependency and merge its
+  // exports into this namespace instead of leaving `export` inside the
+  // IIFE (which made the whole bundle unloadable).
+  const explicitReturns: { exported: string; expr: string; origin: string }[] = [];
+  const starDeps: { depRel: string; dep: InlinedModule }[] = [];
+  const reexportRe =
+    /^export\s+(\*|\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]*\})\s+from\s+"([^"]+)";?\s*$/gm;
+  for (const m of js.matchAll(reexportRe)) {
+    const clause = m[1]!.trim();
+    const specifier = m[2]!;
+    if (specifier === "@edgecap/contract") {
+      if (clause === "*") {
+        for (const name of ["sql", "fail"])
+          explicitReturns.push({
+            exported: name,
+            expr: name === "sql" ? "__contractSql" : "__contractFail",
+            origin: `@edgecap/contract:${name}`,
+          });
+      } else if (clause.startsWith("*")) {
+        const ns = clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/)![1]!;
+        explicitReturns.push({ exported: ns, expr: "__contract", origin: "@edgecap/contract:*" });
+      } else {
+        for (const b of namedBindings(clause)) {
+          if (b.imported !== "sql" && b.imported !== "fail")
+            throw new CliError(
+              `cannot bundle: @edgecap/contract export "${b.imported}" has no runtime in the local bundle (only sql/fail)`,
+            );
+          explicitReturns.push({
+            exported: b.local,
+            expr: b.imported === "sql" ? "__contractSql" : "__contractFail",
+            origin: `@edgecap/contract:${b.imported}`,
+          });
+        }
+      }
+      continue;
+    }
+    const { depRel, dep } = await inlineDep(specifier);
+    if (clause === "*") {
+      if (!starDeps.some((s) => s.depRel === depRel)) starDeps.push({ depRel, dep });
+    } else if (clause.startsWith("*")) {
+      const ns = clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/)![1]!;
+      explicitReturns.push({ exported: ns, expr: dep.ownNamespace, origin: `${depRel}:*` });
+    } else {
+      for (const b of namedBindings(clause)) {
+        if (!dep.exportNames.includes(b.imported))
+          throw new CliError(
+            `cannot bundle: "${b.imported}" is not exported by ${depRel} (re-exported from ${relPath})`,
+          );
+        explicitReturns.push({
+          exported: b.local,
+          expr: memberExpr(dep.ownNamespace, b.imported),
+          origin: dep.exportOrigins.get(b.imported) ?? `${depRel}:${b.imported}`,
+        });
+      }
+    }
   }
   const exportNames: { local: string; exported: string }[] = [];
-  let body = js.replace(/^import[\s\S]*?;\s*$/gm, "");
+  let body = js
+    .replace(reexportRe, "")
+    .replace(/^import[\s\S]*?;\s*$/gm, "");
   body = body.replace(
     /^export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/gm,
     (whole, name: string) => {
@@ -381,7 +484,10 @@ async function inlineModule(
   body = body.replace(/^export\s*\{([^}]*)\};?\s*$/gm, (_w, inner: string) => {
     for (const part of inner.split(",").map((s) => s.trim()).filter(Boolean)) {
       const [local, exported] = part.split(/\s+as\s+/);
-      exportNames.push({ local: local!.trim(), exported: (exported ?? local)!.trim() });
+      exportNames.push({
+        local: local!.trim(),
+        exported: (exported ?? local)!.trim().replace(/^"(.*)"$/, "$1"),
+      });
     }
     return "";
   });
@@ -390,14 +496,51 @@ async function inlineModule(
     hasDefault = true;
     return "const __default = ";
   });
-  const nsName = `__mod_${seen.size}`;
+  if (/^export\s+(?:\*|\{|default\b|async\b|function\b|const\b|let\b|var\b|class\b)/m.test(body) ||
+      /^import\s+(?:[\w$*{]|")/m.test(body))
+    throw new CliError(`cannot bundle: unsupported import/export form left in ${relPath}`);
+  for (const e of exportNames)
+    explicitReturns.push({
+      exported: e.exported,
+      expr: e.local,
+      origin: localOrigins.get(e.local) ?? `${relPath}:${e.local}`,
+    });
+  if (hasDefault)
+    explicitReturns.push({ exported: "default", expr: "__default", origin: `${relPath}:default` });
+  // Star merge: explicit exports win, `default` never forwards, and a
+  // name provided by two different bindings is ambiguous (excluded,
+  // matching ESM) instead of silently taking the last star.
+  const explicitNames = new Set(explicitReturns.map((e) => e.exported));
+  const starCandidates = new Map<string, { expr: string; origin: string }[]>();
+  for (const { depRel, dep } of starDeps) {
+    for (const name of dep.exportNames) {
+      if (name === "default" || explicitNames.has(name)) continue;
+      const origin = dep.exportOrigins.get(name) ?? `${depRel}:${name}`;
+      const list = starCandidates.get(name) ?? [];
+      if (!list.some((c) => c.origin === origin))
+        list.push({ expr: memberExpr(dep.ownNamespace, name), origin });
+      starCandidates.set(name, list);
+    }
+  }
   const returns = [
-    ...exportNames.map((e) => `${e.exported}: ${e.local}`),
-    ...(hasDefault ? ["default: __default"] : []),
+    ...explicitReturns.map((e) => `${keyExpr(e.exported)}: ${e.expr}`),
+    ...[...starCandidates.entries()]
+      .filter(([, list]) => list.length === 1)
+      .map(([name, list]) => `${keyExpr(name)}: ${list[0]!.expr}`),
   ];
+  const exportOrigins = new Map<string, string>();
+  for (const e of explicitReturns) exportOrigins.set(e.exported, e.origin);
+  for (const [name, list] of starCandidates)
+    if (list.length === 1) exportOrigins.set(name, list[0]!.origin);
+  const nsName = `__mod_${seen.size}`;
   const code =
     [...depCodes, `const ${nsName} = (() => {\n${prelude.join("\n")}\n${body}\nreturn { ${returns.join(", ")} };\n})();`].join("\n");
-  const inlined: InlinedModule = { ownNamespace: nsName, code };
+  const inlined: InlinedModule = {
+    ownNamespace: nsName,
+    code,
+    exportNames: [...exportOrigins.keys()],
+    exportOrigins,
+  };
   seen.set(relPath, inlined);
   return inlined;
 }
