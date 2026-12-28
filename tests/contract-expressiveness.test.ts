@@ -1018,7 +1018,7 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
       export function byParam(defineApp) { return (defineApp)(1); }
       export function byBlock() { { const defineApp = (n) => n; return (defineApp)(1); } }
       export default defineApp({ routes: [
-        route({ method: "GET", path: "/x", auth: "public", cache: "none",
+        route({ method: "POST", path: "/x", auth: "public", cache: "none",
           budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
           output: s.obj({ ok: s.bool() }), handler }),
       ] });`;
