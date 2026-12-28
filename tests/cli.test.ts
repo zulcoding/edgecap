@@ -516,6 +516,90 @@ export function getThing(ctx) {
       delete (globalThis as Record<string, unknown>).__edgecapOrder;
     }
   });
+  it("bundle executes default-exported handler imported by generated worker", async () => {
+    // Neon P2s at 19fb6c61: (1) the compiler emits
+    // `import alias from "..."` for a default-exported handler, but
+    // bundleWorker rejected every generated default import;
+    // (2) `export default function handler() {}` was rewritten to
+    // `const __default = function handler() {}`, unbinding `handler`
+    // for the rest of the module (probe below would ReferenceError).
+    const bundle = await bundleWorker(
+      {
+        dir: "/tmp/edgecap-app",
+        entry: "src/app.ts",
+        files: {
+          "src/app.ts": "import handler from './handlers.js'; export const y = handler;",
+          "src/handlers.ts": [
+            "export const probe = () => handler();",
+            "export default function handler() { return { ok: true, via: 'default-handler' }; }",
+          ].join("\n"),
+        },
+      },
+      {
+        code:
+          'import handler, { probe } from "../src/handlers.js";\n' +
+          "export default { fetch: async () => Response.json({ ...handler(), probe: probe() }) };",
+        validators: "export function validateInput() { return true; }",
+      },
+    );
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-bundle-default-"));
+    try {
+      const bundlePath = join(dir, "bundle.mjs");
+      await writeFile(bundlePath, bundle);
+      const worker = (await import(pathToFileURL(bundlePath).href)).default as {
+        fetch: (req: Request, env: object) => Promise<Response>;
+      };
+      const res = await worker.fetch(new Request("http://local/"), {});
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toEqual({
+        ok: true,
+        via: "default-handler",
+        probe: { ok: true, via: "default-handler" },
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  it("bundle default rewrite avoids __default collision and duplicate defaults fail closed", async () => {
+    const app = (handlers: string) => ({
+      dir: "/tmp/edgecap-app",
+      entry: "src/app.ts",
+      files: {
+        "src/app.ts": "import h from './handlers.js'; export const y = h;",
+        "src/handlers.ts": handlers,
+      },
+    });
+    const emitted = {
+      code:
+        'import h from "../src/handlers.js";\n' +
+        "export default { fetch: async () => Response.json({ value: h() }) };",
+      validators: "export function validateInput() { return true; }",
+    };
+    // A user module may declare its own __default; the introduced
+    // default const must take a fresh name instead of colliding.
+    const bundle = await bundleWorker(
+      app("const __default = 'user-binding';\nexport default () => __default;"),
+      emitted,
+    );
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-bundle-collision-"));
+    try {
+      const bundlePath = join(dir, "bundle.mjs");
+      await writeFile(bundlePath, bundle);
+      const worker = (await import(pathToFileURL(bundlePath).href)).default as {
+        fetch: (req: Request, env: object) => Promise<Response>;
+      };
+      const res = await worker.fetch(new Request("http://local/"), {});
+      await expect(res.json()).resolves.toEqual({ value: "user-binding" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+    await expect(
+      bundleWorker(app("export default () => 1;\nexport default () => 2;"), emitted),
+    ).rejects.toThrow(/duplicate default export/);
+    await expect(
+      bundleWorker(app("export { missing };"), emitted),
+    ).rejects.toThrow(/"missing" is not defined/);
+  });
   it("bundle refuses relative imports escaping app src/", async () => {
     await expect(
       bundleWorker(

@@ -369,22 +369,30 @@ function parseImports(js: string, relPath: string): ImportSpec[] {
     .filter((d): d is Extract<DepStatement, { kind: "import" }> => d.kind === "import")
     .map((d) => d.spec);
 }
-function collectBindingNames(name: ts.BindingName, out: string[], relPath: string): void {
+function collectBindingNames(name: ts.BindingName, out: string[]): void {
   if (ts.isIdentifier(name)) {
     out.push(name.text);
     return;
   }
+  // Object/array patterns (possibly empty: `const {} = x` binds and
+  // exports nothing, which is valid and must not fail the bundle).
   for (const el of name.elements) {
     if (ts.isOmittedExpression(el)) continue;
-    collectBindingNames(el.name, out, relPath);
+    collectBindingNames(el.name, out);
   }
-  if (out.length === 0)
-    throw new CliError(`cannot bundle: unsupported export binding in ${relPath}`);
 }
 interface TransformedBody {
   body: string;
   exportNames: { local: string; exported: string }[];
   hasDefault: boolean;
+  /** Expression naming the default export in the transformed body:
+   *  the declaration name for `export default function foo() {}` /
+   *  `export default class Foo {}` (local binding + hoisting kept),
+   *  otherwise a fresh const the rewrite introduced. */
+  defaultExpr: string | undefined;
+  /** Top-level binding names declared in the module (imports excluded;
+   *  the caller knows those), for validating `export { local }`. */
+  declaredNames: string[];
 }
 /** Remove import/re-export/export-list statements by exact AST range
  *  and strip only `export`/`default` modifier tokens from declarations.
@@ -395,15 +403,47 @@ function transformModuleBody(
   js: string,
   relPath: string,
   defaultName = "__default",
+  exactDefaultName = false,
 ): TransformedBody {
   const sf = parseJsModule(js, relPath);
   const edits: { start: number; end: number; text: string }[] = [];
   const exportNames: { local: string; exported: string }[] = [];
+  const declaredNames: string[] = [];
   let hasDefault = false;
+  let defaultExpr: string | undefined;
+  // The introduced default const must not collide with a user binding
+  // (a module may legitimately declare its own `__default`). The
+  // generated worker passes exactDefaultName: the auth stub references
+  // that exact name, and generated code never declares it.
+  let freshDefaultName = defaultName;
+  if (!exactDefaultName)
+    while (new RegExp(`\\b${freshDefaultName}\\b`).test(js))
+      freshDefaultName += "_";
+  let defaultCount = 0;
+  const claimDefault = (expr: string): void => {
+    if (++defaultCount > 1)
+      throw new CliError(`cannot bundle: duplicate default export in ${relPath}`);
+    hasDefault = true;
+    defaultExpr = expr;
+  };
+  // `export { x as default }` counts toward the one-default rule but
+  // carries its binding in exportNames, not defaultExpr.
+  const claimExportListDefault = (): void => {
+    if (++defaultCount > 1)
+      throw new CliError(`cannot bundle: duplicate default export in ${relPath}`);
+  };
   const removeStatement = (stmt: ts.Statement): void => {
     edits.push({ start: stmt.getStart(sf), end: stmt.end, text: "" });
   };
   for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt))
+      for (const decl of stmt.declarationList.declarations)
+        collectBindingNames(decl.name, declaredNames);
+    else if (
+      (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+      stmt.name !== undefined
+    )
+      declaredNames.push(stmt.name.text);
     if (ts.isImportDeclaration(stmt)) {
       removeStatement(stmt);
       continue;
@@ -412,8 +452,12 @@ function transformModuleBody(
       if (stmt.moduleSpecifier === undefined) {
         if (stmt.exportClause === undefined || ts.isNamespaceExport(stmt.exportClause))
           throw new CliError(`cannot bundle: unsupported export form in ${relPath}`);
-        for (const b of namedBindingList(stmt.exportClause.elements, relPath))
+        for (const b of namedBindingList(stmt.exportClause.elements, relPath)) {
+          // `export { x as default }` is a default export too: a second
+          // one (in any form) is a duplicate, not a silent overwrite.
+          if (b.local === "default") claimExportListDefault();
           exportNames.push({ local: b.imported, exported: b.local });
+        }
       }
       removeStatement(stmt);
       continue;
@@ -421,8 +465,8 @@ function transformModuleBody(
     if (ts.isExportAssignment(stmt)) {
       if (stmt.isExportEquals)
         throw new CliError(`cannot bundle: export = unsupported in ${relPath}`);
-      hasDefault = true;
-      edits.push({ start: stmt.getStart(sf), end: stmt.getStart(sf), text: `const ${defaultName} = ` });
+      claimDefault(freshDefaultName);
+      edits.push({ start: stmt.getStart(sf), end: stmt.getStart(sf), text: `const ${freshDefaultName} = ` });
       for (const child of stmt.getChildren(sf))
         if (
           child.kind === ts.SyntaxKind.ExportKeyword ||
@@ -443,17 +487,28 @@ function transformModuleBody(
       throw new CliError(`cannot bundle: unsupported export form in ${relPath}`);
     edits.push({ start: exportMod.getStart(sf), end: exportMod.end, text: "" });
     if (defaultMod !== undefined) {
-      hasDefault = true;
+      if (ts.isVariableStatement(stmt))
+        throw new CliError(`cannot bundle: unsupported export form in ${relPath}`);
       edits.push({ start: defaultMod.getStart(sf), end: defaultMod.end, text: "" });
-      edits.push({
-        start: stmt.getStart(sf),
-        end: stmt.getStart(sf),
-        text: `const ${defaultName} = `,
-      });
+      if (stmt.name !== undefined) {
+        // Named default function/class: strip only the modifiers and
+        // keep the declaration, so the local binding (and function
+        // hoisting) survive exactly as in ESM. Rewriting to
+        // `const __default = function foo() {}` would unbind `foo`
+        // for the rest of the module.
+        claimDefault(stmt.name.text);
+      } else {
+        claimDefault(freshDefaultName);
+        edits.push({
+          start: stmt.getStart(sf),
+          end: stmt.getStart(sf),
+          text: `const ${freshDefaultName} = `,
+        });
+      }
     } else if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
         const names: string[] = [];
-        collectBindingNames(decl.name, names, relPath);
+        collectBindingNames(decl.name, names);
         for (const name of names) exportNames.push({ local: name, exported: name });
       }
     } else if (stmt.name !== undefined) {
@@ -478,7 +533,7 @@ function transformModuleBody(
         `cannot bundle: unsupported import/export form left in ${relPath}`,
       );
   }
-  return { body, exportNames, hasDefault };
+  return { body, exportNames, hasDefault, defaultExpr, declaredNames };
 }
 
 let contractHelpers: Promise<string> | null = null;
@@ -685,15 +740,40 @@ async function inlineModule(
       }
     }
   }
-  const { body, exportNames, hasDefault } = transformModuleBody(js, relPath);
-  for (const e of exportNames)
+  const { body, exportNames, hasDefault, defaultExpr, declaredNames } =
+    transformModuleBody(js, relPath);
+  // `export { default as x }` refers to this module's default binding,
+  // however it was declared.
+  const listDefaultLocal = exportNames.find((e) => e.exported === "default")?.local;
+  for (const e of exportNames) {
+    let expr = e.local;
+    if (e.local === "default") {
+      const resolved =
+        defaultExpr ?? (listDefaultLocal !== "default" ? listDefaultLocal : undefined);
+      if (resolved === undefined)
+        throw new CliError(
+          `cannot bundle: "default" is not defined in ${relPath} (exported as "${e.exported}")`,
+        );
+      expr = resolved;
+    } else if (!localOrigins.has(e.local) && !declaredNames.includes(e.local)) {
+      // `export { missing }` must fail closed here, not ship a bundle
+      // that throws ReferenceError when the namespace IIFE runs.
+      throw new CliError(
+        `cannot bundle: "${e.local}" is not defined in ${relPath} (exported as "${e.exported}")`,
+      );
+    }
     explicitReturns.push({
       exported: e.exported,
-      expr: e.local,
+      expr,
       origin: localOrigins.get(e.local) ?? `${relPath}:${e.local}`,
     });
+  }
   if (hasDefault)
-    explicitReturns.push({ exported: "default", expr: "__default", origin: `${relPath}:default` });
+    explicitReturns.push({
+      exported: "default",
+      expr: defaultExpr ?? "__default",
+      origin: `${relPath}:default`,
+    });
   {
     const seenExports = new Set<string>();
     for (const e of explicitReturns) {
@@ -780,9 +860,13 @@ export async function bundleWorker(
   const emittedJs = transpile(emitted.code);
   for (const imp of parseImports(emittedJs, ".edge/worker.js")) {
     if (imp.specifier === "./validators.js") continue;
+    // The compiler emits a default import for a default-exported
+    // handler (`import alias from "..."`), named imports otherwise;
+    // both (and namespace) must bundle. Only a bare side-effect
+    // import is not a generated shape.
     if (
-      imp.defaultBinding !== undefined ||
-      imp.namespaceBinding !== undefined ||
+      imp.defaultBinding === undefined &&
+      imp.namespaceBinding === undefined &&
       imp.bindings.length === 0
     )
       throw new CliError(
@@ -805,6 +889,15 @@ export async function bundleWorker(
         );
       bindings.push(`const ${b.local} = ${memberExpr(inlined.ownNamespace, b.imported)};`);
     }
+    if (imp.defaultBinding !== undefined) {
+      if (!inlined.exportNames.includes("default"))
+        throw new CliError(
+          `cannot bundle: ${depRel} has no default export (generated worker import)`,
+        );
+      bindings.push(`const ${imp.defaultBinding} = ${inlined.ownNamespace}.default;`);
+    }
+    if (imp.namespaceBinding !== undefined)
+      bindings.push(`const ${imp.namespaceBinding} = ${inlined.ownNamespace};`);
   }
   const validatorsInner = transformModuleBody(
     transpile(emitted.validators),
@@ -814,7 +907,12 @@ export async function bundleWorker(
   const validatorsBody =
     `const __validators = (() => {\n${validatorsInner}\nreturn { validateInput };\n})();\n` +
     `const validateInput = __validators.validateInput;`;
-  const worker = transformModuleBody(emittedJs, ".edge/worker.js", "__edgecapWorker");
+  const worker = transformModuleBody(
+    emittedJs,
+    ".edge/worker.js",
+    "__edgecapWorker",
+    /* exactDefaultName */ true,
+  );
   if (!worker.hasDefault)
     throw new CliError("cannot bundle: generated worker shape not recognized");
   const bundle = [
