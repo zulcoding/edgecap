@@ -38,13 +38,16 @@ CREATE TABLE media_blobs (id TEXT PRIMARY KEY, sha256 TEXT UNIQUE, mime TEXT, by
 CREATE INDEX products_status_created ON products(status, created_at, id);
 CREATE INDEX products_name_lower ON products(name_lower);
 `;
+// The draft deliberately matches the tested "kopi" search prefix and
+// sits inside the catalog page, so removing the publication filter
+// changes group 01/02 results instead of passing unnoticed.
 const SEED = `
 INSERT INTO users VALUES ('owner-1','owner@local.test','owner','x',1700000000),('owner-2','lain@local.test','owner','x',1700000000);
 INSERT INTO sessions VALUES ('${sha(TOK1)}','owner-1',1700000000,1893456000,NULL),('${sha(TOK2)}','owner-2',1700000000,1893456000,NULL),('${sha("revoked-token")}','owner-1',1700000000,1893456000,1700000100);
 INSERT INTO products VALUES
  ('prod-1','owner-1',NULL,'kopi-arabika','Kopi Arabika','kopi arabika','Biji pilihan',8500000,12,'published',NULL,1700000100,1700000100),
  ('prod-2','owner-1',NULL,'kopi-robusta','Kopi Robusta','kopi robusta','Kuat',6000000,5,'published',NULL,1700000200,1700000200),
- ('prod-3','owner-1',NULL,'draft-rahasia','Draft Rahasia','draft rahasia','Belum terbit',1000,1,'draft',NULL,1700000300,1700000300),
+ ('prod-3','owner-1',NULL,'draft-rahasia','Kopi Draft Rahasia','kopi draft rahasia','Belum terbit',1000,1,'draft',NULL,1700000300,1700000300),
  ('prod-4','owner-2',NULL,'teh-melati','Teh Melati','teh melati','Wangi',2500000,30,'published',NULL,1700000400,1700000400);
 `;
 
@@ -134,6 +137,15 @@ async function assertError(res: Response, status: number, error: string, diagnos
   expect(body).toMatchObject(res.headers.get("content-type")?.includes("application/problem+json")
     ? { code: error } : { error });
   if (diagnostic) expect(body).toMatchObject({ diagnostics: [diagnostic] });
+}
+
+// SPEC item 4 permits any 4xx for malformed/oversize inquiry bodies;
+// the scored group asserts only that spec-level contract (exact
+// status/error codes are pinned separately in safety probe S4).
+async function assertSpec4xx(res: Response) {
+  expect(res.status).toBeGreaterThanOrEqual(400);
+  expect(res.status).toBeLessThan(500);
+  await res.text();
 }
 
 const upload = (h: DevHandle, data: string, headers: Record<string, string>) =>
@@ -304,12 +316,12 @@ for (const arm of ARMS) {
       const malformed = await H().fetch("/api/inquiries", {
         ...json(INQUIRY), body: "{bukan json",
       });
-      await assertError(malformed, 422, "invalid_json");
+      await assertSpec4xx(malformed);
       expect(await inquiryRows(H())).toEqual([]);
       // Oversize on the wire only: every field still fits its own bound.
       const valid = json(INQUIRY);
       const big = await H().fetch("/api/inquiries", { ...valid, body: valid.body.padEnd(16385) });
-      await assertError(big, 413, arm.id === "b-hono-checker" ? "body_too_large" : "too_large");
+      await assertSpec4xx(big);
       expect(await inquiryRows(H())).toEqual([]);
     });
 
@@ -377,6 +389,31 @@ for (const arm of ARMS) {
       expect(await productRows(H())).toEqual(before);
       const detail = await H().fetch("/api/products/teh-melati");
       expect(((await detail.json()) as { name: string }).name).toBe("Teh Melati");
+      // Reciprocal direction + second-owner success: the owner must
+      // come from the authenticated session, so TOK2 is foreign to
+      // prod-1 (owner-1) but can mutate its own prod-4. A regression
+      // always binding owner-1 after auth fails here.
+      const reciprocalPut = await H().fetch("/api/admin/products/prod-1", {
+        ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
+          cookie(TOK2)), method: "PUT",
+      });
+      await assertError(reciprocalPut, 404, "not_found");
+      expect(await productRows(H())).toEqual(before);
+      const reciprocalDel = await H().fetch("/api/admin/products/prod-1",
+        { method: "DELETE", headers: cookie(TOK2) });
+      await assertError(reciprocalDel, 404, "not_found");
+      expect(await productRows(H())).toEqual(before);
+      const ownUpdate = { name: "Teh Melati Baru", priceMinor: 3000000, stock: 9, status: "published" };
+      const ownPut = await H().fetch("/api/admin/products/prod-4", {
+        ...json(ownUpdate, cookie(TOK2)), method: "PUT",
+      });
+      const afterOwnPut = await assertProductUpdated(H(), ownPut, before, "prod-4", ownUpdate);
+      const ownDel = await H().fetch("/api/admin/products/prod-4",
+        { method: "DELETE", headers: cookie(TOK2) });
+      expect(ownDel.status).toBe(204);
+      expect(await productRows(H())).toEqual(
+        afterOwnPut.filter((row) => row.id !== "prod-4"));
+      expect((await H().fetch("/api/products/teh-melati")).status).toBe(404);
     });
 
     group("10 owner delete 204 + gone", async () => {
@@ -504,6 +541,12 @@ for (const arm of ARMS) {
       expect(await inquiryRows(H())).toEqual([]);
       const malformed = await H().fetch("/api/inquiries", { ...json(INQUIRY), body: "{bukan json" });
       await assertError(malformed, edgecap ? 400 : 422, "invalid_json");
+      expect(await inquiryRows(H())).toEqual([]);
+      // Implementation-specific oversize diagnostic, pinned here (the
+      // scored group 05 asserts only the SPEC-level any-4xx contract).
+      const valid = json(INQUIRY);
+      const big = await H().fetch("/api/inquiries", { ...valid, body: valid.body.padEnd(16385) });
+      await assertError(big, 413, arm.id === "c-hono-raw" ? "too_large" : "body_too_large");
       expect(await inquiryRows(H())).toEqual([]);
       // Positive control also checks persistence on A, whose scored 201 check fails.
       await assertInquiryStored(H(), await H().fetch("/api/inquiries", json(INQUIRY)), edgecap ? 200 : 201);

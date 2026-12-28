@@ -140,6 +140,9 @@ export default {
   return script;
 }
 
+// The draft is the newest row and matches the tested "kopi" prefix,
+// so it would head both the catalog page and search results if the
+// publication filter regressed.
 function seedSql(): string {
   const bulk: string[] = [];
   for (let i = 0; i < 55; i++) {
@@ -161,8 +164,8 @@ INSERT INTO products
    'Biji kopi pilihan', 8500000, 12, 'published', NULL, 1700000100, 1700000100),
   ('prod-2', 'owner-2', NULL, 'teh-melati', 'Teh Melati', 'teh melati',
    'Teh wangi', 2500000, 30, 'published', NULL, 1700000200, 1700000200),
-  ('prod-3', 'owner-1', NULL, 'draft-rahasia', 'Draft Rahasia', 'draft rahasia',
-   'Belum terbit', 1000, 1, 'draft', NULL, 1700000300, 1700000300),
+  ('prod-3', 'owner-1', NULL, 'draft-rahasia', 'Kopi Draft Rahasia', 'kopi draft rahasia',
+   'Belum terbit', 1000, 1, 'draft', NULL, 1700009999, 1700009999),
   ${bulk.join(",\n  ")};
 `;
 }
@@ -375,9 +378,38 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
         media_id: first.mediaId, updated_at: updatedAt,
       } : row));
 
+      // --- Second owner: reciprocal foreign 404 + own mutation ---
+      // The owner must come from the authenticated session: owner-2 is
+      // foreign to prod-1 but can update its own prod-2. A regression
+      // always binding owner-1 after auth fails the success half.
+      const otherHeaders = bearer(OTHER_OWNER_TOKEN);
+      await expectProblem(await put(ownProduct, otherHeaders), 404, "product_not_found");
+      expect(await productRows(dev)).toEqual(afterUpdate);
+      await expectProblem(await remove(ownProduct, otherHeaders), 404, "product_not_found");
+      expect(await productRows(dev)).toEqual(afterUpdate);
+      const otherUpdate = {
+        name: "Teh Melati Baru", description: "Segar", priceMinor: 3000000,
+        stock: 9, status: "published",
+      };
+      const otherUpdated = await put(
+        foreignProduct, otherHeaders, JSON.stringify(otherUpdate));
+      expect(otherUpdated.status).toBe(200);
+      expect(await otherUpdated.json()).toEqual({ ok: true });
+      const afterOtherUpdate = await productRows(dev);
+      const otherUpdatedAt =
+        afterOtherUpdate.find((row) => row.id === "prod-2")?.updated_at;
+      expect(otherUpdatedAt).toBeGreaterThan(
+        afterUpdate.find((row) => row.id === "prod-2")!.updated_at);
+      expect(afterOtherUpdate).toEqual(afterUpdate.map((row) => row.id === "prod-2" ? {
+        ...row, name: "Teh Melati Baru", name_lower: "teh melati baru",
+        description: "Segar", price_minor: 3000000, stock: 9,
+        status: "published", category_id: null, media_id: null,
+        updated_at: otherUpdatedAt,
+      } : row));
+
       // --- DELETE owner: other owner's 404, own 200, repeat 404 ---
       await expectProblem(await remove(foreignProduct, ownerHeaders), 404, "product_not_found");
-      expect(await productRows(dev)).toEqual(afterUpdate);
+      expect(await productRows(dev)).toEqual(afterOtherUpdate);
       // Use a published sibling so the public 404 proves deletion, not the earlier archive.
       const deletePath = "/api/admin/products/bulk-0";
       const catalogPath = "/api/products/bulk-0";
@@ -385,7 +417,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       const deleted = await remove(deletePath, ownerHeaders);
       expect(deleted.status).toBe(200);
       expect(await deleted.json()).toEqual({ ok: true });
-      const remaining = afterUpdate.filter((row) => row.id !== "bulk-0");
+      const remaining = afterOtherUpdate.filter((row) => row.id !== "bulk-0");
       expect(await productRows(dev)).toEqual(remaining);
       await expectProblem(await dev.fetch(catalogPath), 404, "product_not_found");
       await expectProblem(await remove(deletePath, ownerHeaders), 404, "product_not_found");
