@@ -264,24 +264,221 @@ function transpile(source: string): string {
   }).outputText;
 }
 
-interface ImportSpec { clause: string; specifier: string }
-function parseImports(js: string): ImportSpec[] {
-  // Single- and double-quoted specifiers both survive TS transpile;
-  // matching only double quotes silently dropped single-quoted imports.
-  return [...js.matchAll(/^import\s+(.+?)\s+from\s+(["'])([^"']+)\2;?\s*$/gm)].map((m) => ({
-    clause: m[1]!.trim(),
-    specifier: m[3]!,
+interface NamedBinding { imported: string; local: string }
+interface ImportSpec {
+  specifier: string;
+  defaultBinding?: string;
+  namespaceBinding?: string;
+  bindings: NamedBinding[];
+}
+interface ReexportSpec {
+  specifier: string;
+  /** "*" = star, otherwise namespace-export name or named bindings. */
+  star: boolean;
+  namespaceExport?: string;
+  bindings: NamedBinding[];
+}
+type DepStatement =
+  | { kind: "import"; spec: ImportSpec }
+  | { kind: "reexport"; spec: ReexportSpec };
+
+/** Parse transpiled JS with the TS AST. Regex line matching is unsafe
+ *  here: a trailing comment (`import './side.js'; // init`) made the
+ *  recognition regex miss the import while the broader deletion regex
+ *  ate the import AND the following export line. AST statement ranges
+ *  remove exactly one declaration and preserve surrounding comments. */
+function parseJsModule(js: string, relPath: string): ts.SourceFile {
+  const sf = ts.createSourceFile(
+    relPath,
+    js,
+    ts.ScriptTarget.ES2022,
+    /* setParentNodes */ true,
+    ts.ScriptKind.JS,
+  );
+  const diagnostics = (sf as { parseDiagnostics?: readonly ts.DiagnosticWithLocation[] })
+    .parseDiagnostics;
+  if (diagnostics !== undefined && diagnostics.length > 0)
+    throw new CliError(`cannot bundle: unsupported syntax in ${relPath}`);
+  return sf;
+}
+function moduleExportName(name: ts.ModuleExportName, relPath: string): string {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name)) return name.text;
+  throw new CliError(`cannot bundle: unsupported import/export name in ${relPath}`);
+}
+function namedBindingList(
+  elements: readonly (ts.ImportSpecifier | ts.ExportSpecifier)[],
+  relPath: string,
+): NamedBinding[] {
+  return elements.map((el) => ({
+    imported: el.propertyName
+      ? moduleExportName(el.propertyName, relPath)
+      : moduleExportName(el.name, relPath),
+    local: moduleExportName(el.name, relPath),
   }));
 }
-function namedBindings(clause: string): { imported: string; local: string }[] {
-  const inner = clause.match(/\{([^}]*)\}/)?.[1];
-  if (inner === undefined) return [];
-  return inner.split(",").map((s) => s.trim()).filter(Boolean).map((part) => {
-    const [imported, local] = part.split(/\s+as\s+/);
-    const unquote = (name: string): string =>
-      name.trim().replace(/^(["'])(.*)\1$/, "$2");
-    return { imported: unquote(imported!), local: unquote(local ?? imported!) };
-  });
+/** Import + re-export declarations in source order, so dependency
+ *  evaluation order matches the original module. Fail closed on any
+ *  form the inliner cannot reproduce exactly. */
+function parseDepStatements(js: string, relPath: string): DepStatement[] {
+  const sf = parseJsModule(js, relPath);
+  const deps: DepStatement[] = [];
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt)) {
+      if (!ts.isStringLiteral(stmt.moduleSpecifier))
+        throw new CliError(`cannot bundle: unsupported import specifier in ${relPath}`);
+      if (stmt.attributes !== undefined)
+        throw new CliError(
+          `cannot bundle: import attributes unsupported in ${relPath}`,
+        );
+      const clause = stmt.importClause;
+      const spec: ImportSpec = {
+        specifier: stmt.moduleSpecifier.text,
+        bindings: [],
+      };
+      if (clause?.name) spec.defaultBinding = clause.name.text;
+      const named = clause?.namedBindings;
+      if (named !== undefined) {
+        if (ts.isNamespaceImport(named)) spec.namespaceBinding = named.name.text;
+        else spec.bindings = namedBindingList(named.elements, relPath);
+      }
+      deps.push({ kind: "import", spec });
+    } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier !== undefined) {
+      if (!ts.isStringLiteral(stmt.moduleSpecifier))
+        throw new CliError(`cannot bundle: unsupported re-export specifier in ${relPath}`);
+      if (stmt.attributes !== undefined)
+        throw new CliError(
+          `cannot bundle: re-export attributes unsupported in ${relPath}`,
+        );
+      const clause = stmt.exportClause;
+      const spec: ReexportSpec = {
+        specifier: stmt.moduleSpecifier.text,
+        star: clause === undefined,
+        bindings: [],
+      };
+      if (clause !== undefined && ts.isNamespaceExport(clause))
+        spec.namespaceExport = moduleExportName(clause.name, relPath);
+      else if (clause !== undefined)
+        spec.bindings = namedBindingList(clause.elements, relPath);
+      deps.push({ kind: "reexport", spec });
+    }
+  }
+  return deps;
+}
+function parseImports(js: string, relPath: string): ImportSpec[] {
+  return parseDepStatements(js, relPath)
+    .filter((d): d is Extract<DepStatement, { kind: "import" }> => d.kind === "import")
+    .map((d) => d.spec);
+}
+function collectBindingNames(name: ts.BindingName, out: string[], relPath: string): void {
+  if (ts.isIdentifier(name)) {
+    out.push(name.text);
+    return;
+  }
+  for (const el of name.elements) {
+    if (ts.isOmittedExpression(el)) continue;
+    collectBindingNames(el.name, out, relPath);
+  }
+  if (out.length === 0)
+    throw new CliError(`cannot bundle: unsupported export binding in ${relPath}`);
+}
+interface TransformedBody {
+  body: string;
+  exportNames: { local: string; exported: string }[];
+  hasDefault: boolean;
+}
+/** Remove import/re-export/export-list statements by exact AST range
+ *  and strip only `export`/`default` modifier tokens from declarations.
+ *  Comments (including trailing comments on import lines) and all other
+ *  code survive byte-for-byte. Any leftover top-level import/export in
+ *  the result fails closed instead of shipping an unloadable bundle. */
+function transformModuleBody(
+  js: string,
+  relPath: string,
+  defaultName = "__default",
+): TransformedBody {
+  const sf = parseJsModule(js, relPath);
+  const edits: { start: number; end: number; text: string }[] = [];
+  const exportNames: { local: string; exported: string }[] = [];
+  let hasDefault = false;
+  const removeStatement = (stmt: ts.Statement): void => {
+    edits.push({ start: stmt.getStart(sf), end: stmt.end, text: "" });
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt)) {
+      removeStatement(stmt);
+      continue;
+    }
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.moduleSpecifier === undefined) {
+        if (stmt.exportClause === undefined || ts.isNamespaceExport(stmt.exportClause))
+          throw new CliError(`cannot bundle: unsupported export form in ${relPath}`);
+        for (const b of namedBindingList(stmt.exportClause.elements, relPath))
+          exportNames.push({ local: b.imported, exported: b.local });
+      }
+      removeStatement(stmt);
+      continue;
+    }
+    if (ts.isExportAssignment(stmt)) {
+      if (stmt.isExportEquals)
+        throw new CliError(`cannot bundle: export = unsupported in ${relPath}`);
+      hasDefault = true;
+      edits.push({ start: stmt.getStart(sf), end: stmt.getStart(sf), text: `const ${defaultName} = ` });
+      for (const child of stmt.getChildren(sf))
+        if (
+          child.kind === ts.SyntaxKind.ExportKeyword ||
+          child.kind === ts.SyntaxKind.DefaultKeyword
+        )
+          edits.push({ start: child.getStart(sf), end: child.end, text: "" });
+      continue;
+    }
+    const modifiers = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
+    const exportMod = modifiers?.find((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (exportMod === undefined) continue;
+    const defaultMod = modifiers?.find((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+    if (
+      !ts.isVariableStatement(stmt) &&
+      !ts.isFunctionDeclaration(stmt) &&
+      !ts.isClassDeclaration(stmt)
+    )
+      throw new CliError(`cannot bundle: unsupported export form in ${relPath}`);
+    edits.push({ start: exportMod.getStart(sf), end: exportMod.end, text: "" });
+    if (defaultMod !== undefined) {
+      hasDefault = true;
+      edits.push({ start: defaultMod.getStart(sf), end: defaultMod.end, text: "" });
+      edits.push({
+        start: stmt.getStart(sf),
+        end: stmt.getStart(sf),
+        text: `const ${defaultName} = `,
+      });
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        const names: string[] = [];
+        collectBindingNames(decl.name, names, relPath);
+        for (const name of names) exportNames.push({ local: name, exported: name });
+      }
+    } else if (stmt.name !== undefined) {
+      exportNames.push({ local: stmt.name.text, exported: stmt.name.text });
+    } else {
+      throw new CliError(`cannot bundle: anonymous export unsupported in ${relPath}`);
+    }
+  }
+  let body = js;
+  for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end))
+    body = body.slice(0, edit.start) + edit.text + body.slice(edit.end);
+  const check = parseJsModule(body, relPath);
+  for (const stmt of check.statements) {
+    const modifiers = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
+    if (
+      ts.isImportDeclaration(stmt) ||
+      ts.isExportDeclaration(stmt) ||
+      ts.isExportAssignment(stmt) ||
+      modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+    )
+      throw new CliError(
+        `cannot bundle: unsupported import/export form left in ${relPath}`,
+      );
+  }
+  return { body, exportNames, hasDefault };
 }
 
 let contractHelpers: Promise<string> | null = null;
@@ -298,12 +495,7 @@ function loadContractHelpers(): Promise<string> {
           `cannot bundle: contract helper ${name} not found next to the CLI (monorepo layout expected in this pre-alpha build)`,
         );
       }
-      parts.push(
-        transpile(source)
-          .replace(/^import[\s\S]*?;\s*$/gm, "")
-          .replace(/^export\s+(?=(?:async\s+)?function|const|let|class)/gm, "")
-          .replace(/^export\s*\{[^}]*\};?\s*$/gm, ""),
-      );
+      parts.push(transformModuleBody(transpile(source), `contract/${name}`).body);
     }
     // Namespace-wrapped: generated worker defines its own fail() helper.
     return (
@@ -373,80 +565,90 @@ async function inlineModule(
     if (isNew) depCodes.push(dep.code);
     return { depRel, dep };
   };
-  for (const imp of parseImports(js)) {
-    const bindings = namedBindings(imp.clause);
-    const defaultBinding = imp.clause.startsWith("{")
-      ? undefined
-      : imp.clause.match(/^([A-Za-z_$][\w$]*)\s*(?:,|$)/)?.[1];
-    const nsBinding = imp.clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/)?.[1];
-    if (imp.specifier === "@edgecap/contract") {
-      if (defaultBinding)
-        throw new CliError(
-          `cannot bundle: @edgecap/contract has no default export (imported as "${defaultBinding}" in ${relPath})`,
-        );
-      for (const b of bindings) {
-        if (b.imported !== "sql" && b.imported !== "fail")
+  const explicitReturns: { exported: string; expr: string; origin: string }[] = [];
+  const starDeps: { depRel: string; dep: InlinedModule }[] = [];
+  const addLocal = (local: string, origin: string): void => {
+    if (localOrigins.has(local))
+      throw new CliError(`cannot bundle: duplicate import binding "${local}" in ${relPath}`);
+    localOrigins.set(local, origin);
+  };
+  // Imports, side-effect imports, and re-exports in source order:
+  // dependency evaluation order matches the original module exactly.
+  for (const depStmt of parseDepStatements(js, relPath)) {
+    if (depStmt.kind === "import") {
+      const imp = depStmt.spec;
+      if (imp.specifier === "@edgecap/contract") {
+        if (imp.defaultBinding)
           throw new CliError(
-            `cannot bundle: @edgecap/contract export "${b.imported}" has no runtime in the local bundle (only sql/fail)`,
+            `cannot bundle: @edgecap/contract has no default export (imported as "${imp.defaultBinding}" in ${relPath})`,
           );
-        prelude.push(
-          `const ${b.local} = ${b.imported === "sql" ? "__contractSql" : "__contractFail"};`,
-        );
-        localOrigins.set(b.local, `@edgecap/contract:${b.imported}`);
+        for (const b of imp.bindings) {
+          if (b.imported !== "sql" && b.imported !== "fail")
+            throw new CliError(
+              `cannot bundle: @edgecap/contract export "${b.imported}" has no runtime in the local bundle (only sql/fail)`,
+            );
+          prelude.push(
+            `const ${b.local} = ${b.imported === "sql" ? "__contractSql" : "__contractFail"};`,
+          );
+          addLocal(b.local, `@edgecap/contract:${b.imported}`);
+        }
+        // Namespace import: the local bundle's contract runtime is
+        // { sql, fail }; define the namespace so wrapped calls like
+        // ((ec)["fail"])(415, ...) resolve instead of ReferenceError.
+        if (imp.namespaceBinding) {
+          prelude.push(`const ${imp.namespaceBinding} = __contract;`);
+          addLocal(imp.namespaceBinding, "@edgecap/contract:*");
+        }
+        continue;
       }
-      // Namespace import: the local bundle's contract runtime is
-      // { sql, fail }; define the namespace so wrapped calls like
-      // ((ec)["fail"])(415, ...) resolve instead of ReferenceError.
-      if (nsBinding) {
-        prelude.push(`const ${nsBinding} = __contract;`);
-        localOrigins.set(nsBinding, "@edgecap/contract:*");
+      const { depRel, dep } = await inlineDep(imp.specifier);
+      const depNs = dep.ownNamespace;
+      for (const b of imp.bindings) {
+        if (!dep.exportNames.includes(b.imported))
+          throw new CliError(
+            `cannot bundle: "${b.imported}" is not exported by ${depRel} (imported from ${relPath})`,
+          );
+        prelude.push(`const ${b.local} = ${memberExpr(depNs, b.imported)};`);
+        addLocal(b.local, dep.exportOrigins.get(b.imported) ?? `${depRel}:${b.imported}`);
+      }
+      if (imp.defaultBinding) {
+        if (!dep.exportNames.includes("default"))
+          throw new CliError(
+            `cannot bundle: ${depRel} has no default export (imported from ${relPath})`,
+          );
+        prelude.push(`const ${imp.defaultBinding} = ${depNs}.default;`);
+        addLocal(
+          imp.defaultBinding,
+          dep.exportOrigins.get("default") ?? `${depRel}:default`,
+        );
+      }
+      if (imp.namespaceBinding) {
+        prelude.push(`const ${imp.namespaceBinding} = ${depNs};`);
+        addLocal(imp.namespaceBinding, `${depRel}:*`);
       }
       continue;
     }
-    const { depRel, dep } = await inlineDep(imp.specifier);
-    const depNs = dep.ownNamespace;
-    for (const b of bindings) {
-      prelude.push(`const ${b.local} = ${memberExpr(depNs, b.imported)};`);
-      localOrigins.set(b.local, dep.exportOrigins.get(b.imported) ?? `${depRel}:${b.imported}`);
-    }
-    if (defaultBinding) {
-      prelude.push(`const ${defaultBinding} = ${depNs}.default;`);
-      localOrigins.set(defaultBinding, dep.exportOrigins.get("default") ?? `${depRel}:default`);
-    }
-    if (nsBinding) {
-      prelude.push(`const ${nsBinding} = ${depNs};`);
-      localOrigins.set(nsBinding, `${depRel}:*`);
-    }
-  }
-  // Side-effect imports evaluate the dependency module.
-  for (const m of js.matchAll(/^import\s+(["'])([^"']+)\1;?\s*$/gm)) {
-    if (m[2] !== "@edgecap/contract") await inlineDep(m[2]!);
-  }
-  // Re-exports (barrels): `export * from`, `export * as ns from`, and
-  // `export { a, b as c } from` inline the dependency and merge its
-  // exports into this namespace instead of leaving `export` inside the
-  // IIFE (which made the whole bundle unloadable).
-  const explicitReturns: { exported: string; expr: string; origin: string }[] = [];
-  const starDeps: { depRel: string; dep: InlinedModule }[] = [];
-  const reexportRe =
-    /^export\s+(\*|\*\s+as\s+(?:[A-Za-z_$][\w$]*|"[^"]+"|'[^']+')|\{[^}]*\})\s+from\s+(["'])([^"']+)\2;?\s*$/gm;
-  for (const m of js.matchAll(reexportRe)) {
-    const clause = m[1]!.trim();
-    const specifier = m[3]!;
-    if (specifier === "@edgecap/contract") {
-      if (clause === "*") {
+    // Re-exports (barrels): `export * from`, `export * as ns from`, and
+    // `export { a, b as c } from` inline the dependency and merge its
+    // exports into this namespace instead of leaving `export` inside
+    // the IIFE (which made the whole bundle unloadable).
+    const re = depStmt.spec;
+    if (re.specifier === "@edgecap/contract") {
+      if (re.star) {
         for (const name of ["sql", "fail"])
           explicitReturns.push({
             exported: name,
             expr: name === "sql" ? "__contractSql" : "__contractFail",
             origin: `@edgecap/contract:${name}`,
           });
-      } else if (clause.startsWith("*")) {
-        const ns = clause.match(/\*\s+as\s+(?:([A-Za-z_$][\w$]*)|"([^"]+)"|'([^']+)')/)!
-          .slice(1).find((g) => g !== undefined)!;
-        explicitReturns.push({ exported: ns, expr: "__contract", origin: "@edgecap/contract:*" });
+      } else if (re.namespaceExport !== undefined) {
+        explicitReturns.push({
+          exported: re.namespaceExport,
+          expr: "__contract",
+          origin: "@edgecap/contract:*",
+        });
       } else {
-        for (const b of namedBindings(clause)) {
+        for (const b of re.bindings) {
           if (b.imported !== "sql" && b.imported !== "fail")
             throw new CliError(
               `cannot bundle: @edgecap/contract export "${b.imported}" has no runtime in the local bundle (only sql/fail)`,
@@ -460,15 +662,17 @@ async function inlineModule(
       }
       continue;
     }
-    const { depRel, dep } = await inlineDep(specifier);
-    if (clause === "*") {
+    const { depRel, dep } = await inlineDep(re.specifier);
+    if (re.star) {
       if (!starDeps.some((s) => s.depRel === depRel)) starDeps.push({ depRel, dep });
-    } else if (clause.startsWith("*")) {
-      const ns = clause.match(/\*\s+as\s+(?:([A-Za-z_$][\w$]*)|"([^"]+)"|'([^']+)')/)!
-          .slice(1).find((g) => g !== undefined)!;
-      explicitReturns.push({ exported: ns, expr: dep.ownNamespace, origin: `${depRel}:*` });
+    } else if (re.namespaceExport !== undefined) {
+      explicitReturns.push({
+        exported: re.namespaceExport,
+        expr: dep.ownNamespace,
+        origin: `${depRel}:*`,
+      });
     } else {
-      for (const b of namedBindings(clause)) {
+      for (const b of re.bindings) {
         if (!dep.exportNames.includes(b.imported))
           throw new CliError(
             `cannot bundle: "${b.imported}" is not exported by ${depRel} (re-exported from ${relPath})`,
@@ -481,35 +685,7 @@ async function inlineModule(
       }
     }
   }
-  const exportNames: { local: string; exported: string }[] = [];
-  let body = js
-    .replace(reexportRe, "")
-    .replace(/^import[\s\S]*?;\s*$/gm, "");
-  body = body.replace(
-    /^export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/gm,
-    (whole, name: string) => {
-      exportNames.push({ local: name, exported: name });
-      return whole.replace(/^export\s+/, "");
-    },
-  );
-  body = body.replace(/^export\s*\{([^}]*)\};?\s*$/gm, (_w, inner: string) => {
-    for (const part of inner.split(",").map((s) => s.trim()).filter(Boolean)) {
-      const [local, exported] = part.split(/\s+as\s+/);
-      exportNames.push({
-        local: local!.trim(),
-        exported: (exported ?? local)!.trim().replace(/^(["'])(.*)\1$/, "$2"),
-      });
-    }
-    return "";
-  });
-  let hasDefault = false;
-  body = body.replace(/^export\s+default\s+/gm, () => {
-    hasDefault = true;
-    return "const __default = ";
-  });
-  if (/^export\s+(?:\*|\{|default\b|async\b|function\b|const\b|let\b|var\b|class\b)/m.test(body) ||
-      /^import\s+(?:[\w$*{]|["'])/m.test(body))
-    throw new CliError(`cannot bundle: unsupported import/export form left in ${relPath}`);
+  const { body, exportNames, hasDefault } = transformModuleBody(js, relPath);
   for (const e of exportNames)
     explicitReturns.push({
       exported: e.exported,
@@ -518,6 +694,16 @@ async function inlineModule(
     });
   if (hasDefault)
     explicitReturns.push({ exported: "default", expr: "__default", origin: `${relPath}:default` });
+  {
+    const seenExports = new Set<string>();
+    for (const e of explicitReturns) {
+      if (seenExports.has(e.exported))
+        throw new CliError(
+          `cannot bundle: duplicate export "${e.exported}" in ${relPath}`,
+        );
+      seenExports.add(e.exported);
+    }
+  }
   // Star merge: explicit exports win, `default` never forwards, and a
   // name provided by two different bindings is ambiguous (excluded,
   // matching ESM) instead of silently taking the last star.
@@ -591,8 +777,17 @@ export async function bundleWorker(
   const seen = new Map<string, InlinedModule>();
   const modules: string[] = [];
   const bindings: string[] = [];
-  for (const imp of parseImports(emitted.code)) {
+  const emittedJs = transpile(emitted.code);
+  for (const imp of parseImports(emittedJs, ".edge/worker.js")) {
     if (imp.specifier === "./validators.js") continue;
+    if (
+      imp.defaultBinding !== undefined ||
+      imp.namespaceBinding !== undefined ||
+      imp.bindings.length === 0
+    )
+      throw new CliError(
+        `cannot bundle: unsupported generated import form "${imp.specifier}"`,
+      );
     const depAbs = resolve(join(app.dir, ".edge"), imp.specifier);
     const srcRoot = join(app.dir, "src");
     if (!depAbs.startsWith(srcRoot + sep))
@@ -603,21 +798,24 @@ export async function bundleWorker(
     const isNew = !seen.has(depRel);
     const inlined = await inlineModule(depRel, app, seen, []);
     if (isNew) modules.push(inlined.code);
-    for (const b of namedBindings(imp.clause))
+    for (const b of imp.bindings) {
+      if (!inlined.exportNames.includes(b.imported))
+        throw new CliError(
+          `cannot bundle: "${b.imported}" is not exported by ${depRel} (generated worker import)`,
+        );
       bindings.push(`const ${b.local} = ${memberExpr(inlined.ownNamespace, b.imported)};`);
+    }
   }
-  const validatorsInner = transpile(emitted.validators)
-    .replace(/^import[\s\S]*?;\s*$/gm, "")
-    .replace(/^export\s+(?=(?:async\s+)?function|const|let|class)/gm, "")
-    .replace(/^export\s*\{[^}]*\};?\s*$/gm, "");
+  const validatorsInner = transformModuleBody(
+    transpile(emitted.validators),
+    ".edge/validators.js",
+  ).body;
   // Namespace-wrapped: validators and worker both define ROUTES etc.
   const validatorsBody =
     `const __validators = (() => {\n${validatorsInner}\nreturn { validateInput };\n})();\n` +
     `const validateInput = __validators.validateInput;`;
-  const workerBody = transpile(emitted.code)
-    .replace(/^import[\s\S]*?;\s*$/gm, "")
-    .replace(/^export\s+default\s+/gm, "const __edgecapWorker = ");
-  if (/^import\s/m.test(workerBody) || !workerBody.includes("__edgecapWorker"))
+  const worker = transformModuleBody(emittedJs, ".edge/worker.js", "__edgecapWorker");
+  if (!worker.hasDefault)
     throw new CliError("cannot bundle: generated worker shape not recognized");
   const bundle = [
     "// Generated by edgecap build — deterministic local bundle. Do not edit.",
@@ -626,11 +824,13 @@ export async function bundleWorker(
     ...modules,
     ...bindings,
     validatorsBody,
-    workerBody,
+    worker.body,
     AUTH_STUB,
   ].join("\n");
-  if (/^import\s/m.test(bundle))
-    throw new CliError("cannot bundle: unresolved import left in bundle");
+  // AST leftover check: only the auth stub's `export default` may remain.
+  for (const stmt of parseJsModule(bundle, "bundle.js").statements)
+    if (ts.isImportDeclaration(stmt))
+      throw new CliError("cannot bundle: unresolved import left in bundle");
   return bundle;
 }
 

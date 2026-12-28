@@ -464,6 +464,58 @@ export function getThing(ctx) {
     expect(bundle).toContain("single-quote-side-effect");
     expect(bundle).not.toMatch(/^import\s+['"]/m);
   });
+  it("bundle executes worker when imports carry trailing comments", async () => {
+    // Dot P2: `import './side.js'; // init module` + next-line export
+    // was missed by import recognition and then deleted together with
+    // the export line by the broader stripping regex. The regression
+    // must execute the resulting worker, not check marker presence.
+    const bundle = await bundleWorker(
+      {
+        dir: "/tmp/edgecap-app",
+        entry: "src/app.ts",
+        files: {
+          "src/app.ts": "import { h } from './handlers.js'; export const y = h;",
+          "src/handlers.ts": [
+            "import './side.js'; // init module",
+            "import { label } from './label.js'; // label module",
+            "export const h = () => ({ ok: true, label });",
+          ].join("\n"),
+          "src/side.ts":
+            "globalThis.__edgecapOrder = [...(globalThis.__edgecapOrder ?? []), 'side'];\n" +
+            "export const sideMarker = 'side-ran';",
+          "src/label.ts":
+            "globalThis.__edgecapOrder = [...(globalThis.__edgecapOrder ?? []), 'label'];\n" +
+            "export const label = 'from-label';",
+        },
+      },
+      {
+        code:
+          'import { h } from "../src/handlers.js";\n' +
+          "export default { fetch: async () => Response.json({ ...h(), order: globalThis.__edgecapOrder }) };",
+        validators: "export function validateInput() { return true; }",
+      },
+    );
+    expect(bundle).toContain("// init module");
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-bundle-exec-"));
+    try {
+      const bundlePath = join(dir, "bundle.mjs");
+      await writeFile(bundlePath, bundle);
+      const worker = (await import(pathToFileURL(bundlePath).href)).default as {
+        fetch: (req: Request, env: object) => Promise<Response>;
+      };
+      const res = await worker.fetch(new Request("http://local/"), {});
+      expect(res.status).toBe(200);
+      // h survived, named binding resolved, deps evaluated in order.
+      await expect(res.json()).resolves.toEqual({
+        ok: true,
+        label: "from-label",
+        order: ["side", "label"],
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      delete (globalThis as Record<string, unknown>).__edgecapOrder;
+    }
+  });
   it("bundle refuses relative imports escaping app src/", async () => {
     await expect(
       bundleWorker(
