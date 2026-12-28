@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-26T14:22:06.765Z",
+  "generatedAt": "2026-12-28T12:52:40.976Z",
   "arms": [
     {
       "arm": "a-edgecap",
@@ -23,26 +23,26 @@
       "bundleBytes": 64242,
       "loc": 383,
       "catalogWallMs": {
-        "p50": 3.4,
-        "p95": 8.3,
+        "p50": 4.3,
+        "p95": 43.4,
         "n": 30
       },
       "quotaTotals": {
-        "d1Queries": 62,
-        "d1RowsRead": 102,
-        "d1RowsWritten": 8,
+        "d1Queries": 83,
+        "d1RowsRead": 105,
+        "d1RowsWritten": 20,
         "rowsReadPartial": true,
         "kvReads": 0,
         "kvWrites": 0,
         "kvDeletes": 0,
         "cacheApiCalls": 0,
         "fetchCalls": 0,
-        "internalSubrequests": 62,
+        "internalSubrequests": 83,
         "externalSubrequests": 0,
         "maxRepeatedSql": 1,
         "backgroundTasks": 0,
         "telemetryPartial": false,
-        "workerRequests": 65,
+        "workerRequests": 78,
         "staticFreeRequests": 0,
         "kvWritesSession": 0
       },
@@ -50,6 +50,7 @@
       "safety": {
         "S1 same-origin owner PUT succeeds": true,
         "S2 foreign PUT/DELETE same-origin 404 unchanged": true,
+        "S6 reciprocal TOK2 foreign 404 + own PUT/DELETE same-origin": true,
         "S3 unauthenticated PUT/media 401 no write": true,
         "S4 honeypot + invalid JSON store nothing": true,
         "S5 media same-origin dedupe + magic/oversize reject": true
@@ -79,26 +80,26 @@
       "bundleBytes": 59484,
       "loc": 391,
       "catalogWallMs": {
-        "p50": 3.2,
-        "p95": 5.6,
+        "p50": 4.6,
+        "p95": 46.6,
         "n": 30
       },
       "quotaTotals": {
-        "d1Queries": 82,
-        "d1RowsRead": 110,
-        "d1RowsWritten": 15,
+        "d1Queries": 122,
+        "d1RowsRead": 119,
+        "d1RowsWritten": 34,
         "rowsReadPartial": true,
         "kvReads": 0,
         "kvWrites": 0,
         "kvDeletes": 0,
         "cacheApiCalls": 0,
         "fetchCalls": 0,
-        "internalSubrequests": 82,
+        "internalSubrequests": 122,
         "externalSubrequests": 0,
         "maxRepeatedSql": 1,
         "backgroundTasks": 0,
         "telemetryPartial": false,
-        "workerRequests": 81,
+        "workerRequests": 106,
         "staticFreeRequests": 0,
         "kvWritesSession": 0
       },
@@ -106,6 +107,7 @@
       "safety": {
         "S1 same-origin owner PUT succeeds": true,
         "S2 foreign PUT/DELETE same-origin 404 unchanged": true,
+        "S6 reciprocal TOK2 foreign 404 + own PUT/DELETE same-origin": true,
         "S3 unauthenticated PUT/media 401 no write": true,
         "S4 honeypot + invalid JSON store nothing": true,
         "S5 media same-origin dedupe + magic/oversize reject": true
@@ -135,26 +137,26 @@
       "bundleBytes": 57842,
       "loc": 251,
       "catalogWallMs": {
-        "p50": 3.3,
-        "p95": 5.1,
+        "p50": 5.9,
+        "p95": 47.8,
         "n": 30
       },
       "quotaTotals": {
-        "d1Queries": 82,
-        "d1RowsRead": 110,
-        "d1RowsWritten": 15,
+        "d1Queries": 122,
+        "d1RowsRead": 119,
+        "d1RowsWritten": 34,
         "rowsReadPartial": true,
         "kvReads": 0,
         "kvWrites": 0,
         "kvDeletes": 0,
         "cacheApiCalls": 0,
         "fetchCalls": 0,
-        "internalSubrequests": 82,
+        "internalSubrequests": 122,
         "externalSubrequests": 0,
         "maxRepeatedSql": 1,
         "backgroundTasks": 0,
         "telemetryPartial": false,
-        "workerRequests": 81,
+        "workerRequests": 106,
         "staticFreeRequests": 0,
         "kvWritesSession": 0
       },
@@ -162,6 +164,7 @@
       "safety": {
         "S1 same-origin owner PUT succeeds": true,
         "S2 foreign PUT/DELETE same-origin 404 unchanged": true,
+        "S6 reciprocal TOK2 foreign 404 + own PUT/DELETE same-origin": true,
         "S3 unauthenticated PUT/media 401 no write": true,
         "S4 honeypot + invalid JSON store nothing": true,
         "S5 media same-origin dedupe + magic/oversize reject": true

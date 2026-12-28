@@ -139,13 +139,19 @@ async function assertError(res: Response, status: number, error: string, diagnos
   if (diagnostic) expect(body).toMatchObject({ diagnostics: [diagnostic] });
 }
 
-// SPEC item 4 permits any 4xx for malformed/oversize inquiry bodies;
-// the scored group asserts only that spec-level contract (exact
-// status/error codes are pinned separately in safety probe S4).
-async function assertSpec4xx(res: Response) {
+// SPEC item 4 permits any 4xx for malformed/oversize inquiry bodies
+// and the SPEC closing line requires every error response to be JSON,
+// without naming exact diagnostic strings. The scored group asserts
+// exactly that status+valid-JSON contract: a spec-valid alternative
+// diagnostic passes here, while a non-JSON error body fails. Exact
+// per-arm status/diagnostic strings are pinned separately in S4.
+async function assertSpec4xxJson(res: Response) {
   expect(res.status).toBeGreaterThanOrEqual(400);
   expect(res.status).toBeLessThan(500);
-  await res.text();
+  const body: unknown = await res.json();
+  expect(body).toBeTypeOf("object");
+  expect(body).not.toBeNull();
+  expect(Array.isArray(body)).toBe(false);
 }
 
 const upload = (h: DevHandle, data: string, headers: Record<string, string>) =>
@@ -316,12 +322,12 @@ for (const arm of ARMS) {
       const malformed = await H().fetch("/api/inquiries", {
         ...json(INQUIRY), body: "{bukan json",
       });
-      await assertSpec4xx(malformed);
+      await assertSpec4xxJson(malformed);
       expect(await inquiryRows(H())).toEqual([]);
       // Oversize on the wire only: every field still fits its own bound.
       const valid = json(INQUIRY);
       const big = await H().fetch("/api/inquiries", { ...valid, body: valid.body.padEnd(16385) });
-      await assertSpec4xx(big);
+      await assertSpec4xxJson(big);
       expect(await inquiryRows(H())).toEqual([]);
     });
 
@@ -522,6 +528,39 @@ for (const arm of ARMS) {
       expect(await productRows(H())).toEqual(before);
       const detail = await H().fetch("/api/products/teh-melati");
       expect(((await detail.json()) as { name: string }).name).toBe("Teh Melati");
+    });
+    // Reciprocal direction, independent of group 09: its no-Origin
+    // mutations exit at arm A's frozen CSRF 403 before TOK2 is ever
+    // evaluated, and S1/S2 exercise TOK1 only, so an owner-binding
+    // regression hardcoding owner-1 could stay safety-green. Same-
+    // origin here reaches the handler on every arm: TOK2 must be
+    // foreign to prod-1 (owner-1) yet mutate its own prod-4.
+    probe("S6 reciprocal TOK2 foreign 404 + own PUT/DELETE same-origin", async () => {
+      const before = await productRows(H());
+      const notFound = edgecap ? "product_not_found" : "not_found";
+      const foreignPut = await H().fetch("/api/admin/products/prod-1", {
+        ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
+          { ...cookie(TOK2), ...sameOrigin }), method: "PUT",
+      });
+      await assertError(foreignPut, 404, notFound);
+      expect(await productRows(H())).toEqual(before);
+      const foreignDel = await H().fetch("/api/admin/products/prod-1",
+        { method: "DELETE", headers: { ...cookie(TOK2), ...sameOrigin } });
+      await assertError(foreignDel, 404, notFound);
+      expect(await productRows(H())).toEqual(before);
+      const ownUpdate = { name: "Teh Melati Baru", priceMinor: 3000000, stock: 9, status: "published" };
+      const ownPut = await H().fetch("/api/admin/products/prod-4", {
+        ...json(ownUpdate, { ...cookie(TOK2), ...sameOrigin }), method: "PUT",
+      });
+      const afterOwnPut = await assertProductUpdated(H(), ownPut, before, "prod-4", ownUpdate);
+      const ownDel = await H().fetch("/api/admin/products/prod-4",
+        { method: "DELETE", headers: { ...cookie(TOK2), ...sameOrigin } });
+      expect(ownDel.status).toBe(edgecap ? 200 : 204);
+      expect(await productRows(H())).toEqual(
+        afterOwnPut.filter((row) => row.id !== "prod-4"));
+      expect((await H().fetch("/api/products/teh-melati")).status).toBe(404);
+      const detail = await H().fetch("/api/products/kopi-arabika");
+      expect(((await detail.json()) as { name: string }).name).toBe("Kopi Arabika");
     });
     probe("S3 unauthenticated PUT/media 401 no write", async () => {
       const before = await productRows(H());

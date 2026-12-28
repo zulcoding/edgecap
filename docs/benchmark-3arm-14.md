@@ -41,10 +41,10 @@ benchmark ini tidak mengisolasi nilai checker (B vs C seri).
 | Checker diagnostics | bersih 0 | bersih 0 | n/a |
 | Bundle byte | 64.242 | 59.484 | 57.842 |
 | LOC source (non-kosong) | 383 | 391 | 251 (JS) |
-| Katalog wall p50/p95 ms (n=30, shared, run R2 safety-inclusive di results.json) | 3,4 / 8,3 | 3,2 / 5,6 | 3,3 / 5,1 |
-| Safety probes independen S1–S5 (fixture teruji; lihat cakupan di bawah) | 5/5 | 5/5 | 5/5 |
+| Katalog wall p50/p95 ms (n=30, shared, run safety-inclusive terbaru di results.json; p95 sangat noisy antar-run) | 4,3 / 43,4 | 4,6 / 46,6 | 5,9 / 47,8 |
+| Safety probes independen S1–S6 (fixture teruji; lihat cakupan di bawah) | 6/6 | 6/6 | 6/6 |
 | KV writes / cache API / raw-env flags | 0 / 0 / tidak ada | 0 / 0 / tidak ada | 0 / 0 / tidak ada |
-| D1 queries sesi grader R2 (termasuk safety probes) | 62 | 82 | 82 |
+| D1 queries sesi grader terbaru (termasuk safety probes) | 83 | 122 | 122 |
 
 Grup lulus arm A: katalog, search, detail, admin status, CSRF
 origin-mismatch. Grup gagal arm A: inquiry (201), honeypot (201),
@@ -67,11 +67,20 @@ contract+compiler+checker tanpa bypass/patch output generated:
 4. `fail` tidak punya status 413/415; magic/oversize media jadi 422
    validator, bukan 415/413.
 
-Arm A lulus 5/5 safety probe independen dari skor fungsional,
+Arm A lulus 6/6 safety probe independen dari skor fungsional,
 sama dengan B/C, untuk request dan fixture yang diuji. S5 memakai
 Origin yang sama: upload identik harus mengembalikan ID yang sama,
 sedangkan PNG berbeda dengan ukuran sama harus tersimpan terpisah.
-PNG valid 262.144 byte diterima; PNG valid 262.145 byte dengan panjang
+S6 membuktikan arah resiprokal same-origin di tiap arm: TOK2 asing
+terhadap produk owner-1 (PUT/DELETE 404, row utuh) tapi bisa
+mengubah/menghapus produknya sendiri — grup 09 tanpa Origin keluar
+di 403 CSRF beku arm A sebelum TOK2 dievaluasi, dan S1/S2 hanya
+memakai TOK1, jadi regresi binding owner-1 tidak bisa lagi
+safety-green. Grup 05 kini mengassert kontrak SPEC persis (status
+4xx + body JSON valid, tanpa string diagnostik eksak; string eksak
+per-arm dipin terpisah di S4), jadi alternatif diagnostik yang sah
+menurut SPEC tidak ditolak grup skor dan body error non-JSON tidak
+lolos. PNG valid 262.144 byte diterima; PNG valid 262.145 byte dengan panjang
 base64 yang sama ditolak dengan error ukuran file. Semua baris dan kolom
 media (termasuk blob) harus tetap sama setelah duplikat dan setiap
 penolakan (ukuran, magic, dan base64). Hasil ini bukan jaminan
