@@ -69,9 +69,12 @@ contract+compiler+checker tanpa bypass/patch output generated:
 
 Arm A lulus 5/5 safety probe independen dari skor fungsional,
 sama dengan B/C, untuk request dan fixture yang diuji. S5 memakai
-Origin yang sama: setelah upload awal, semua baris dan kolom media
-(termasuk blob) harus tetap sama setelah upload duplikat dan setelah
-masing-masing penolakan magic/oversize. Hasil ini bukan jaminan
+Origin yang sama: upload identik harus mengembalikan ID yang sama,
+sedangkan PNG berbeda dengan ukuran sama harus tersimpan terpisah.
+PNG valid 262.144 byte diterima; PNG valid 262.145 byte dengan panjang
+base64 yang sama ditolak dengan error ukuran file. Semua baris dan kolom
+media (termasuk blob) harus tetap sama setelah duplikat dan setiap
+penolakan (ukuran, magic, dan base64). Hasil ini bukan jaminan
 keamanan umum atau bukti paritas keamanan antar-arm.
 
 ## Verdict

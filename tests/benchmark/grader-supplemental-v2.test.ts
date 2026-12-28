@@ -40,6 +40,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDev, type DevHandle } from "../../packages/dev/src/index.js";
+import { expectMediaRowsUnchanged, mediaRows } from "../fixtures/media-rows.js";
+import { pngOfSize } from "../fixtures/sized-png.js";
 
 const root = process.cwd();
 const ARMS = [
@@ -54,8 +56,7 @@ const TOK1 = "bench-owner-token-1";
 // so rejection can only come from the revoked/expired DB check.
 const TOK_REVOKED = "bench-revoked-token-1";
 const TOK_EXPIRED = "bench-expired-token-1";
-const PNG_1PX =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+const PNG_1PX = pngOfSize(128).toString("base64");
 
 const MIGRATION = `
 CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE, role TEXT, password_hash TEXT, created_at INTEGER);
@@ -104,9 +105,11 @@ const json = (body: unknown, headers: Record<string, string> = {}) => ({
   body: JSON.stringify(body),
 });
 
-async function count(h: DevHandle, table: string): Promise<number> {
-  const row = await h.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{ n: number }>();
-  return row?.n ?? -1;
+async function authRows(h: DevHandle) {
+  return {
+    users: (await h.db.prepare("SELECT * FROM users ORDER BY id").all()).results,
+    sessions: (await h.db.prepare("SELECT * FROM sessions ORDER BY token_hash").all()).results,
+  };
 }
 
 // Include owner_id and every other column, and detect inserts/deletes too.
@@ -202,6 +205,7 @@ for (const arm of ARMS) {
       // failure on the well-formed body cannot hide a 422 on
       // unknown-field/malformed bodies (the reviewed defect).
       const mismatches: string[] = [];
+      const before = await authRows(H());
       for (const { label, init } of bodies) {
         const res = await H().fetch("/api/admin/login", init);
         const body = await res.json().catch(() => null) as
@@ -213,6 +217,8 @@ for (const arm of ARMS) {
           mismatches.push(
             `${label}: status=${res.status} body=${JSON.stringify(body)}`);
         }
+        if (res.headers.has("set-cookie")) mismatches.push(`${label}: unexpected Set-Cookie`);
+        expect(await authRows(H()), label).toEqual(before);
       }
       if (mismatches.length > 0) throw new Error(
         `login any-body mismatches: ${mismatches.join("; ")}`);
@@ -234,7 +240,7 @@ for (const arm of ARMS) {
         json({ name: "a.png", type: "image/png", data: PNG_1PX }, sameOrigin));
       expect(media.status).toBe(401);
       expect(await productRows(H())).toEqual(before);
-      expect(await count(H(), "media_blobs")).toBe(0);
+      expectMediaRowsUnchanged(await mediaRows(H()), []);
       const detail = await H().fetch("/api/products/kopi-arabika");
       expect(detail.status).toBe(200);
       expect(((await detail.json()) as { name: string }).name).toBe("Kopi Arabika");

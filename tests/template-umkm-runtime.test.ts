@@ -30,6 +30,8 @@ import { checkSourceFiles } from "../packages/checker/src/index.js";
 import { emitWorker, extractManifest } from "../packages/compiler/src/index.js";
 import { createDev, type DevHandle } from "../packages/dev/src/index.js";
 import { CORE_MIGRATIONS } from "../packages/template-umkm/src/index.js";
+import { expectMediaRowsUnchanged, mediaRows } from "./fixtures/media-rows.js";
+import { pngOfSize } from "./fixtures/sized-png.js";
 
 const repoRoot = process.cwd();
 const templateSrc = join(repoRoot, "packages/template-umkm/src");
@@ -38,8 +40,8 @@ const OWNER_TOKEN = "owner-token-0123456789abcdef";
 const OTHER_OWNER_TOKEN = "other-owner-token-0123456789";
 const CUSTOMER_TOKEN = "customer-token-0123456789abc";
 
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
+function sha256Hex(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
 }
 
 let handles: DevHandle[] = [];
@@ -182,27 +184,45 @@ function bearer(token: string): Record<string, string> {
   return { authorization: `Bearer ${token}`, "content-type": "application/json" };
 }
 
-/** Minimal structurally valid PNG (IHDR + IDAT padding + IEND) of an exact size. */
-function pngOfSize(totalBytes: number, width = 800, height = 600): Uint8Array {
-  const bytes = new Uint8Array(totalBytes);
-  const view = new DataView(bytes.buffer);
-  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
-  // IHDR chunk: length 13, type, width, height, depth/color/etc, CRC (unchecked).
-  view.setUint32(8, 13);
-  bytes.set([0x49, 0x48, 0x44, 0x52], 12); // IHDR
-  view.setUint32(16, width);
-  view.setUint32(20, height);
-  bytes[24] = 8;
-  bytes[25] = 2;
-  // IDAT chunk filling everything up to the final IEND chunk (12 bytes).
-  const idatLength = totalBytes - 8 - 25 - 12 - 12;
-  view.setUint32(33, idatLength);
-  bytes.set([0x49, 0x44, 0x41, 0x54], 37); // IDAT
-  const iend = totalBytes - 12;
-  view.setUint32(iend, 0);
-  bytes.set([0x49, 0x45, 0x4e, 0x44], iend + 4); // IEND
-  bytes.set([0xae, 0x42, 0x60, 0x82], iend + 8); // IEND CRC (validator tail)
-  return bytes;
+async function productRows(dev: DevHandle) {
+  return (await dev.db.prepare("SELECT * FROM products ORDER BY id")
+    .all<Record<string, unknown> & { id: string; updated_at: number }>()).results;
+}
+
+async function inquiryRows(dev: DevHandle) {
+  return (await dev.db.prepare("SELECT * FROM inquiries ORDER BY id").all()).results;
+}
+
+async function expectProblem(res: Response, status: number, code: string, diagnostic?: string) {
+  expect(res.status).toBe(status);
+  expect(await res.json()).toMatchObject({ code, ...(diagnostic ? {
+    diagnostics: [{ code: diagnostic, path: "body.file.data" }],
+  } : {}) });
+}
+
+const MEDIA_WIRE_LIMIT = 353624;
+const MEDIA_DECODED_LIMIT = 262144;
+const jsonHeaders = { "content-type": "application/json" };
+const encodeMedia = (data: string) => JSON.stringify({ file: { name: "kopi.png", type: "image/png", data } });
+
+async function expectMediaStored(
+  dev: DevHandle, res: Response, bytes: Buffer, before: Awaited<ReturnType<typeof mediaRows>>,
+) {
+  expect(res.status).toBe(200);
+  const { mediaId, mime } = await res.json() as { mediaId: string; mime: string };
+  expect(mediaId).toEqual(expect.any(String));
+  expect(mediaId).not.toBe("");
+  expect(mime).toBe("image/png");
+  const rows = await mediaRows(dev);
+  const row = rows.find((candidate) => candidate.id === mediaId);
+  expect(row).toMatchObject({
+    id: mediaId, sha256: sha256Hex(bytes), mime, byte_size: bytes.length,
+    width: 800, height: 600, created_at: expect.any(Number),
+  });
+  expect(row!.created_at).toBeGreaterThan(1700000000);
+  expect(row!.bytes_hex === bytes.toString("hex"), "stored PNG bytes differ from upload").toBe(true);
+  expectMediaRowsUnchanged(rows.filter((candidate) => candidate !== row), before);
+  return { rows, mediaId };
 }
 
 describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () => {
@@ -233,150 +253,144 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       expect((await dev.fetch("/api/products/draft-rahasia")).status).toBe(404);
       expect((await dev.fetch("/api/products/tidak-ada")).status).toBe(404);
 
-      // --- POST /api/inquiries: stored once, honeypot stores nothing ---
-      const inquiry = await dev.fetch("/api/inquiries", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: " Budi ", contact: "0812", message: " halo " }),
+      // --- POST /api/inquiries: check the stored row before exercising rejections ---
+      const inquiryInput = { name: " Budi ", contact: "0812", message: " halo " };
+      const postInquiry = (body: string) => dev.fetch("/api/inquiries", {
+        method: "POST", headers: jsonHeaders, body,
       });
+      const inquiry = await postInquiry(JSON.stringify(inquiryInput));
       expect(inquiry.status).toBe(200);
-      const honeypot = await dev.fetch("/api/inquiries", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          name: "Bot", contact: "bot", message: "spam", website: "https://spam.example",
-        }),
-      });
+      expect(await inquiry.json()).toEqual({ ok: true });
+      const inquiries = await inquiryRows(dev);
+      expect(inquiries).toEqual([{
+        id: expect.any(String), name: "Budi", contact: "0812", message: "halo",
+        status: "new", created_at: expect.any(Number),
+      }]);
+      expect(inquiries[0]!.id).not.toBe("");
+      expect(inquiries[0]!.created_at).toBeGreaterThan(1700000000);
+      const honeypot = await postInquiry(JSON.stringify({
+        name: "Bot", contact: "bot", message: "spam", website: "https://spam.example",
+      }));
       expect(honeypot.status).toBe(200);
-      const inquiries = await dev.db
-        .prepare("SELECT name, contact, message FROM inquiries")
-        .all<{ name: string; contact: string; message: string }>();
-      expect(inquiries.results).toEqual([{ name: "Budi", contact: "0812", message: "halo" }]);
-      // Capacity: inquiry body over budget.maxBytes=16384 streams to 413.
-      const fatInquiry = await dev.fetch("/api/inquiries", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "x".repeat(20000), contact: "0812", message: "halo" }),
-      });
-      expect(fatInquiry.status).toBe(413);
+      expect(await honeypot.json()).toEqual({ ok: true });
+      expect(await inquiryRows(dev)).toEqual(inquiries);
+      await expectProblem(await postInquiry("{not json"), 400, "invalid_json");
+      expect(await inquiryRows(dev)).toEqual(inquiries);
+      await expectProblem(await postInquiry(JSON.stringify({ ...inquiryInput, message: "" })),
+        422, "validation_failed");
+      expect(await inquiryRows(dev)).toEqual(inquiries);
+      await expectProblem(await postInquiry(JSON.stringify({ ...inquiryInput, message: "   " })),
+        422, "invalid_inquiry");
+      expect(await inquiryRows(dev)).toEqual(inquiries);
+      // Valid fields; only the wire body exceeds budget.maxBytes=16384.
+      await expectProblem(await postInquiry(JSON.stringify(inquiryInput).padEnd(16385)),
+        413, "body_too_large");
+      expect(await inquiryRows(dev)).toEqual(inquiries);
 
-      // --- Owner routes unauthenticated / wrong role: 401 / 403 ---
-      const updateBody = JSON.stringify({
-        name: "Kopi Robusta", description: "Baru", priceMinor: 9000000,
-        stock: 5, status: "published",
-      });
-      for (const init of [
-        { method: "PUT", headers: { "content-type": "application/json" }, body: updateBody },
-        { method: "PUT", headers: bearer("wrong-token-0123456789ab"), body: updateBody },
-      ]) {
-        expect((await dev.fetch("/api/admin/products/prod-1", init)).status).toBe(401);
+      // --- Owner routes unauthenticated / wrong role: valid writes must be blocked ---
+      const updateInput = {
+        name: " Kopi Robusta ", description: "Baru", priceMinor: 9000000,
+        stock: 5, status: "archived",
+      };
+      const ownProduct = "/api/admin/products/prod-1";
+      const foreignProduct = "/api/admin/products/prod-2";
+      const ownerHeaders = bearer(OWNER_TOKEN);
+      const put = (path: string, headers: Record<string, string>, body = JSON.stringify(updateInput)) =>
+        dev.fetch(path, { method: "PUT", headers, body });
+      const remove = (path: string, headers: Record<string, string>) =>
+        dev.fetch(path, { method: "DELETE", headers });
+      const postMedia = (body: string, headers = ownerHeaders) =>
+        dev.fetch("/api/admin/media", { method: "POST", headers, body });
+      const beforeProducts = await productRows(dev);
+      const beforeMedia = await mediaRows(dev);
+      expectMediaRowsUnchanged(beforeMedia, []);
+      const validMediaBody = encodeMedia(pngOfSize(1024).toString("base64"));
+      const wrongToken = bearer("wrong-token-0123456789ab");
+      await expectProblem(await put(ownProduct, wrongToken), 401, "unauthorized");
+      expect(await productRows(dev)).toEqual(beforeProducts);
+      for (const [headers, status, code] of [
+        [jsonHeaders, 401, "unauthorized"], [bearer(CUSTOMER_TOKEN), 403, "forbidden"],
+      ] as const) {
+        await expectProblem(await put(ownProduct, headers), status, code);
+        expect(await productRows(dev)).toEqual(beforeProducts);
+        await expectProblem(await remove(ownProduct, headers), status, code);
+        expect(await productRows(dev)).toEqual(beforeProducts);
+        await expectProblem(await postMedia(validMediaBody, headers), status, code);
+        expectMediaRowsUnchanged(await mediaRows(dev), beforeMedia);
       }
-      expect((await dev.fetch("/api/admin/products/prod-1", {
-        method: "PUT", headers: bearer(CUSTOMER_TOKEN), body: updateBody,
-      })).status).toBe(403);
-      expect((await dev.fetch("/api/admin/products/prod-1", { method: "DELETE" })).status)
-        .toBe(401);
-      expect((await dev.fetch("/api/admin/media", {
-        method: "POST", headers: { "content-type": "application/json" }, body: "{}",
-      })).status).toBe(401);
 
-      // --- PUT owner: other owner's product is 404, own product updates ---
-      expect((await dev.fetch("/api/admin/products/prod-2", {
-        method: "PUT", headers: bearer(OWNER_TOKEN), body: updateBody,
-      })).status).toBe(404);
-      const untouched = await dev.db
-        .prepare("SELECT name FROM products WHERE id = 'prod-2'")
-        .first<{ name: string }>();
-      expect(untouched?.name).toBe("Teh Melati");
-      const updated = await dev.fetch("/api/admin/products/prod-1", {
-        method: "PUT", headers: bearer(OWNER_TOKEN), body: updateBody,
-      });
+      await expectProblem(await put(foreignProduct, ownerHeaders), 404, "product_not_found");
+      expect(await productRows(dev)).toEqual(beforeProducts);
+      await expectProblem(await put(ownProduct, ownerHeaders, JSON.stringify({ ...updateInput, priceMinor: -1 })),
+        422, "validation_failed");
+      expect(await productRows(dev)).toEqual(beforeProducts);
+
+      // --- POST /api/admin/media: check rows after every upload and rejection ---
+      const png = (size: number, pixel = 0) => pngOfSize(size, { width: 800, height: 600, pixel });
+      const mediaBody = (bytes: Buffer) => encodeMedia(bytes.toString("base64"));
+      const png200k = png(200 * 1024);
+      const firstBody = mediaBody(png200k);
+      expect(firstBody.length).toBeLessThanOrEqual(MEDIA_WIRE_LIMIT);
+      const first = await expectMediaStored(dev, await postMedia(firstBody), png200k, beforeMedia);
+      const reupload = await postMedia(firstBody);
+      expect(reupload.status).toBe(200);
+      expect(await reupload.json()).toEqual({ mediaId: first.mediaId, mime: "image/png" });
+      expectMediaRowsUnchanged(await mediaRows(dev), first.rows);
+      // Same metadata and size, different pixels: only byte-identical files dedupe.
+      const distinct = png(png200k.length, 255);
+      const second = await expectMediaStored(dev, await postMedia(mediaBody(distinct)), distinct, first.rows);
+
+      const atLimit = png(MEDIA_DECODED_LIMIT);
+      const limitBody = mediaBody(atLimit);
+      const oversized = mediaBody(png(MEDIA_DECODED_LIMIT + 1));
+      expect(oversized).toHaveLength(limitBody.length);
+      expect(oversized.length).toBeLessThanOrEqual(MEDIA_WIRE_LIMIT);
+      const { rows: storedMedia } = await expectMediaStored(dev, await postMedia(limitBody), atLimit, second.rows);
+      await expectProblem(await postMedia(oversized), 422, "validation_failed", "EC_VAL_FILE_SIZE");
+      expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
+      // Only the wire form exceeds the body cap; the PNG itself is valid.
+      // Use an unseen PNG so a write is not hidden by dedupe.
+      const fatWire = mediaBody(png(2048, 127)).padEnd(MEDIA_WIRE_LIMIT + 1);
+      await expectProblem(await postMedia(fatWire), 413, "body_too_large");
+      expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
+      const corrupt = encodeMedia(Buffer.from("not an image at all").toString("base64"));
+      await expectProblem(await postMedia(corrupt), 422, "validation_failed", "EC_VAL_FILE_MAGIC");
+      expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
+      await expectProblem(await postMedia(encodeMedia("!!!not-base64!!!")),
+        422, "validation_failed", "EC_VAL_FORMAT");
+      expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
+
+      // --- PUT owner: all submitted columns change, all other rows stay unchanged ---
+      const updated = await put(ownProduct, ownerHeaders, JSON.stringify({
+        ...updateInput, mediaId: first.mediaId,
+      }));
       expect(updated.status).toBe(200);
-      const afterUpdate = await dev.db
-        .prepare("SELECT name, name_lower, price_minor, stock FROM products WHERE id = 'prod-1'")
-        .first<{ name: string; name_lower: string; price_minor: number; stock: number }>();
-      expect(afterUpdate).toEqual({
-        name: "Kopi Robusta", name_lower: "kopi robusta", price_minor: 9000000, stock: 5,
-      });
-
-      // --- POST /api/admin/media: 200KiB valid PNG within wire cap ---
-      const png200k = pngOfSize(200 * 1024);
-      const mediaBody = JSON.stringify({
-        file: {
-          name: "kopi.png", type: "image/png",
-          data: Buffer.from(png200k).toString("base64"),
-        },
-      });
-      expect(mediaBody.length).toBeLessThanOrEqual(353624);
-      const upload = await dev.fetch("/api/admin/media", {
-        method: "POST", headers: bearer(OWNER_TOKEN), body: mediaBody,
-      });
-      expect(upload.status).toBe(200);
-      const uploadBody = (await upload.json()) as { mediaId: string; mime: string };
-      expect(uploadBody.mime).toBe("image/png");
-      const storedMedia = await dev.db
-        .prepare("SELECT id, byte_size, width, height, lower(hex(bytes)) AS bytes_hex FROM media_blobs")
-        .all<{ id: string; byte_size: number; width: number; height: number; bytes_hex: string }>();
-      expect(storedMedia.results).toEqual([
-        { id: uploadBody.mediaId, byte_size: 200 * 1024, width: 800, height: 600,
-          bytes_hex: Buffer.from(png200k).toString("hex") },
-      ]);
-      // Identical re-upload dedupes by sha256 to the same media id.
-      const reupload = await dev.fetch("/api/admin/media", {
-        method: "POST", headers: bearer(OWNER_TOKEN), body: mediaBody,
-      });
-      expect(((await reupload.json()) as { mediaId: string }).mediaId).toBe(uploadBody.mediaId);
-      // Capacity: decoded file over 262144 is validator-rejected (422)
-      // while its wire form still fits the streaming cap...
-      const oversized = JSON.stringify({
-        file: {
-          name: "big.png", type: "image/png",
-          data: Buffer.from(pngOfSize(262145)).toString("base64"),
-        },
-      });
-      expect(oversized.length).toBeLessThanOrEqual(353624);
-      expect((await dev.fetch("/api/admin/media", {
-        method: "POST", headers: bearer(OWNER_TOKEN), body: oversized,
-      })).status).toBe(422);
-      // ...and a body over the wire cap streams to 413 before validation.
-      const fatWire = JSON.stringify({
-        file: {
-          name: "big.png", type: "image/png",
-          data: Buffer.from(pngOfSize(300 * 1024)).toString("base64"),
-        },
-      });
-      expect(fatWire.length).toBeGreaterThan(353624);
-      expect((await dev.fetch("/api/admin/media", {
-        method: "POST", headers: bearer(OWNER_TOKEN), body: fatWire,
-      })).status).toBe(413);
-      // Corrupt media (valid base64, not an image) is rejected, stores nothing.
-      const corrupt = await dev.fetch("/api/admin/media", {
-        method: "POST",
-        headers: bearer(OWNER_TOKEN),
-        body: JSON.stringify({
-          file: {
-            name: "x.png", type: "image/png",
-            data: Buffer.from("not an image at all").toString("base64"),
-          },
-        }),
-      });
-      expect(corrupt.status).toBe(422);
-      const mediaCount = await dev.db
-        .prepare("SELECT COUNT(*) AS n FROM media_blobs")
-        .first<{ n: number }>();
-      expect(mediaCount?.n).toBe(1);
+      expect(await updated.json()).toEqual({ ok: true });
+      const afterUpdate = await productRows(dev);
+      const updatedAt = afterUpdate.find((row) => row.id === "prod-1")?.updated_at;
+      expect(updatedAt).toBeGreaterThan(beforeProducts.find((row) => row.id === "prod-1")!.updated_at);
+      expect(afterUpdate).toEqual(beforeProducts.map((row) => row.id === "prod-1" ? {
+        ...row, name: "Kopi Robusta", name_lower: "kopi robusta", description: "Baru",
+        price_minor: 9000000, stock: 5, status: "archived", category_id: null,
+        media_id: first.mediaId, updated_at: updatedAt,
+      } : row));
 
       // --- DELETE owner: other owner's 404, own 200, repeat 404 ---
-      expect((await dev.fetch("/api/admin/products/prod-2", {
-        method: "DELETE", headers: bearer(OWNER_TOKEN),
-      })).status).toBe(404);
-      expect((await dev.fetch("/api/admin/products/prod-1", {
-        method: "DELETE", headers: bearer(OWNER_TOKEN),
-      })).status).toBe(200);
-      expect((await dev.fetch("/api/products/kopi-arabika")).status).toBe(404);
-      expect((await dev.fetch("/api/admin/products/prod-1", {
-        method: "DELETE", headers: bearer(OWNER_TOKEN),
-      })).status).toBe(404);
+      await expectProblem(await remove(foreignProduct, ownerHeaders), 404, "product_not_found");
+      expect(await productRows(dev)).toEqual(afterUpdate);
+      // Use a published sibling so the public 404 proves deletion, not the earlier archive.
+      const deletePath = "/api/admin/products/bulk-0";
+      const catalogPath = "/api/products/bulk-0";
+      expect((await dev.fetch(catalogPath)).status).toBe(200);
+      const deleted = await remove(deletePath, ownerHeaders);
+      expect(deleted.status).toBe(200);
+      expect(await deleted.json()).toEqual({ ok: true });
+      const remaining = afterUpdate.filter((row) => row.id !== "bulk-0");
+      expect(await productRows(dev)).toEqual(remaining);
+      await expectProblem(await dev.fetch(catalogPath), 404, "product_not_found");
+      await expectProblem(await remove(deletePath, ownerHeaders), 404, "product_not_found");
+      expect(await productRows(dev)).toEqual(remaining);
+      expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
 
       // Quota diagnostics recorded the D1 work (estimate-labeled).
       const quota = dev.quota();

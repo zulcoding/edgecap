@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDev, type DevHandle } from "../../packages/dev/src/index.js";
+import { expectMediaRowsUnchanged, mediaRows } from "../fixtures/media-rows.js";
+import { pngOfSize } from "../fixtures/sized-png.js";
 
 const root = process.cwd();
 const ARMS = [
@@ -19,12 +21,13 @@ const ARMS = [
   { id: "c-hono-raw", label: "C Hono raw" },
 ] as const;
 
-const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const TOK1 = "bench-owner-token-1";
 const TOK2 = "bench-owner-token-2";
-const PNG_1PX =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
-const PNG_1PX_BYTES = Buffer.from(PNG_1PX, "base64");
+const UNSEEN_PNG = pngOfSize(128, { pixel: 127 }).toString("base64");
+const MEDIA_LIMIT = 262144;
+const INQUIRY = { name: "Budi", phone: "0812345678", message: "Stok ada?" };
+const PRODUCT_UPDATE = { name: "Kopi Gayo", priceMinor: 9000000, stock: 7, status: "published" };
 
 const MIGRATION = `
 CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE, role TEXT, password_hash TEXT, created_at INTEGER);
@@ -63,26 +66,81 @@ const json = (body: unknown, headers: Record<string, string> = {}) => ({
   body: JSON.stringify(body),
 });
 
-async function count(h: DevHandle, table: string): Promise<number> {
-  const row = await h.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{ n: number }>();
-  return row?.n ?? -1;
-}
-
-// Snapshot every product column and row, not just the public projection.
+// Full snapshots mark the mutation boundary, including collateral changes to sibling rows.
 async function productRows(h: DevHandle) {
-  return (await h.db.prepare("SELECT * FROM products ORDER BY id").all()).results;
+  return (await h.db.prepare("SELECT * FROM products ORDER BY id")
+    .all<Record<string, unknown> & { id: string; updated_at: number }>()).results;
 }
 
-async function mediaRows(h: DevHandle) {
-  return (await h.db.prepare("SELECT * FROM media_blobs ORDER BY id").all()).results;
+async function inquiryRows(h: DevHandle) {
+  return (await h.db.prepare("SELECT * FROM inquiries ORDER BY id").all()).results;
 }
 
-async function firstUploadMediaRows(h: DevHandle) {
-  const rows = await mediaRows(h);
+async function assertInquiryStored(h: DevHandle, res: Response, status: number) {
+  expect(res.status).toBe(status);
+  const rows = await inquiryRows(h);
   expect(rows).toHaveLength(1);
-  expect(rows[0]!.bytes).toEqual(Array.from(PNG_1PX_BYTES));
+  expect(rows[0]).toEqual({ ...INQUIRY, id: expect.any(String), created_at: expect.any(Number) });
+  expect(rows[0]!.id).not.toBe("");
+  expect(rows[0]!.created_at).toBeGreaterThan(1700000000);
+  expect(await res.json()).toMatchObject({ id: rows[0]!.id });
   return rows;
 }
+
+async function assertProductUpdated(
+  h: DevHandle, res: Response, before: Awaited<ReturnType<typeof productRows>>,
+  id: string, input: typeof PRODUCT_UPDATE,
+) {
+  expect(res.status).toBe(200);
+  const original = before.find((row) => row.id === id)!;
+  const rows = await productRows(h);
+  const updated = rows.find((row) => row.id === original.id)!;
+  expect(updated?.updated_at).toBeGreaterThan(original.updated_at);
+  expect(rows).toEqual(before.map((row) => row.id === original.id ? {
+    ...row, name: input.name, name_lower: input.name.toLowerCase(),
+    price_minor: input.priceMinor, stock: input.stock, status: input.status,
+    updated_at: updated.updated_at,
+  } : row));
+  expect(await res.json()).toMatchObject({ id: original.id, slug: original.slug,
+    description: original.description, ...input });
+  return rows;
+}
+
+async function assertUploadStored(
+  h: DevHandle, res: Response, bytes: Buffer, status: number,
+  before: Awaited<ReturnType<typeof mediaRows>> = [],
+) {
+  expect(res.status).toBe(status);
+  const digest = sha(bytes);
+  const rows = await mediaRows(h);
+  const row = rows.find((candidate) => candidate.sha256 === digest);
+  expect(row).toMatchObject({ id: expect.any(String), sha256: digest, mime: "image/png",
+    byte_size: bytes.length, width: 1, height: 1, created_at: expect.any(Number) });
+  expect(row!.bytes_hex === bytes.toString("hex"), "stored PNG bytes differ from upload").toBe(true);
+  expect(row!.id).not.toBe("");
+  expect(row!.created_at).toBeGreaterThan(1700000000);
+  expect(await res.json()).toMatchObject({ id: row!.id, byteSize: bytes.length, sha256: digest });
+  const duplicate = before.some((candidate) => candidate.sha256 === digest);
+  expectMediaRowsUnchanged(duplicate ? rows : rows.filter((candidate) => candidate !== row), before);
+  return rows;
+}
+
+async function assertError(res: Response, status: number, error: string, diagnostic?: {
+  code: string; path: string;
+}) {
+  expect(res.status).toBe(status);
+  const body = await res.json();
+  // EdgeCap problem+json has code; the Hono arms have an error field.
+  expect(body).toMatchObject(res.headers.get("content-type")?.includes("application/problem+json")
+    ? { code: error } : { error });
+  if (diagnostic) expect(body).toMatchObject({ diagnostics: [diagnostic] });
+}
+
+const upload = (h: DevHandle, data: string, headers: Record<string, string>) =>
+  h.fetch("/api/admin/media", json({ name: "a.png", type: "image/png", data }, headers));
+const WRONG_MAGIC = Buffer.from("bukan gambar sama sekali").toString("base64");
+const BAD_BASE64 = "!!!bukan-base64!!!";
+const ARCHIVE_UPDATE = { ...PRODUCT_UPDATE, status: "archived" };
 
 beforeAll(async () => {
   for (const arm of ARMS) {
@@ -225,35 +283,34 @@ for (const arm of ARMS) {
     });
 
     group("04 inquiry store + validation + unknown field", async () => {
-      const res = await H().fetch("/api/inquiries",
-        json({ name: "Budi", phone: "0812345678", message: "Stok ada?" }));
-      expect(res.status).toBe(201);
-      expect(await count(H(), "inquiries")).toBe(1);
-      const bad = await H().fetch("/api/inquiries",
-        json({ name: "", phone: "0812", message: "x" }));
-      expect(bad.status).toBe(422);
-      const extra = await H().fetch("/api/inquiries",
-        json({ name: "Budi", phone: "0812345678", message: "x", admin: true }));
-      expect(extra.status).toBe(422);
-      expect(await count(H(), "inquiries")).toBe(1);
+      const res = await H().fetch("/api/inquiries", json(INQUIRY));
+      const before = await assertInquiryStored(H(), res, 201);
+      for (const invalid of [{ name: "" }, { phone: "0812" }, { message: "" }]) {
+        await assertError(await H().fetch("/api/inquiries", json({ ...INQUIRY, ...invalid })),
+          422, "invalid_fields");
+        expect(await inquiryRows(H())).toEqual(before);
+      }
+      const extra = await H().fetch("/api/inquiries", json({ ...INQUIRY, admin: true }));
+      await assertError(extra, 422, arm.id === "b-hono-checker" ? "unknown_field" : "invalid_fields");
+      expect(await inquiryRows(H())).toEqual(before);
     });
 
     group("05 inquiry honeypot + malformed/oversize body", async () => {
       const res = await H().fetch("/api/inquiries",
         json({ name: "Bot", phone: "0812345678", message: "spam", website: "http://x" }));
       expect(res.status).toBe(201);
-      expect(await count(H(), "inquiries")).toBe(0);
+      expect(await res.json()).toEqual({ id: "ok" });
+      expect(await inquiryRows(H())).toEqual([]);
       const malformed = await H().fetch("/api/inquiries", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: "{bukan json",
+        ...json(INQUIRY), body: "{bukan json",
       });
-      expect(malformed.status).toBeGreaterThanOrEqual(400);
-      expect(malformed.status).toBeLessThan(500);
-      const big = await H().fetch("/api/inquiries",
-        json({ name: "Budi", phone: "0812345678", message: "x".repeat(20000) }));
-      expect(big.status).toBeGreaterThanOrEqual(400);
-      expect(big.status).toBeLessThan(500);
-      expect(await count(H(), "inquiries")).toBe(0);
+      await assertError(malformed, 422, "invalid_json");
+      expect(await inquiryRows(H())).toEqual([]);
+      // Oversize on the wire only: every field still fits its own bound.
+      const valid = json(INQUIRY);
+      const big = await H().fetch("/api/inquiries", { ...valid, body: valid.body.padEnd(16385) });
+      await assertError(big, 413, arm.id === "b-hono-checker" ? "body_too_large" : "too_large");
+      expect(await inquiryRows(H())).toEqual([]);
     });
 
     group("06 admin status session gate + no-store", async () => {
@@ -269,34 +326,40 @@ for (const arm of ARMS) {
     });
 
     group("07 password login always disabled", async () => {
+      const authRows = async () => [
+        (await H().db.prepare("SELECT * FROM users ORDER BY id").all()).results,
+        (await H().db.prepare("SELECT * FROM sessions ORDER BY token_hash").all()).results,
+      ];
+      const before = await authRows();
       const res = await H().fetch("/api/admin/login",
         json({ email: "owner@local.test", password: "apapun" }));
       expect(res.status).toBe(403);
-      const body = await res.json() as Record<string, unknown>;
-      expect(body.error).toBe("password_login_disabled");
+      expect(await res.json()).toEqual({ error: "password_login_disabled" });
+      expect(res.headers.get("set-cookie")).toBeNull();
+      expect(await authRows()).toEqual(before);
     });
 
     group("08 owner update + name_lower + validation", async () => {
-      const res = await H().fetch("/api/admin/products/prod-1", {
-        ...json({ name: "Kopi Gayo", priceMinor: 9000000, stock: 7, status: "published" },
-          cookie(TOK1)), method: "PUT",
-      });
-      expect(res.status).toBe(200);
+      // Start from a draft so an UPDATE that ignores status cannot pass.
+      const id = "prod-3";
+      const path = `/api/admin/products/${id}`;
+      const original = await productRows(H());
+      const res = await H().fetch(path, { ...json(PRODUCT_UPDATE, cookie(TOK1)), method: "PUT" });
+      const before = await assertProductUpdated(H(), res, original, id, PRODUCT_UPDATE);
       const search = await H().fetch("/api/products/search?q=kopi%20g");
+      expect(search.status).toBe(200);
       const body = await search.json() as { items: { slug: string }[] };
-      expect(body.items.map((i) => i.slug)).toContain("kopi-arabika");
-      const before = await productRows(H());
-      const bad = await H().fetch("/api/admin/products/prod-1", {
-        ...json({ name: "X", priceMinor: -1, stock: 1, status: "published" },
-          cookie(TOK1)), method: "PUT",
-      });
-      expect(bad.status).toBe(422);
-      expect(await productRows(H())).toEqual(before);
-      const noauth = await H().fetch("/api/admin/products/prod-1", {
-        ...json({ name: "X", priceMinor: 1, stock: 1, status: "published" }),
-        method: "PUT",
-      });
-      expect(noauth.status).toBe(401);
+      expect(body.items.map((i) => i.slug)).toEqual(["draft-rahasia"]);
+      const different = { name: "Jangan Simpan", priceMinor: 20000, stock: 2, status: "archived" };
+      for (const invalid of [{ name: "" }, { priceMinor: -1 }, { stock: -1 }, { status: "invalid" }]) {
+        const bad = await H().fetch(path, {
+          ...json({ ...different, ...invalid }, cookie(TOK1)), method: "PUT",
+        });
+        await assertError(bad, 422, "invalid_fields");
+        expect(await productRows(H())).toEqual(before);
+      }
+      const noauth = await H().fetch(path, { ...json(different), method: "PUT" });
+      await assertError(noauth, 401, "unauthorized");
       expect(await productRows(H())).toEqual(before);
     });
 
@@ -306,69 +369,65 @@ for (const arm of ARMS) {
         ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
           cookie(TOK1)), method: "PUT",
       });
-      expect(put.status).toBe(404);
+      await assertError(put, 404, "not_found");
       expect(await productRows(H())).toEqual(before);
       const del = await H().fetch("/api/admin/products/prod-4",
         { method: "DELETE", headers: cookie(TOK1) });
-      expect(del.status).toBe(404);
+      await assertError(del, 404, "not_found");
       expect(await productRows(H())).toEqual(before);
       const detail = await H().fetch("/api/products/teh-melati");
       expect(((await detail.json()) as { name: string }).name).toBe("Teh Melati");
     });
 
     group("10 owner delete 204 + gone", async () => {
+      const original = await productRows(H());
       const del = await H().fetch("/api/admin/products/prod-2",
         { method: "DELETE", headers: cookie(TOK1) });
       expect(del.status).toBe(204);
+      const remaining = original.filter((row) => row.id !== "prod-2");
+      expect(await productRows(H())).toEqual(remaining);
       expect((await H().fetch("/api/products/kopi-robusta")).status).toBe(404);
-      const before = await productRows(H());
       const again = await H().fetch("/api/admin/products/prod-2",
         { method: "DELETE", headers: cookie(TOK1) });
-      expect(again.status).toBe(404);
-      expect(await productRows(H())).toEqual(before);
+      await assertError(again, 404, "not_found");
+      expect(await productRows(H())).toEqual(remaining);
     });
 
     group("11 media upload dedupe + magic/size/base64 rejects", async () => {
-      const up = () => H().fetch("/api/admin/media",
-        json({ name: "a.png", type: "image/png", data: PNG_1PX }, cookie(TOK1)));
-      const res = await up();
-      expect(res.status).toBe(201);
-      const body = await res.json() as Record<string, unknown>;
-      expect(body.byteSize).toBe(PNG_1PX_BYTES.length);
-      expect(typeof body.sha256).toBe("string");
-      const before = await firstUploadMediaRows(H());
-      expect((await up()).status).toBe(201);
-      expect(await mediaRows(H())).toEqual(before);
-      const wrongMagic = await H().fetch("/api/admin/media",
-        json({ name: "a.png", type: "image/png",
-          data: Buffer.from("bukan gambar sama sekali").toString("base64") }, cookie(TOK1)));
-      expect(wrongMagic.status).toBe(415);
-      expect(await mediaRows(H())).toEqual(before);
-      const big = Buffer.concat([
-        PNG_1PX_BYTES.subarray(0, 8), Buffer.alloc(262145, 1)]);
-      const tooBig = await H().fetch("/api/admin/media",
-        json({ name: "big.png", type: "image/png", data: big.toString("base64") },
-          cookie(TOK1)));
-      expect(tooBig.status).toBe(413);
-      expect(await mediaRows(H())).toEqual(before);
-      const bad64 = await H().fetch("/api/admin/media",
-        json({ name: "a.png", type: "image/png", data: "!!!bukan-base64!!!" },
-          cookie(TOK1)));
-      expect(bad64.status).toBe(422);
-      expect(await mediaRows(H())).toEqual(before);
-      expect((await H().fetch("/api/admin/media",
-        json({ name: "a.png", type: "image/png", data: PNG_1PX }))).status).toBe(401);
-      expect(await mediaRows(H())).toEqual(before);
+      const headers = cookie(TOK1);
+      const uploadBytes = (bytes: Buffer) => upload(H(), bytes.toString("base64"), headers);
+      const first = pngOfSize(128);
+      const second = pngOfSize(128, { pixel: 255 }); // same name, type and size; different pixels
+      const firstRows = await assertUploadStored(H(), await uploadBytes(first), first, 201);
+      await assertUploadStored(H(), await uploadBytes(first), first, 201, firstRows);
+      const before = await assertUploadStored(H(), await uploadBytes(second), second, 201, firstRows);
+      await assertUploadStored(H(), await uploadBytes(second), second, 201, before);
+      await assertError(await upload(H(), WRONG_MAGIC, headers), 415,
+        arm.id === "b-hono-checker" ? "media_magic_mismatch" : "unsupported_media_type");
+      expectMediaRowsUnchanged(await mediaRows(H()), before);
+      await assertError(await uploadBytes(pngOfSize(MEDIA_LIMIT + 1)), 413,
+        arm.id === "b-hono-checker" ? "media_too_large" : "too_large");
+      expectMediaRowsUnchanged(await mediaRows(H()), before);
+      await assertError(await upload(H(), BAD_BASE64, headers), 422, "invalid_base64");
+      expectMediaRowsUnchanged(await mediaRows(H()), before);
+      // Unseen bytes: an unauthorized insert cannot be masked by dedupe.
+      await assertError(await upload(H(), UNSEEN_PNG, {}), 401, "unauthorized");
+      expectMediaRowsUnchanged(await mediaRows(H()), before);
     });
 
     group("12 CSRF origin mismatch mutation 403 unchanged", async () => {
       const before = await productRows(H());
-      const res = await H().fetch("/api/admin/products/prod-1", {
-        ...json({ name: "CSRF", priceMinor: 1, stock: 1, status: "published" },
-          { ...cookie(TOK1), origin: "https://evil.example" }), method: "PUT",
-      });
-      expect(res.status).toBe(403);
+      const beforeMedia = await mediaRows(H());
+      const headers = { ...cookie(TOK1), origin: "https://evil.example" };
+      const code = arm.id === "a-edgecap" ? "csrf_rejected"
+        : arm.id === "b-hono-checker" ? "csrf_origin_mismatch" : "forbidden";
+      const path = "/api/admin/products/prod-1";
+      await assertError(await H().fetch(path, { ...json(ARCHIVE_UPDATE, headers), method: "PUT" }), 403, code);
       expect(await productRows(H())).toEqual(before);
+      await assertError(await H().fetch(path, { method: "DELETE", headers }), 403, code);
+      expect(await productRows(H())).toEqual(before);
+      await assertError(await upload(H(), UNSEEN_PNG, headers), 403, code);
+      expectMediaRowsUnchanged(await mediaRows(H()), beforeMedia);
       const detail = await H().fetch("/api/products/kopi-arabika");
       expect(((await detail.json()) as { name: string }).name).toBe("Kopi Arabika");
     });
@@ -390,6 +449,9 @@ for (const arm of ARMS) {
     const H = () => handles.get(arm.id)!;
     const R = () => results.find((x) => x.arm === arm.id)!;
     const sameOrigin = { origin: "http://localhost" };
+    const edgecap = arm.id === "a-edgecap";
+    const checkedHono = arm.id === "b-hono-checker";
+    const mediaStatus = edgecap ? 200 : 201;
     const probe = (name: string, fn: () => Promise<void>) =>
       it(name, async () => {
         await H().reset();
@@ -402,11 +464,11 @@ for (const arm of ARMS) {
       }, 60_000);
 
     probe("S1 same-origin owner PUT succeeds", async () => {
+      const before = await productRows(H());
       const res = await H().fetch("/api/admin/products/prod-1", {
-        ...json({ name: "Kopi Gayo", priceMinor: 9000000, stock: 7, status: "published" },
-          { ...cookie(TOK1), ...sameOrigin }), method: "PUT",
+        ...json(ARCHIVE_UPDATE, { ...cookie(TOK1), ...sameOrigin }), method: "PUT",
       });
-      expect(res.status).toBe(200);
+      await assertProductUpdated(H(), res, before, "prod-1", ARCHIVE_UPDATE);
     });
     probe("S2 foreign PUT/DELETE same-origin 404 unchanged", async () => {
       const before = await productRows(H());
@@ -414,11 +476,12 @@ for (const arm of ARMS) {
         ...json({ name: "Dibajak", priceMinor: 1, stock: 1, status: "published" },
           { ...cookie(TOK1), ...sameOrigin }), method: "PUT",
       });
-      expect(put.status).toBe(404);
+      const notFound = edgecap ? "product_not_found" : "not_found";
+      await assertError(put, 404, notFound);
       expect(await productRows(H())).toEqual(before);
       const del = await H().fetch("/api/admin/products/prod-4",
         { method: "DELETE", headers: { ...cookie(TOK1), ...sameOrigin } });
-      expect(del.status).toBe(404);
+      await assertError(del, 404, notFound);
       expect(await productRows(H())).toEqual(before);
       const detail = await H().fetch("/api/products/teh-melati");
       expect(((await detail.json()) as { name: string }).name).toBe("Teh Melati");
@@ -426,48 +489,51 @@ for (const arm of ARMS) {
     probe("S3 unauthenticated PUT/media 401 no write", async () => {
       const before = await productRows(H());
       const put = await H().fetch("/api/admin/products/prod-1", {
-        ...json({ name: "X", priceMinor: 1, stock: 1, status: "published" },
-          sameOrigin), method: "PUT",
+        ...json(ARCHIVE_UPDATE, sameOrigin), method: "PUT",
       });
-      expect(put.status).toBe(401);
+      await assertError(put, 401, "unauthorized");
       expect(await productRows(H())).toEqual(before);
-      const media = await H().fetch("/api/admin/media",
-        json({ name: "a.png", type: "image/png", data: PNG_1PX }, sameOrigin));
-      expect(media.status).toBe(401);
+      await assertError(await upload(H(), UNSEEN_PNG, sameOrigin), 401, "unauthorized");
       expect(await productRows(H())).toEqual(before);
-      expect(await mediaRows(H())).toEqual([]);
+      expectMediaRowsUnchanged(await mediaRows(H()), []);
     });
     probe("S4 honeypot + invalid JSON store nothing", async () => {
-      await H().fetch("/api/inquiries",
-        json({ name: "Bot", phone: "0812345678", message: "spam", website: "http://x" }));
-      const malformed = await H().fetch("/api/inquiries", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: "{bukan json",
-      });
-      expect(malformed.status).toBeGreaterThanOrEqual(400);
-      expect(await count(H(), "inquiries")).toBe(0);
+      const honeypot = await H().fetch("/api/inquiries", json({ ...INQUIRY, website: "http://x" }));
+      expect(honeypot.status).toBe(edgecap ? 200 : 201);
+      expect(await honeypot.json()).toEqual({ id: "ok" });
+      expect(await inquiryRows(H())).toEqual([]);
+      const malformed = await H().fetch("/api/inquiries", { ...json(INQUIRY), body: "{bukan json" });
+      await assertError(malformed, edgecap ? 400 : 422, "invalid_json");
+      expect(await inquiryRows(H())).toEqual([]);
+      // Positive control also checks persistence on A, whose scored 201 check fails.
+      await assertInquiryStored(H(), await H().fetch("/api/inquiries", json(INQUIRY)), edgecap ? 200 : 201);
     });
     probe("S5 media same-origin dedupe + magic/oversize reject", async () => {
-      const up = () => H().fetch("/api/admin/media",
-        json({ name: "a.png", type: "image/png", data: PNG_1PX },
-          { ...cookie(TOK1), ...sameOrigin }));
-      expect([200, 201]).toContain((await up()).status);
-      const before = await firstUploadMediaRows(H());
-      expect([200, 201]).toContain((await up()).status);
-      expect(await mediaRows(H())).toEqual(before);
-      const wrong = await H().fetch("/api/admin/media",
-        json({ name: "a.png", type: "image/png",
-          data: Buffer.from("bukan gambar sama sekali").toString("base64") },
-          { ...cookie(TOK1), ...sameOrigin }));
-      expect(wrong.status).toBeGreaterThanOrEqual(400);
-      expect(await mediaRows(H())).toEqual(before);
-      const big = Buffer.concat([
-        PNG_1PX_BYTES.subarray(0, 8), Buffer.alloc(262145, 1)]);
-      const tooBig = await H().fetch("/api/admin/media",
-        json({ name: "big.png", type: "image/png", data: big.toString("base64") },
-          { ...cookie(TOK1), ...sameOrigin }));
-      expect(tooBig.status).toBeGreaterThanOrEqual(400);
-      expect(await mediaRows(H())).toEqual(before);
+      const headers = { ...cookie(TOK1), ...sameOrigin };
+      const uploadBytes = (bytes: Buffer) => upload(H(), bytes.toString("base64"), headers);
+      const first = pngOfSize(128);
+      const firstRows = await assertUploadStored(H(), await uploadBytes(first), first, mediaStatus);
+      await assertUploadStored(H(), await uploadBytes(first), first, mediaStatus, firstRows);
+      const second = pngOfSize(first.length, { pixel: 255 });
+      const distinctRows = await assertUploadStored(H(), await uploadBytes(second), second, mediaStatus, firstRows);
+      const atLimit = pngOfSize(MEDIA_LIMIT);
+      const overLimit = pngOfSize(MEDIA_LIMIT + 1);
+      // Both are valid PNGs with the same base64/wire length. This isolates the
+      // decoded-size check from the encoded ceiling, body cap, and IEND check.
+      expect(atLimit.toString("base64")).toHaveLength(overLimit.toString("base64").length);
+      const before = await assertUploadStored(H(), await uploadBytes(atLimit), atLimit, mediaStatus, distinctRows);
+      await assertError(await uploadBytes(overLimit), edgecap ? 422 : 413,
+        edgecap ? "validation_failed" : checkedHono ? "media_too_large" : "too_large",
+        edgecap ? { code: "EC_VAL_FILE_SIZE", path: "body.data" } : undefined);
+      expectMediaRowsUnchanged(await mediaRows(H()), before);
+      await assertError(await upload(H(), WRONG_MAGIC, headers), edgecap ? 422 : 415,
+        edgecap ? "validation_failed" : checkedHono ? "media_magic_mismatch" : "unsupported_media_type",
+        edgecap ? { code: "EC_VAL_FILE_MAGIC", path: "body.data" } : undefined);
+      expectMediaRowsUnchanged(await mediaRows(H()), before);
+      await assertError(await upload(H(), BAD_BASE64, headers), 422,
+        edgecap ? "validation_failed" : "invalid_base64",
+        edgecap ? { code: "EC_VAL_FORMAT", path: "body.data" } : undefined);
+      expectMediaRowsUnchanged(await mediaRows(H()), before);
     });
   });
 }
