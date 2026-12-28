@@ -1492,7 +1492,10 @@ class Extractor {
       } else if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isModuleBlock(node)) {
         // Lexical declarations shadow for the whole block (TDZ included).
         const names = new Set<string>();
-        for (const stmt of node.statements) {
+        const statements = ts.isCaseBlock(node)
+          ? node.clauses.flatMap((clause) => [...clause.statements])
+          : node.statements;
+        for (const stmt of statements) {
           if (ts.isVariableStatement(stmt) &&
               (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0) {
             for (const decl of stmt.declarationList.declarations) bindingNames(decl.name, names);
