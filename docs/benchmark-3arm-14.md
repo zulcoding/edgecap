@@ -41,7 +41,7 @@ benchmark ini tidak mengisolasi nilai checker (B vs C seri).
 | Checker diagnostics | bersih 0 | bersih 0 | n/a |
 | Bundle byte | 64.242 | 59.484 | 57.842 |
 | LOC source (non-kosong) | 383 | 391 | 251 (JS) |
-| Katalog wall p50/p95 ms (n=30, shared, run safety-inclusive terbaru di results.json; p95 sangat noisy antar-run) | 5,3 / 21,6 | 6,2 / 47,4 | 5,2 / 23,5 |
+| Katalog wall p50/p95 ms (n=30, shared, run safety-inclusive terbaru di results.json; p95 sangat noisy antar-run) | 6,6 / 58,3 | 7,4 / 56,8 | 6,6 / 50,9 |
 | Safety probes independen S1–S7 (fixture teruji; lihat cakupan di bawah) | 7/7 | 7/7 | 7/7 |
 | KV writes / cache API / raw-env flags | 0 / 0 / tidak ada | 0 / 0 / tidak ada | 0 / 0 / tidak ada |
 | D1 queries sesi grader terbaru (termasuk safety probes) | 87 | 126 | 126 |
@@ -81,7 +81,9 @@ yang dinamai SPEC + body error JSON valid, tanpa label diagnostik
 implementasi; label eksak per-arm dipin terpisah di safety probe
 S2–S7, termasuk S7 CSRF+validation), jadi alternatif diagnostik
 yang sah menurut SPEC tidak mengubah skor dan body error non-JSON
-tidak lolos. Satu-satunya pengecualian grup 07: body eksak
+tidak lolos di grup mana pun (semua assertion error status-only
+kini lewat assertSpecError, dengan kontrol negatif non-JSON dan
+positif label-alternatif). Satu-satunya pengecualian grup 07: body eksak
 `{error:"password_login_disabled"}` memang dinamai SPEC item 6.
 Regrade sesudah pemisahan ini terpisah dari artefak historis beku:
 skor grup tidak berubah (A 5/12, B/C 12/12). PNG valid 262.144 byte diterima; PNG valid 262.145 byte dengan panjang

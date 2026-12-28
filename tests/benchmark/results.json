@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-28T13:03:41.340Z",
+  "generatedAt": "2026-12-28T13:09:02.424Z",
   "arms": [
     {
       "arm": "a-edgecap",
@@ -23,8 +23,8 @@
       "bundleBytes": 64242,
       "loc": 383,
       "catalogWallMs": {
-        "p50": 5.3,
-        "p95": 21.6,
+        "p50": 6.6,
+        "p95": 58.3,
         "n": 30
       },
       "quotaTotals": {
@@ -81,8 +81,8 @@
       "bundleBytes": 59484,
       "loc": 391,
       "catalogWallMs": {
-        "p50": 6.2,
-        "p95": 47.4,
+        "p50": 7.4,
+        "p95": 56.8,
         "n": 30
       },
       "quotaTotals": {
@@ -139,8 +139,8 @@
       "bundleBytes": 57842,
       "loc": 251,
       "catalogWallMs": {
-        "p50": 5.2,
-        "p95": 23.5,
+        "p50": 6.6,
+        "p95": 50.9,
         "n": 30
       },
       "quotaTotals": {

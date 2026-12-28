@@ -290,8 +290,8 @@ for (const arm of ARMS) {
         ["kopi-arabika", "kopi-robusta", "teh-melati"]);
       const one = await H().fetch("/api/products?limit=1");
       expect(((await one.json()) as { items: unknown[] }).items).toHaveLength(1);
-      expect((await H().fetch("/api/products?limit=abc")).status).toBe(422);
-      expect((await H().fetch("/api/products?limit=0")).status).toBe(422);
+      await assertSpecError(await H().fetch("/api/products?limit=abc"), 422);
+      await assertSpecError(await H().fetch("/api/products?limit=0"), 422);
     });
 
     group("02 search prefix only + validation", async () => {
@@ -301,8 +301,8 @@ for (const arm of ARMS) {
       expect(body.items.map((i) => i.slug)).toEqual(["kopi-arabika", "kopi-robusta"]);
       const sub = await H().fetch("/api/products/search?q=arabika");
       expect(((await sub.json()) as { items: unknown[] }).items).toHaveLength(0);
-      expect((await H().fetch("/api/products/search")).status).toBe(422);
-      expect((await H().fetch("/api/products/search?q=")).status).toBe(422);
+      await assertSpecError(await H().fetch("/api/products/search"), 422);
+      await assertSpecError(await H().fetch("/api/products/search?q="), 422);
     });
 
     group("03 detail published, draft+unknown 404", async () => {
@@ -311,8 +311,8 @@ for (const arm of ARMS) {
       const body = await res.json() as Record<string, unknown>;
       expect(body.name).toBe("Kopi Arabika");
       expect(body.priceMinor).toBe(8500000);
-      expect((await H().fetch("/api/products/draft-rahasia")).status).toBe(404);
-      expect((await H().fetch("/api/products/tidak-ada")).status).toBe(404);
+      await assertSpecError(await H().fetch("/api/products/draft-rahasia"), 404);
+      await assertSpecError(await H().fetch("/api/products/tidak-ada"), 404);
     });
 
     group("04 inquiry store + validation + unknown field", async () => {
@@ -346,9 +346,9 @@ for (const arm of ARMS) {
     });
 
     group("06 admin status session gate + no-store", async () => {
-      expect((await H().fetch("/api/admin/status")).status).toBe(401);
-      expect((await H().fetch("/api/admin/status",
-        { headers: cookie("revoked-token") })).status).toBe(401);
+      await assertSpecError(await H().fetch("/api/admin/status"), 401);
+      await assertSpecError(await H().fetch("/api/admin/status",
+        { headers: cookie("revoked-token") }), 401);
       const res = await H().fetch("/api/admin/status", { headers: cookie(TOK1) });
       expect(res.status).toBe(200);
       expect(res.headers.get("cache-control") ?? "").toContain("no-store");
@@ -433,7 +433,7 @@ for (const arm of ARMS) {
       expect(ownDel.status).toBe(204);
       expect(await productRows(H())).toEqual(
         afterOwnPut.filter((row) => row.id !== "prod-4"));
-      expect((await H().fetch("/api/products/teh-melati")).status).toBe(404);
+      await assertSpecError(await H().fetch("/api/products/teh-melati"), 404);
     });
 
     group("10 owner delete 204 + gone", async () => {
@@ -443,7 +443,7 @@ for (const arm of ARMS) {
       expect(del.status).toBe(204);
       const remaining = original.filter((row) => row.id !== "prod-2");
       expect(await productRows(H())).toEqual(remaining);
-      expect((await H().fetch("/api/products/kopi-robusta")).status).toBe(404);
+      await assertSpecError(await H().fetch("/api/products/kopi-robusta"), 404);
       const again = await H().fetch("/api/admin/products/prod-2",
         { method: "DELETE", headers: cookie(TOK1) });
       await assertSpecError(again, 404);
@@ -486,6 +486,23 @@ for (const arm of ARMS) {
     });
   });
 }
+
+describe("assertSpecError SPEC contract controls", () => {
+  it("rejects non-JSON error bodies at the right status", async () => {
+    await expect(assertSpecError(
+      new Response("<html>not found</html>", { status: 404 }), 404)).rejects.toThrow();
+    await expect(assertSpecError(
+      new Response("plain text", { status: 422 }), 422)).rejects.toThrow();
+    await expect(assertSpecError(Response.json(["x"], { status: 401 }), 401))
+      .rejects.toThrow();
+  });
+  it("accepts a spec-valid alternative diagnostic label", async () => {
+    await assertSpecError(
+      Response.json({ error: "some_other_label" }, { status: 422 }), 422);
+    await assertSpecError(
+      Response.json({ code: "ALT_CODE", detail: "x" }, { status: 404 }), 404);
+  });
+});
 
 describe("benchmark completeness", () => {
   it("all 12 groups recorded per arm", () => {
@@ -568,7 +585,7 @@ for (const arm of ARMS) {
       expect(ownDel.status).toBe(edgecap ? 200 : 204);
       expect(await productRows(H())).toEqual(
         afterOwnPut.filter((row) => row.id !== "prod-4"));
-      expect((await H().fetch("/api/products/teh-melati")).status).toBe(404);
+      await assertSpecError(await H().fetch("/api/products/teh-melati"), 404);
       const detail = await H().fetch("/api/products/kopi-arabika");
       expect(((await detail.json()) as { name: string }).name).toBe("Kopi Arabika");
     });
