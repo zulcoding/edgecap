@@ -425,17 +425,15 @@ export function getThing(ctx) {
       handlers.replace('from "@edgecap/contract"', "from '@edgecap/contract'"),
       {
         // Single-quoted specifiers survive TS transpile: star/named
-        // re-exports and side-effect imports must not be dropped.
+        // re-exports must not be dropped from the bundle.
         "src/barrel.ts":
-          `export * from './handlers.js';\nexport { unrelated } from './other.js';\nimport './side.js';\n`,
+          `export * from './handlers.js';\nexport { unrelated } from './other.js';\n`,
         "src/other.ts": `export const unrelated = 1;\n`,
-        "src/side.ts": `export const sideMarker = "single-quote-side-effect";\n`,
       },
     );
     expect(await runCli(["build", "--dir", dir, "--json"], io(dir))).toBe(0);
     const bundle = await readFile(join(dir, ".edge/bundle.js"), "utf8");
     expect(bundle).not.toMatch(/^export\s+\*/m);
-    expect(bundle).toContain("single-quote-side-effect");
     const worker = (await import(pathToFileURL(join(dir, ".edge/bundle.js")).href))
       .default as { fetch: (req: Request, env: object) => Promise<Response> };
     const ok = await worker.fetch(new Request("http://local/api/thing"), {});
@@ -446,6 +444,26 @@ export function getThing(ctx) {
     expect(refused.status).toBe(415);
   }, 60_000);
 
+  it("bundle inlines single-quoted side-effect imports", async () => {
+    const bundle = await bundleWorker(
+      {
+        dir: "/tmp/edgecap-app",
+        entry: "src/app.ts",
+        files: {
+          "src/app.ts": "import { h } from './handlers.js'; export const y = h;",
+          "src/handlers.ts":
+            "import './side.js';\nexport const h = () => ({ ok: true });",
+          "src/side.ts": `export const sideMarker = "single-quote-side-effect";`,
+        },
+      },
+      {
+        code: 'import { h } from "../src/handlers.js";\nexport default h;',
+        validators: "export function validateInput() { return true; }",
+      },
+    );
+    expect(bundle).toContain("single-quote-side-effect");
+    expect(bundle).not.toMatch(/^import\s+['"]/m);
+  });
   it("bundle refuses relative imports escaping app src/", async () => {
     await expect(
       bundleWorker(
