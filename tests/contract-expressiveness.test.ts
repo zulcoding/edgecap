@@ -1036,6 +1036,39 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
     expect(twice.diagnostics.map((d) => d.code)).toContain("EC003");
   });
 
+  it("extractor scope: static-block/class/for shadows ignored, heritage/iterable counted", () => {
+    const entry = "src/app.ts";
+    const head = `
+      import { defineApp, route, s } from "@edgecap/contract";
+      export function handler() {
+        class C { static { const defineApp = (n) => n + 1; defineApp(1); } }
+        const D = class defineApp { m() { return defineApp; } };
+        for (const defineApp of [(n) => n]) defineApp(1);
+        try { throw 0; } catch (defineApp) { void defineApp; }
+        return { ok: true, c: typeof C, d: typeof D };
+      }
+      export default defineApp({ routes: [
+        route({ method: "POST", path: "/x", auth: "public", cache: "none",
+          budget: { internal: 1, external: 0, maxBytes: 1024 }, input: {},
+          output: s.obj({ ok: s.bool() }), handler }),
+      ] });`;
+    const extracted = extractManifest({ entry, files: { [entry]: head } });
+    expect(extracted.diagnostics).toEqual([]);
+    expect(extracted.manifest!.routes).toHaveLength(1);
+    // Heritage and for-of iterable evaluate outside the shadowing
+    // binding, so a defineApp call there is a second registration.
+    for (const extra of [
+      `export function h2() { class defineApp extends defineApp({ routes: [] }) {} return defineApp; }`,
+      `export function h3() { for (const defineApp of defineApp({ routes: [] })) void defineApp; }`,
+      `export function h4() { const C = class defineApp { [defineApp({ routes: [] })]() {} }; return C; }`,
+    ]) {
+      const twice = extractManifest({ entry, files: { [entry]: `${head}\n${extra}` } });
+      expect(twice.ok).toBe(false);
+      expect(twice.diagnostics.map((d) => d.message).join(" "))
+        .toContain("exactly one defineApp(...) call, found 2");
+    }
+  });
+
   it("checks wrapped route, defineApp and schema callees in the same static subset", () => {
     const entry = "src/app.ts";
     const source = `import * as ec from "@edgecap/contract";

@@ -420,13 +420,22 @@ export function getThing(ctx) {
   return { ok: true };
 }
 `;
-    const dir = await fixtureApp(app, handlers, {
-      "src/barrel.ts": `export * from "./handlers.js";\nexport * from "./other.js";\n`,
-      "src/other.ts": `export const unrelated = 1;\n`,
-    });
+    const dir = await fixtureApp(
+      app.replace('from "./barrel.js"', "from './barrel.js'"),
+      handlers.replace('from "@edgecap/contract"', "from '@edgecap/contract'"),
+      {
+        // Single-quoted specifiers survive TS transpile: star/named
+        // re-exports and side-effect imports must not be dropped.
+        "src/barrel.ts":
+          `export * from './handlers.js';\nexport { unrelated } from './other.js';\nimport './side.js';\n`,
+        "src/other.ts": `export const unrelated = 1;\n`,
+        "src/side.ts": `export const sideMarker = "single-quote-side-effect";\n`,
+      },
+    );
     expect(await runCli(["build", "--dir", dir, "--json"], io(dir))).toBe(0);
     const bundle = await readFile(join(dir, ".edge/bundle.js"), "utf8");
     expect(bundle).not.toMatch(/^export\s+\*/m);
+    expect(bundle).toContain("single-quote-side-effect");
     const worker = (await import(pathToFileURL(join(dir, ".edge/bundle.js")).href))
       .default as { fetch: (req: Request, env: object) => Promise<Response> };
     const ok = await worker.fetch(new Request("http://local/api/thing"), {});

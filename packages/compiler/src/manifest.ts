@@ -1469,7 +1469,38 @@ class Extractor {
       const member = staticMember(callee);
       return member && ts.isIdentifier(member.receiver) ? member.receiver.text : null;
     };
-    const visit = (node: ts.Node, shadowed: ReadonlySet<string>): void => {
+    // Shadow counts (not a set): heritage/decorator/computed-name and
+    // for-of iterable positions evaluate OUTSIDE the binding they sit
+    // next to, so that one binding is subtracted while any outer
+    // shadow of the same name still applies.
+    type Shadow = ReadonlyMap<string, number>;
+    const extended = (base: Shadow, names: Iterable<string>): Shadow => {
+      const next = new Map(base);
+      for (const name of names) next.set(name, (next.get(name) ?? 0) + 1);
+      return next;
+    };
+    const withoutOne = (base: Shadow, name: string | undefined): Shadow => {
+      if (name === undefined || !base.has(name)) return base;
+      const next = new Map(base);
+      const count = next.get(name)! - 1;
+      if (count <= 0) next.delete(name); else next.set(name, count);
+      return next;
+    };
+    const lexicalNames = (statements: readonly ts.Statement[]): Set<string> => {
+      const names = new Set<string>();
+      for (const stmt of statements) {
+        if (ts.isVariableStatement(stmt) &&
+            (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0) {
+          for (const decl of stmt.declarationList.declarations) bindingNames(decl.name, names);
+        } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) ||
+            ts.isEnumDeclaration(stmt) || ts.isModuleDeclaration(stmt) ||
+            ts.isImportEqualsDeclaration(stmt)) && stmt.name) {
+          names.add(stmt.name.text);
+        }
+      }
+      return names;
+    };
+    const visit = (node: ts.Node, shadowed: Shadow): void => {
       if (ts.isCallExpression(node)) {
         const root = calleeRoot(node);
         if ((root === null || !shadowed.has(root)) &&
@@ -1477,49 +1508,79 @@ class Extractor {
           defineAppCalls.push(node);
         }
       }
-      let inner: ReadonlySet<string> = shadowed;
-      const extend = (names: Iterable<string>): void => {
-        const next = new Set(inner);
-        for (const name of names) next.add(name);
-        inner = next;
-      };
+      // Class name binds inside members/static blocks/field inits only;
+      // heritage, decorators, and computed member names evaluate outside
+      // it (for a declaration, subtract the enclosing-block binding).
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        const name = node.name?.text;
+        const outside = ts.isClassDeclaration(node) ? withoutOne(shadowed, name) : shadowed;
+        const inside = name ? extended(shadowed, [name]) : shadowed;
+        for (const decorator of ts.getDecorators(node) ?? []) visit(decorator, outside);
+        for (const heritage of node.heritageClauses ?? []) visit(heritage, outside);
+        for (const member of node.members) {
+          if (ts.isClassStaticBlockDeclaration(member)) {
+            visit(member, inside);
+            continue;
+          }
+          let memberInner = inside;
+          if (isFunctionLike(member)) {
+            const names = new Set<string>();
+            for (const param of member.parameters) bindingNames(param.name, names);
+            if (member.body) hoistedVarNames(member.body, names);
+            memberInner = extended(inside, names);
+          }
+          member.forEachChild((child) => {
+            const childOutside = ts.isComputedPropertyName(child) ||
+              child.kind === ts.SyntaxKind.Decorator;
+            visit(child, childOutside ? outside : memberInner);
+          });
+        }
+        return;
+      }
+      // for-in/of iterable evaluates outside the loop binding; the
+      // binding pattern (incl. defaults) and body are inside it.
+      if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) &&
+          ts.isVariableDeclarationList(node.initializer) &&
+          (node.initializer.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0) {
+        const names = new Set<string>();
+        for (const decl of node.initializer.declarations) bindingNames(decl.name, names);
+        const inner = extended(shadowed, names);
+        visit(node.initializer, inner);
+        visit(node.expression, shadowed);
+        visit(node.statement, inner);
+        return;
+      }
+      let inner: Shadow = shadowed;
       if (isFunctionLike(node)) {
         const names = new Set<string>();
         for (const param of node.parameters) bindingNames(param.name, names);
-        if (ts.isFunctionExpression(node) && node.name) names.add(node.name.text);
+        if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.name)
+          names.add(node.name.text);
         if (node.body) hoistedVarNames(node.body, names);
-        extend(names);
-      } else if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isModuleBlock(node)) {
+        inner = extended(shadowed, names);
+      } else if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isModuleBlock(node) ||
+          ts.isClassStaticBlockDeclaration(node)) {
         // Lexical declarations shadow for the whole block (TDZ included).
-        const names = new Set<string>();
         const statements = ts.isCaseBlock(node)
           ? node.clauses.flatMap((clause) => [...clause.statements])
           : node.statements;
-        for (const stmt of statements) {
-          if (ts.isVariableStatement(stmt) &&
-              (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0) {
-            for (const decl of stmt.declarationList.declarations) bindingNames(decl.name, names);
-          } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
-            names.add(stmt.name.text);
-          }
-        }
-        extend(names);
+        inner = extended(shadowed, lexicalNames(statements));
+        if (ts.isClassStaticBlockDeclaration(node))
+          inner = extended(inner, hoistedVarNames(node));
       } else if (ts.isCatchClause(node) && node.variableDeclaration) {
-        extend(bindingNames(node.variableDeclaration.name));
-      } else if ((ts.isForStatement(node) || ts.isForInStatement(node) ||
-          ts.isForOfStatement(node)) && node.initializer &&
-          ts.isVariableDeclarationList(node.initializer)) {
+        inner = extended(shadowed, bindingNames(node.variableDeclaration.name));
+      } else if (ts.isForStatement(node) && node.initializer &&
+          ts.isVariableDeclarationList(node.initializer) &&
+          (node.initializer.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0) {
         const names = new Set<string>();
         for (const decl of node.initializer.declarations) bindingNames(decl.name, names);
-        extend(names);
-      } else if (ts.isClassExpression(node) && node.name) {
-        extend([node.name.text]);
-      }
-      if (ts.isClassExpression(node) && node.name) {
-        // Heritage clauses evaluate outside the class-name scope.
-        for (const heritage of node.heritageClauses ?? []) visit(heritage, shadowed);
-        for (const member of node.members) visit(member, inner);
-        for (const decorator of ts.getDecorators(node) ?? []) visit(decorator, shadowed);
+        inner = extended(shadowed, names);
+      } else if ((ts.isEnumDeclaration(node) || ts.isModuleDeclaration(node)) && node.name) {
+        // Enum/namespace name is visible inside its own body.
+        inner = extended(shadowed, [node.name.text]);
+      } else if (ts.isImportEqualsDeclaration(node)) {
+        // RHS resolves outside the imported alias binding.
+        visit(node.moduleReference, withoutOne(shadowed, node.name.text));
         return;
       }
       node.forEachChild((child) => visit(child, inner));
@@ -1536,7 +1597,7 @@ class Extractor {
           if (decl.initializer) addDirectCall(decl.initializer);
         }
       } else if (ts.isExportAssignment(stmt)) addDirectCall(stmt.expression);
-      visit(stmt, new Set());
+      visit(stmt, new Map());
     }
     if (defineAppCalls.length !== 1) {
       this.diag("EC003", entry, entryMod.source,

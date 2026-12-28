@@ -3309,10 +3309,24 @@ function lexicallyBound(node: ts.Node, name: string, includeImports = true, incl
                 ts.isSourceFile(cursor)) && bindsHoistedVar(cursor, name)) {
       return true;
     }
-    if ((ts.isFunctionExpression(cursor) || ts.isClassExpression(cursor)) &&
-        cursor.name?.text === name) return true;
-    if ((ts.isForStatement(cursor) || ts.isForOfStatement(cursor) ||
-         ts.isForInStatement(cursor)) &&
+    if ((ts.isFunctionExpression(cursor) || ts.isFunctionDeclaration(cursor)) &&
+        cursor.name?.text === name && child !== cursor.name) return true;
+    // Class/enum/namespace name binds inside its own body, but heritage,
+    // decorators, and computed member names evaluate outside it.
+    if ((ts.isClassDeclaration(cursor) || ts.isClassExpression(cursor) ||
+         ts.isEnumDeclaration(cursor) || ts.isModuleDeclaration(cursor)) &&
+        cursor.name?.text === name) {
+      let insideOutsidePart = false;
+      for (let n: ts.Node | undefined = node; n && n !== cursor; n = n.parent) {
+        if (ts.isHeritageClause(n) || ts.isComputedPropertyName(n) ||
+            n.kind === ts.SyntaxKind.Decorator) { insideOutsidePart = true; break; }
+      }
+      if (!insideOutsidePart && child !== cursor.name) return true;
+    }
+    // for-in/of iterable evaluates outside the loop binding.
+    if ((ts.isForStatement(cursor) ||
+         ((ts.isForOfStatement(cursor) || ts.isForInStatement(cursor)) &&
+          child !== cursor.expression)) &&
         cursor.initializer !== undefined &&
         ts.isVariableDeclarationList(cursor.initializer) &&
         (cursor.initializer.flags & ts.NodeFlags.BlockScoped) !== 0 &&
@@ -3325,8 +3339,21 @@ function lexicallyBound(node: ts.Node, name: string, includeImports = true, incl
         return (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0 &&
           stmt.declarationList.declarations.some((decl) => bindingNames(decl.name).includes(name));
       }
-      if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) ||
-          ts.isEnumDeclaration(stmt) || ts.isModuleDeclaration(stmt)) return stmt.name?.text === name;
+      if (ts.isImportEqualsDeclaration(stmt)) {
+        // RHS resolves outside the imported alias binding.
+        return stmt.name.text === name &&
+          !(node.pos >= stmt.moduleReference.pos && node.end <= stmt.moduleReference.end);
+      }
+      if (ts.isClassDeclaration(stmt) && stmt.name?.text === name) {
+        // Heritage/decorators/computed names see the outer binding.
+        for (let n: ts.Node | undefined = node; n && n !== stmt; n = n.parent) {
+          if (ts.isHeritageClause(n) || ts.isComputedPropertyName(n) ||
+              n.kind === ts.SyntaxKind.Decorator) return false;
+        }
+        return true;
+      }
+      if (ts.isFunctionDeclaration(stmt) || ts.isEnumDeclaration(stmt) ||
+          ts.isModuleDeclaration(stmt)) return stmt.name?.text === name;
       if (!includeImports || !ts.isImportDeclaration(stmt) || !stmt.importClause ||
           stmt.importClause.isTypeOnly) return false;
       const clause = stmt.importClause;
@@ -3338,7 +3365,8 @@ function lexicallyBound(node: ts.Node, name: string, includeImports = true, incl
     });
     if (ts.isCaseBlock(cursor)) {
       if (cursor.clauses.some((clause) => bindsInList(clause.statements))) return true;
-    } else if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor)) {
+    } else if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor) ||
+               ts.isClassStaticBlockDeclaration(cursor)) {
       if (bindsInList(cursor.statements)) return true;
     }
     child = cursor;

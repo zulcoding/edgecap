@@ -134,10 +134,15 @@ export interface AppSources {
 const posix = (p: string): string => p.split(sep).join("/");
 
 function normalizeSpecifier(source: string): string {
-  return source.replace(
-    /from\s+(["'])(?:[^"']*contract\/src\/index\.js|@edgecap\/contract)\1/g,
-    'from "@edgecap/contract"',
-  );
+  return source
+    .replace(
+      /from\s+(["'])(?:[^"']*contract\/src\/index\.js|@edgecap\/contract)\1/g,
+      'from "@edgecap/contract"',
+    )
+    .replace(
+      /^import\s+(["'])(?:[^"']*contract\/src\/index\.js|@edgecap\/contract)\1/gm,
+      'import "@edgecap/contract"',
+    );
 }
 
 async function collectTs(dir: string, base: string, out: string[]): Promise<void> {
@@ -261,9 +266,11 @@ function transpile(source: string): string {
 
 interface ImportSpec { clause: string; specifier: string }
 function parseImports(js: string): ImportSpec[] {
-  return [...js.matchAll(/^import\s+(.+?)\s+from\s+"([^"]+)";?\s*$/gm)].map((m) => ({
+  // Single- and double-quoted specifiers both survive TS transpile;
+  // matching only double quotes silently dropped single-quoted imports.
+  return [...js.matchAll(/^import\s+(.+?)\s+from\s+(["'])([^"']+)\2;?\s*$/gm)].map((m) => ({
     clause: m[1]!.trim(),
-    specifier: m[2]!,
+    specifier: m[3]!,
   }));
 }
 function namedBindings(clause: string): { imported: string; local: string }[] {
@@ -271,7 +278,9 @@ function namedBindings(clause: string): { imported: string; local: string }[] {
   if (inner === undefined) return [];
   return inner.split(",").map((s) => s.trim()).filter(Boolean).map((part) => {
     const [imported, local] = part.split(/\s+as\s+/);
-    return { imported: imported!.trim(), local: (local ?? imported)!.trim() };
+    const unquote = (name: string): string =>
+      name.trim().replace(/^(["'])(.*)\1$/, "$2");
+    return { imported: unquote(imported!), local: unquote(local ?? imported!) };
   });
 }
 
@@ -410,8 +419,8 @@ async function inlineModule(
     }
   }
   // Side-effect imports evaluate the dependency module.
-  for (const m of js.matchAll(/^import\s+"([^"]+)";?\s*$/gm)) {
-    if (m[1] !== "@edgecap/contract") await inlineDep(m[1]!);
+  for (const m of js.matchAll(/^import\s+(["'])([^"']+)\1;?\s*$/gm)) {
+    if (m[2] !== "@edgecap/contract") await inlineDep(m[2]!);
   }
   // Re-exports (barrels): `export * from`, `export * as ns from`, and
   // `export { a, b as c } from` inline the dependency and merge its
@@ -420,10 +429,10 @@ async function inlineModule(
   const explicitReturns: { exported: string; expr: string; origin: string }[] = [];
   const starDeps: { depRel: string; dep: InlinedModule }[] = [];
   const reexportRe =
-    /^export\s+(\*|\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]*\})\s+from\s+"([^"]+)";?\s*$/gm;
+    /^export\s+(\*|\*\s+as\s+(?:[A-Za-z_$][\w$]*|"[^"]+"|'[^']+')|\{[^}]*\})\s+from\s+(["'])([^"']+)\3;?\s*$/gm;
   for (const m of js.matchAll(reexportRe)) {
     const clause = m[1]!.trim();
-    const specifier = m[2]!;
+    const specifier = m[4]!;
     if (specifier === "@edgecap/contract") {
       if (clause === "*") {
         for (const name of ["sql", "fail"])
@@ -433,7 +442,8 @@ async function inlineModule(
             origin: `@edgecap/contract:${name}`,
           });
       } else if (clause.startsWith("*")) {
-        const ns = clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/)![1]!;
+        const ns = clause.match(/\*\s+as\s+(?:([A-Za-z_$][\w$]*)|"([^"]+)"|'([^']+)')/)!
+          .slice(1).find((g) => g !== undefined)!;
         explicitReturns.push({ exported: ns, expr: "__contract", origin: "@edgecap/contract:*" });
       } else {
         for (const b of namedBindings(clause)) {
@@ -454,7 +464,8 @@ async function inlineModule(
     if (clause === "*") {
       if (!starDeps.some((s) => s.depRel === depRel)) starDeps.push({ depRel, dep });
     } else if (clause.startsWith("*")) {
-      const ns = clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/)![1]!;
+      const ns = clause.match(/\*\s+as\s+(?:([A-Za-z_$][\w$]*)|"([^"]+)"|'([^']+)')/)!
+          .slice(1).find((g) => g !== undefined)!;
       explicitReturns.push({ exported: ns, expr: dep.ownNamespace, origin: `${depRel}:*` });
     } else {
       for (const b of namedBindings(clause)) {
@@ -486,7 +497,7 @@ async function inlineModule(
       const [local, exported] = part.split(/\s+as\s+/);
       exportNames.push({
         local: local!.trim(),
-        exported: (exported ?? local)!.trim().replace(/^"(.*)"$/, "$1"),
+        exported: (exported ?? local)!.trim().replace(/^(["'])(.*)\1$/, "$2"),
       });
     }
     return "";
@@ -497,7 +508,7 @@ async function inlineModule(
     return "const __default = ";
   });
   if (/^export\s+(?:\*|\{|default\b|async\b|function\b|const\b|let\b|var\b|class\b)/m.test(body) ||
-      /^import\s+(?:[\w$*{]|")/m.test(body))
+      /^import\s+(?:[\w$*{]|["'])/m.test(body))
     throw new CliError(`cannot bundle: unsupported import/export form left in ${relPath}`);
   for (const e of exportNames)
     explicitReturns.push({
@@ -593,7 +604,7 @@ export async function bundleWorker(
     const inlined = await inlineModule(depRel, app, seen, []);
     if (isNew) modules.push(inlined.code);
     for (const b of namedBindings(imp.clause))
-      bindings.push(`const ${b.local} = ${inlined.ownNamespace}.${b.imported};`);
+      bindings.push(`const ${b.local} = ${memberExpr(inlined.ownNamespace, b.imported)};`);
   }
   const validatorsInner = transpile(emitted.validators)
     .replace(/^import[\s\S]*?;\s*$/gm, "")
