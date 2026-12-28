@@ -3365,8 +3365,9 @@ function lexicallyBound(node: ts.Node, name: string, includeImports = true, incl
     });
     if (ts.isCaseBlock(cursor)) {
       if (cursor.clauses.some((clause) => bindsInList(clause.statements))) return true;
-    } else if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor) ||
-               ts.isClassStaticBlockDeclaration(cursor)) {
+    } else if (ts.isClassStaticBlockDeclaration(cursor)) {
+      if (bindsInList(cursor.body.statements)) return true;
+    } else if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor)) {
       if (bindsInList(cursor.statements)) return true;
     }
     child = cursor;

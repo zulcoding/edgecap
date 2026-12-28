@@ -1563,6 +1563,7 @@ class Extractor {
         // Lexical declarations shadow for the whole block (TDZ included).
         const statements = ts.isCaseBlock(node)
           ? node.clauses.flatMap((clause) => [...clause.statements])
+          : ts.isClassStaticBlockDeclaration(node) ? node.body.statements
           : node.statements;
         inner = extended(shadowed, lexicalNames(statements));
         if (ts.isClassStaticBlockDeclaration(node))
