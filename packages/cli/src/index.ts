@@ -623,7 +623,7 @@ function rewriteLiveImports(
         ts.isImportSpecifier(p) || ts.isExportSpecifier(p) ||
         ts.isNamespaceImport(p) || ts.isLabeledStatement(p) ||
         ts.isBreakStatement(p) || ts.isContinueStatement(p)) &&
-      p.name === node
+      (p as { name?: ts.Node }).name === node
     ) return false;
     return true;
   };
@@ -669,10 +669,12 @@ function rewriteLiveImports(
       if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) &&
           node.name !== undefined)
         scope.add(node.name.text);
-      if (node.body !== undefined) varNames(node.body, scope);
+      if ("body" in node && node.body !== undefined) varNames(node.body, scope);
       scopes.push(scope); pushed++;
     } else if (ts.isBlock(node) || ts.isCaseBlock(node)) {
-      scopes.push(blockNames(node.statements)); pushed++;
+      scopes.push(blockNames(ts.isBlock(node)
+        ? node.statements
+        : node.clauses.flatMap((c) => [...c.statements]))); pushed++;
     } else if (ts.isCatchClause(node) && node.variableDeclaration !== undefined) {
       const names: string[] = [];
       collectBindingNames(node.variableDeclaration.name, names);
