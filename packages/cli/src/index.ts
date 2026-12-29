@@ -559,7 +559,7 @@ function loadContractHelpers(): Promise<string> {
     }
     // Namespace-wrapped: generated worker defines its own fail() helper.
     return (
-      `const __contract = (() => {\n${parts.join("\n")}\nreturn { __proto__: null, sql, fail };\n})();\n` +
+      `const __freeze = Object.freeze;\nconst __contract = (() => {\n${parts.join("\n")}\nreturn __freeze({ __proto__: null, sql, fail });\n})();\n` +
       `const __contractSql = __contract.sql;\nconst __contractFail = __contract.fail;`
     );
   })();
@@ -622,12 +622,14 @@ async function inlineModule(
     if (stmt.spec.defaultBinding) localNames.add(stmt.spec.defaultBinding);
     if (stmt.spec.namespaceBinding) localNames.add(stmt.spec.namespaceBinding);
   }
+  const sourceIdents = new Set(js.match(/[A-Za-z_$][\w$]*/g) ?? []);
   const extAliases = new Map<string, string>();
   const extRef = (name: string): string => {
     let alias = extAliases.get(name);
     if (alias === undefined) {
       alias = name;
-      while (localNames.has(alias) || [...extAliases.values()].includes(alias))
+      while (localNames.has(alias) || sourceIdents.has(alias) ||
+        [...extAliases.values()].includes(alias))
         alias += "$";
       extAliases.set(name, alias);
     }
@@ -689,7 +691,7 @@ async function inlineModule(
         // ((ec)["fail"])(415, ...) resolve instead of ReferenceError.
         if (imp.namespaceBinding) {
           prelude.push(`const ${imp.namespaceBinding} = ${extRef("__contract")};`);
-          addLocal(imp.namespaceBinding, "@edgecap/contract:*import*");
+          addLocal(imp.namespaceBinding, `${relPath}:${imp.namespaceBinding}:*import*`);
         }
         continue;
       }
@@ -722,7 +724,7 @@ async function inlineModule(
       }
       if (imp.namespaceBinding) {
         prelude.push(`const ${imp.namespaceBinding} = ${depNs};`);
-        addLocal(imp.namespaceBinding, `${depRel}:*import*`);
+        addLocal(imp.namespaceBinding, `${relPath}:${imp.namespaceBinding}:*import*`);
       }
       continue;
     }
@@ -738,7 +740,7 @@ async function inlineModule(
         explicitReturns.push({
           exported: re.namespaceExport,
           expr: extRef("__contract"),
-          origin: "@edgecap/contract:*export*",
+          origin: `${relPath}:${re.namespaceExport}:*export*`,
         });
       } else {
         for (const b of re.bindings) {
@@ -762,7 +764,7 @@ async function inlineModule(
       explicitReturns.push({
         exported: re.namespaceExport,
         expr: extRef(dep.ownNamespace),
-        origin: `${depRel}:*export*`,
+        origin: `${relPath}:${re.namespaceExport}:*export*`,
       });
     } else {
       for (const b of re.bindings) {
@@ -905,7 +907,7 @@ async function inlineModule(
     // intrinsic is referenced inside module scope, so a user binding
     // named Object cannot shadow/break namespace construction. A real
     // __proto__ export uses a computed key (own property) via keyExpr.
-    [...depCodes, `const ${nsName} = ((${[...extAliases.values()].join(", ")}) => {\n${prelude.join("\n")}\n${body}\nreturn { __proto__: null, ${returns.join(", ")} };\n})(${[...extAliases.keys()].join(", ")});`].join("\n");
+    [...depCodes, `const ${nsName} = ((${[...extAliases.values()].join(", ")}) => {\n${prelude.join("\n")}\n${body}\nreturn ${extRef("__freeze")}({ __proto__: null, ${returns.join(", ")} });\n})(${[...extAliases.keys()].join(", ")});`].join("\n");
   const inlined: InlinedModule = {
     ownNamespace: nsName,
     code,

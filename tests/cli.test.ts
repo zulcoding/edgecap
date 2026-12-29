@@ -598,6 +598,36 @@ export { getThing };
       "src/b.ts": 'import * as ns from "./dep.js"; export { ns };',
       "src/dep.ts": "export const x = 1;",
     })).resolves.toEqual({ value: "undefined" });
+    // Generated alias must not capture an ambient user reference.
+    await expect(run({
+      "src/app.ts": 'import { label, ambient } from "./barrel.js"; export const value = [label, ambient];',
+      "src/barrel.ts": 'export { label } from "./dep.js"; const __mod_0 = { label: "shadow" }; export const ambient = __mod_0$;',
+      "src/dep.ts": '(globalThis as Record<string, unknown>).__mod_0$ = "host"; export const label = "dependency";',
+    })).resolves.toEqual({ value: ["dependency", "host"] });
+    // Same-form namespace wrappers in two barrels are distinct too.
+    await expect(run({
+      "src/app.ts": 'import * as barrel from "./barrel.js"; export const value = typeof barrel.ns;',
+      "src/barrel.ts": 'export * from "./a.js"; export * from "./b.js";',
+      "src/a.ts": 'export * as ns from "./dep.js";',
+      "src/b.ts": 'export * as ns from "./dep.js";',
+      "src/dep.ts": "export const x = 1;",
+    })).resolves.toEqual({ value: "undefined" });
+    // Namespace exports are frozen (native ESM assignment rejects).
+    await expect(run({
+      "src/app.ts": 'import * as ns from "./dep.js"; let caught = false; try { (ns as { x: number }).x = 2; } catch { caught = true; } export const value = [caught, ns.x];',
+      "src/dep.ts": "export const x = 1;",
+    })).resolves.toEqual({ value: [true, 1] });
+    // Generated-worker import of unsupported sole s rejects early.
+    await expect(bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": "export const value = 1;",
+        "src/barrel.ts": 'export * from "@edgecap/contract";',
+      },
+    }, {
+      code: 'import { s } from "../src/barrel.js"; export default { fetch: async () => Response.json({ s }) };',
+      validators: "export function validateInput() { return true; }",
+    })).rejects.toThrow(/no runtime/);
     // Direct + re-exported contract namespace: no inherited proto members.
     await expect(run({
       "src/app.ts": 'import * as ec from "@edgecap/contract"; import { ec as ec2 } from "./barrel.js"; export const value = [typeof ec.fail, ec.constructor, ec.__proto__, typeof ec2.sql, ec2.constructor, ec2.__proto__];',
