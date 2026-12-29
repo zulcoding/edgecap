@@ -15,5 +15,8 @@
   "include": [
     "packages/*/src/**/*.ts",
     "tests/**/*.ts"
+  ],
+  "exclude": [
+    "tests/benchmark/arms"
   ]
 }

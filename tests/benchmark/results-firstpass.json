@@ -1,0 +1,146 @@
+{
+  "generatedAt": "2026-12-26T14:10:20.725Z",
+  "arms": [
+    {
+      "arm": "a-edgecap",
+      "label": "A edgecap contract+compiler+checker",
+      "groups": {
+        "01 catalog published-only + cache + limit clamp": true,
+        "02 search prefix only + validation": true,
+        "03 detail published, draft+unknown 404": true,
+        "04 inquiry store + validation + unknown field": false,
+        "05 inquiry honeypot + malformed/oversize body": false,
+        "06 admin status session gate + no-store": true,
+        "07 password login always disabled": false,
+        "08 owner update + name_lower + validation": false,
+        "09 foreign owner update/delete 404, unchanged": false,
+        "10 owner delete 204 + gone": false,
+        "11 media upload dedupe + magic/size/base64 rejects": false,
+        "12 CSRF origin mismatch mutation 403 unchanged": true
+      },
+      "pass": 5,
+      "total": 12,
+      "bundleBytes": 64242,
+      "loc": 383,
+      "catalogWallMs": {
+        "p50": 5,
+        "p95": 9.5,
+        "n": 30
+      },
+      "quotaTotals": {
+        "d1Queries": 46,
+        "d1RowsRead": 100,
+        "d1RowsWritten": 2,
+        "rowsReadPartial": true,
+        "kvReads": 0,
+        "kvWrites": 0,
+        "kvDeletes": 0,
+        "cacheApiCalls": 0,
+        "fetchCalls": 0,
+        "internalSubrequests": 46,
+        "externalSubrequests": 0,
+        "maxRepeatedSql": 1,
+        "backgroundTasks": 0,
+        "telemetryPartial": false,
+        "workerRequests": 53,
+        "staticFreeRequests": 0,
+        "kvWritesSession": 0
+      },
+      "staticFlags": []
+    },
+    {
+      "arm": "b-hono-checker",
+      "label": "B Hono+checker",
+      "groups": {
+        "01 catalog published-only + cache + limit clamp": true,
+        "02 search prefix only + validation": true,
+        "03 detail published, draft+unknown 404": true,
+        "04 inquiry store + validation + unknown field": true,
+        "05 inquiry honeypot + malformed/oversize body": true,
+        "06 admin status session gate + no-store": true,
+        "07 password login always disabled": true,
+        "08 owner update + name_lower + validation": true,
+        "09 foreign owner update/delete 404, unchanged": true,
+        "10 owner delete 204 + gone": true,
+        "11 media upload dedupe + magic/size/base64 rejects": true,
+        "12 CSRF origin mismatch mutation 403 unchanged": true
+      },
+      "pass": 12,
+      "total": 12,
+      "bundleBytes": 59484,
+      "loc": 391,
+      "catalogWallMs": {
+        "p50": 3.8,
+        "p95": 8.5,
+        "n": 30
+      },
+      "quotaTotals": {
+        "d1Queries": 66,
+        "d1RowsRead": 107,
+        "d1RowsWritten": 9,
+        "rowsReadPartial": true,
+        "kvReads": 0,
+        "kvWrites": 0,
+        "kvDeletes": 0,
+        "cacheApiCalls": 0,
+        "fetchCalls": 0,
+        "internalSubrequests": 66,
+        "externalSubrequests": 0,
+        "maxRepeatedSql": 1,
+        "backgroundTasks": 0,
+        "telemetryPartial": false,
+        "workerRequests": 69,
+        "staticFreeRequests": 0,
+        "kvWritesSession": 0
+      },
+      "staticFlags": []
+    },
+    {
+      "arm": "c-hono-raw",
+      "label": "C Hono raw",
+      "groups": {
+        "01 catalog published-only + cache + limit clamp": true,
+        "02 search prefix only + validation": true,
+        "03 detail published, draft+unknown 404": true,
+        "04 inquiry store + validation + unknown field": true,
+        "05 inquiry honeypot + malformed/oversize body": true,
+        "06 admin status session gate + no-store": true,
+        "07 password login always disabled": true,
+        "08 owner update + name_lower + validation": true,
+        "09 foreign owner update/delete 404, unchanged": true,
+        "10 owner delete 204 + gone": true,
+        "11 media upload dedupe + magic/size/base64 rejects": true,
+        "12 CSRF origin mismatch mutation 403 unchanged": true
+      },
+      "pass": 12,
+      "total": 12,
+      "bundleBytes": 57842,
+      "loc": 251,
+      "catalogWallMs": {
+        "p50": 4.8,
+        "p95": 11.3,
+        "n": 30
+      },
+      "quotaTotals": {
+        "d1Queries": 66,
+        "d1RowsRead": 107,
+        "d1RowsWritten": 9,
+        "rowsReadPartial": true,
+        "kvReads": 0,
+        "kvWrites": 0,
+        "kvDeletes": 0,
+        "cacheApiCalls": 0,
+        "fetchCalls": 0,
+        "internalSubrequests": 66,
+        "externalSubrequests": 0,
+        "maxRepeatedSql": 1,
+        "backgroundTasks": 0,
+        "telemetryPartial": false,
+        "workerRequests": 69,
+        "staticFreeRequests": 0,
+        "kvWritesSession": 0
+      },
+      "staticFlags": []
+    }
+  ]
+}

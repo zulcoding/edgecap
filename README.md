@@ -59,7 +59,8 @@ packages/
   compiler/       manifest extraction + Worker/client emission
   dev/            embedded Miniflare + local D1 + quota HUD
   template-umkm/  catalog / inquiry / admin template (ID/EN)
-  deploy/         Temporary / OAuth / token adapters + ZIP export
+  deploy/         Temporary / OAuth / token adapters (deploy HOLD)
+  export/         app ZIP + database SQL export/import
   cli/            thin command surface
 docs/
   PRD.md
