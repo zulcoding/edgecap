@@ -608,6 +608,31 @@ async function inlineModule(
   if (source === undefined)
     throw new CliError(`cannot bundle: module not in app sources: ${relPath}`);
   const js = transpile(source);
+  const { body, exportNames, hasDefault, defaultExpr, declaredNames } =
+    transformModuleBody(js, relPath);
+  const depStmts = parseDepStatements(js, relPath);
+  // Generated external references (__mod_N namespaces, __contract*)
+  // are read inside this module's IIFE, where a user declaration or
+  // import binding with the same name would shadow them. Capture any
+  // colliding reference as an IIFE parameter under a fresh alias.
+  const localNames = new Set<string>(declaredNames);
+  for (const stmt of depStmts) {
+    if (stmt.kind !== "import") continue;
+    for (const b of stmt.spec.bindings) localNames.add(b.local);
+    if (stmt.spec.defaultBinding) localNames.add(stmt.spec.defaultBinding);
+    if (stmt.spec.namespaceBinding) localNames.add(stmt.spec.namespaceBinding);
+  }
+  const extAliases = new Map<string, string>();
+  const extRef = (name: string): string => {
+    let alias = extAliases.get(name);
+    if (alias === undefined) {
+      alias = name;
+      while (localNames.has(alias) || [...extAliases.values()].includes(alias))
+        alias += "$";
+      extAliases.set(name, alias);
+    }
+    return alias;
+  };
   const prelude: string[] = [];
   const depCodes: string[] = [];
   // Local binding -> defining identity, so `export { imported }` and
@@ -641,7 +666,7 @@ async function inlineModule(
   };
   // Imports, side-effect imports, and re-exports in source order:
   // dependency evaluation order matches the original module exactly.
-  for (const depStmt of parseDepStatements(js, relPath)) {
+  for (const depStmt of depStmts) {
     if (depStmt.kind === "import") {
       const imp = depStmt.spec;
       if (imp.specifier === "@edgecap/contract") {
@@ -655,7 +680,7 @@ async function inlineModule(
               `cannot bundle: @edgecap/contract export "${b.imported}" has no runtime in the local bundle (only sql/fail)`,
             );
           prelude.push(
-            `const ${b.local} = ${b.imported === "sql" ? "__contractSql" : "__contractFail"};`,
+            `const ${b.local} = ${extRef(b.imported === "sql" ? "__contractSql" : "__contractFail")};`,
           );
           addLocal(b.local, `@edgecap/contract:${b.imported}`);
         }
@@ -663,13 +688,13 @@ async function inlineModule(
         // { sql, fail }; define the namespace so wrapped calls like
         // ((ec)["fail"])(415, ...) resolve instead of ReferenceError.
         if (imp.namespaceBinding) {
-          prelude.push(`const ${imp.namespaceBinding} = __contract;`);
-          addLocal(imp.namespaceBinding, "@edgecap/contract:*");
+          prelude.push(`const ${imp.namespaceBinding} = ${extRef("__contract")};`);
+          addLocal(imp.namespaceBinding, "@edgecap/contract:*import*");
         }
         continue;
       }
       const { depRel, dep } = await inlineDep(imp.specifier);
-      const depNs = dep.ownNamespace;
+      const depNs = extRef(dep.ownNamespace);
       for (const b of imp.bindings) {
         if (dep.ambiguousExportNames.has(b.imported))
           throw new CliError(`cannot bundle: "${b.imported}" is ambiguous in ${depRel} (imported from ${relPath})`);
@@ -697,7 +722,7 @@ async function inlineModule(
       }
       if (imp.namespaceBinding) {
         prelude.push(`const ${imp.namespaceBinding} = ${depNs};`);
-        addLocal(imp.namespaceBinding, `${depRel}:*`);
+        addLocal(imp.namespaceBinding, `${depRel}:*import*`);
       }
       continue;
     }
@@ -712,8 +737,8 @@ async function inlineModule(
       } else if (re.namespaceExport !== undefined) {
         explicitReturns.push({
           exported: re.namespaceExport,
-          expr: "__contract",
-          origin: "@edgecap/contract:*",
+          expr: extRef("__contract"),
+          origin: "@edgecap/contract:*export*",
         });
       } else {
         for (const b of re.bindings) {
@@ -723,7 +748,7 @@ async function inlineModule(
             );
           explicitReturns.push({
             exported: b.local,
-            expr: b.imported === "sql" ? "__contractSql" : "__contractFail",
+            expr: extRef(b.imported === "sql" ? "__contractSql" : "__contractFail"),
             origin: `@edgecap/contract:${b.imported}`,
           });
         }
@@ -736,8 +761,8 @@ async function inlineModule(
     } else if (re.namespaceExport !== undefined) {
       explicitReturns.push({
         exported: re.namespaceExport,
-        expr: dep.ownNamespace,
-        origin: `${depRel}:*`,
+        expr: extRef(dep.ownNamespace),
+        origin: `${depRel}:*export*`,
       });
     } else {
       for (const b of re.bindings) {
@@ -753,14 +778,12 @@ async function inlineModule(
           );
         explicitReturns.push({
           exported: b.local,
-          expr: memberExpr(dep.ownNamespace, b.imported),
+          expr: memberExpr(extRef(dep.ownNamespace), b.imported),
           origin: dep.exportOrigins.get(b.imported) ?? `${depRel}:${b.imported}`,
         });
       }
     }
   }
-  const { body, exportNames, hasDefault, defaultExpr, declaredNames } =
-    transformModuleBody(js, relPath);
   // `export { default as x }` refers to this module's default binding,
   // however it was declared.
   const listDefaultLocal = exportNames.find((e) => e.exported === "default")?.local;
@@ -834,7 +857,7 @@ async function inlineModule(
     for (const name of ["defineApp", "route", "s", "sql", "fail"])
       if (!explicitNames.has(name))
         starCandidates.set(name, [{
-          expr: name === "sql" ? "__contractSql" : "__contractFail",
+          expr: extRef(name === "sql" ? "__contractSql" : "__contractFail"),
           origin: `@edgecap/contract:${name}`,
           unsupported: name !== "sql" && name !== "fail",
         }]);
@@ -849,7 +872,7 @@ async function inlineModule(
       const list = starCandidates.get(name) ?? [];
       if (!list.some((c) => c.origin === origin))
         list.push({
-          expr: memberExpr(dep.ownNamespace, name), origin,
+          expr: memberExpr(extRef(dep.ownNamespace), name), origin,
           unsupported: dep.unsupportedExportNames.has(name),
         });
       starCandidates.set(name, list);
@@ -860,11 +883,14 @@ async function inlineModule(
   const unsupportedExportNames = new Set<string>();
   const returns = [
     ...explicitReturns.map((e) => `${keyExpr(e.exported)}: ${e.expr}`),
+    // Unsupported contract names are omitted from the namespace
+    // value (matching the direct __contract namespace, sql/fail
+    // only) so spread/keys reading supported names works; named
+    // import/re-export still rejects via unsupportedExportNames.
     ...[...starCandidates.entries()]
-      .filter(([name, list]) => list.length === 1 && !inheritedAmbiguities.has(name))
-      .map(([name, list]) => list[0]!.unsupported
-        ? `get ${keyExpr(name)}() { throw "@edgecap/contract export ${name} has no runtime in the local bundle (only sql/fail)"; }`
-        : `${keyExpr(name)}: ${list[0]!.expr}`),
+      .filter(([name, list]) => list.length === 1 && !inheritedAmbiguities.has(name) &&
+        !list[0]!.unsupported)
+      .map(([name, list]) => `${keyExpr(name)}: ${list[0]!.expr}`),
   ];
   const exportOrigins = new Map<string, string>();
   for (const e of explicitReturns) exportOrigins.set(e.exported, e.origin);
@@ -879,7 +905,7 @@ async function inlineModule(
     // intrinsic is referenced inside module scope, so a user binding
     // named Object cannot shadow/break namespace construction. A real
     // __proto__ export uses a computed key (own property) via keyExpr.
-    [...depCodes, `const ${nsName} = (() => {\n${prelude.join("\n")}\n${body}\nreturn { __proto__: null, ${returns.join(", ")} };\n})();`].join("\n");
+    [...depCodes, `const ${nsName} = ((${[...extAliases.values()].join(", ")}) => {\n${prelude.join("\n")}\n${body}\nreturn { __proto__: null, ${returns.join(", ")} };\n})(${[...extAliases.keys()].join(", ")});`].join("\n");
   const inlined: InlinedModule = {
     ownNamespace: nsName,
     code,
@@ -953,6 +979,10 @@ export async function bundleWorker(
     const inlined = await inlineModule(depRel, app, seen, []);
     if (isNew) modules.push(inlined.code);
     for (const b of imp.bindings) {
+      if (inlined.unsupportedExportNames.has(b.imported))
+        throw new CliError(
+          `cannot bundle: @edgecap/contract export "${b.imported}" has no runtime in the local bundle (only sql/fail)`,
+        );
       if (!inlined.exportNames.includes(b.imported))
         throw new CliError(
           `cannot bundle: "${b.imported}" is not exported by ${depRel} (generated worker import)`,

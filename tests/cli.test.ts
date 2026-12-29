@@ -580,9 +580,24 @@ export { getThing };
       },
     }, emitted)).rejects.toThrow(/no runtime/);
     await expect(run({
-      "src/app.ts": 'import * as ns from "./barrel.js"; let caught = ""; try { void ns.s; } catch (e) { caught = String(e); } export const value = [typeof ns.fail, caught.includes("no runtime")];',
+      "src/app.ts": 'import * as ns from "./barrel.js"; const spread = { ...ns }; export const value = [typeof spread.fail, ns.s, Object.keys(ns).sort()];',
       "src/barrel.ts": 'export * from "@edgecap/contract";',
-    })).resolves.toEqual({ value: ["function", true] });
+    })).resolves.toEqual({ value: ["function", null, ["fail", "sql"]] });
+    // Generated __mod_N shadowed by user declaration in barrel scope.
+    await expect(run({
+      "src/app.ts": 'import { label } from "./barrel.js"; export const value = label;',
+      "src/barrel.ts": 'export { label } from "./dep.js"; const __mod_0 = { label: "shadow" };',
+      "src/dep.ts": 'export const label = "dependency";',
+    })).resolves.toEqual({ value: "dependency" });
+    // Namespace re-export vs import+export are distinct bindings:
+    // star-merging both wrappers omits ns as ambiguous.
+    await expect(run({
+      "src/app.ts": 'import * as barrel from "./barrel.js"; export const value = typeof barrel.ns;',
+      "src/barrel.ts": 'export * from "./a.js"; export * from "./b.js";',
+      "src/a.ts": 'export * as ns from "./dep.js";',
+      "src/b.ts": 'import * as ns from "./dep.js"; export { ns };',
+      "src/dep.ts": "export const x = 1;",
+    })).resolves.toEqual({ value: "undefined" });
     // Direct + re-exported contract namespace: no inherited proto members.
     await expect(run({
       "src/app.ts": 'import * as ec from "@edgecap/contract"; import { ec as ec2 } from "./barrel.js"; export const value = [typeof ec.fail, ec.constructor, ec.__proto__, typeof ec2.sql, ec2.constructor, ec2.__proto__];',
@@ -636,11 +651,15 @@ export { getThing };
 
   it("keeps contract-like lines inside handler template literal data unchanged", async () => {
     const text = "first\nimport './contract/src/index.js';\nlast";
-    const bundle = await bundleWorker({
-      dir: "/tmp/edgecap-app", entry: "src/app.ts",
-      files: { "src/app.ts": 'import { handler } from "./handler.js"; export const value = handler();',
-        "src/handler.ts": `export const handler = () => \`${text}\`;` },
-    }, {
+    // Through loadApp so normalizeSpecifier actually runs (P3).
+    const appDir = await mkdtemp(join(tmpdir(), "edgecap-template-app-"));
+    await mkdir(join(appDir, "src"), { recursive: true });
+    await writeFile(join(appDir, "src/app.ts"),
+      'import { handler } from "./handler.js"; export const value = handler();');
+    await writeFile(join(appDir, "src/handler.ts"),
+      `export const handler = () => \`${text}\`;`);
+    const app = await loadApp(appDir);
+    const bundle = await bundleWorker(app, {
       code: 'import { value } from "../src/app.js"; export default { fetch: async () => new Response(value) };',
       validators: "export function validateInput() { return true; }",
     });
