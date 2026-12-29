@@ -637,7 +637,18 @@ export { getThing };
     await expect(run({
       "src/app.ts": 'import label, { rename } from "./dep.js"; import * as ns from "./dep.js"; rename(); const d = Object.getOwnPropertyDescriptor(ns, "label"); export const value = [label.name, ns.label.name, d?.value?.name, d?.writable, d?.configurable, Object.getPrototypeOf(ns), ns[Symbol.toStringTag]];',
       "src/dep.ts": "export let label = function label() {}; export const rename = () => { label = function renamed() {}; }; export default label;",
-    })).resolves.toEqual({ value: ["renamed", "renamed", "renamed", true, false, null, "Module"] });
+    })).resolves.toEqual({ value: ["label", "renamed", "renamed", true, false, null, "Module"] });
+    // Rewrite: destructuring key + break label untouched, param
+    // default reads import, imported call has no receiver.
+    await expect(run({
+      "src/app.ts": 'import { label, probe } from "./dep.js"; const { label: renamed } = { label: "key" }; let out = ""; label: for (const x of [1]) { out = renamed; break label; } function get(value = label) { var label = "body"; return value; } export const value = [out, get(), probe()];',
+      "src/dep.ts": 'export const label = "import"; export function probe() { return this === undefined ? "unbound" : "bound"; }',
+    })).resolves.toEqual({ value: ["key", "import", "unbound"] });
+    // Namespace reflection: sorted keys, non-extensible, own tag.
+    await expect(run({
+      "src/app.ts": 'import * as ns from "./dep.js"; const d = Object.getOwnPropertyDescriptor(ns, Symbol.toStringTag); export const value = [Object.keys(ns), Object.isExtensible(ns), d?.value, d?.enumerable];',
+      "src/dep.ts": "export const z = 1; export const a = 2;",
+    })).resolves.toEqual({ value: [["a", "z"], false, "Module", false] });
     // Invalid unicode-looking literal text does not abort bundling.
     await expect(run({
       "src/app.ts": 'export const value = "\\\\u{110000}";',

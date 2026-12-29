@@ -470,13 +470,6 @@ function transformModuleBody(
     if (ts.isExportAssignment(stmt)) {
       if (stmt.isExportEquals)
         throw new CliError(`cannot bundle: export = unsupported in ${relPath}`);
-      if (ts.isIdentifier(stmt.expression)) {
-        // `export default label;` is a live binding to label, not a
-        // snapshot const: drop the statement, thunk reads label.
-        claimDefault(stmt.expression.text);
-        removeStatement(stmt);
-        continue;
-      }
       claimDefault(freshDefaultName);
       edits.push({ start: stmt.getStart(sf), end: stmt.getStart(sf), text: `const ${freshDefaultName} = ` });
       for (const child of stmt.getChildren(sf))
@@ -612,6 +605,9 @@ function rewriteLiveImports(
     const p = node.parent;
     if (ts.isPropertyAccessExpression(p) && p.name === node) return false;
     if (ts.isPropertyAssignment(p) && p.name === node) return false;
+    if (ts.isBindingElement(p) && p.propertyName === node) return false;
+    if ((ts.isBreakStatement(p) || ts.isContinueStatement(p) ||
+        ts.isLabeledStatement(p)) && p.label === node) return false;
     if (ts.isShorthandPropertyAssignment(p)) return true;
     if (
       (ts.isVariableDeclaration(p) || ts.isParameter(p) ||
@@ -658,20 +654,30 @@ function rewriteLiveImports(
     });
   };
   const visit = (node: ts.Node, scopes: Set<string>[]): void => {
-    let pushed = 0;
     if (ts.isFunctionLike(node)) {
-      const scope = new Set<string>();
+      // Parameter defaults resolve in parameter scope only: body
+      // var declarations do not shadow imports there.
+      const paramScope = new Set<string>();
       for (const param of node.parameters) {
         const names: string[] = [];
         collectBindingNames(param.name, names);
-        for (const n of names) scope.add(n);
+        for (const n of names) paramScope.add(n);
       }
       if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) &&
           node.name !== undefined)
-        scope.add(node.name.text);
-      if ("body" in node && node.body !== undefined) varNames(node.body, scope);
-      scopes.push(scope); pushed++;
-    } else if (ts.isBlock(node) || ts.isCaseBlock(node)) {
+        paramScope.add(node.name.text);
+      for (const param of node.parameters)
+        if (param.initializer !== undefined)
+          visit(param.initializer, [...scopes, paramScope]);
+      const scope = new Set(paramScope);
+      if ("body" in node && node.body !== undefined) {
+        varNames(node.body, scope);
+        visit(node.body, [...scopes, scope]);
+      }
+      return;
+    }
+    let pushed = 0;
+    if (ts.isBlock(node) || ts.isCaseBlock(node)) {
       scopes.push(blockNames(ts.isBlock(node)
         ? node.statements
         : node.clauses.flatMap((c) => [...c.statements]))); pushed++;
@@ -696,9 +702,13 @@ function rewriteLiveImports(
         !scopes.some((s) => s.has(node.text)) && isRef(node)) {
       const replacement = live.get(node.text)!;
       const shorthand = ts.isShorthandPropertyAssignment(node.parent);
+      const callee =
+        (ts.isCallExpression(node.parent) && node.parent.expression === node) ||
+        (ts.isTaggedTemplateExpression(node.parent) && node.parent.tag === node);
       edits.push({
         start: node.getStart(sf), end: node.end,
-        text: shorthand ? `${node.text}: ${replacement}` : replacement,
+        text: shorthand ? `${node.text}: ${replacement}`
+          : callee ? `(0, ${replacement})` : replacement,
       });
     }
     ts.forEachChild(node, (child) => visit(child, scopes));
@@ -1054,13 +1064,18 @@ async function inlineModule(
   // name can capture an ambient user reference.
   const nsFactory = extArg(
     `(e) => { const t = { __proto__: null }; ` +
+    `Object.defineProperty(t, Symbol.toStringTag, ` +
+    `{ value: "Module", writable: false, enumerable: false, configurable: false }); ` +
     `for (const k of Object.keys(e)) Object.defineProperty(t, k, ` +
     `{ value: undefined, writable: true, enumerable: true, configurable: false }); ` +
+    `Object.preventExtensions(t); ` +
     `const has = (p) => Object.prototype.hasOwnProperty.call(e, p); ` +
     `return new Proxy(t, { ` +
     `get: (_t, p) => p === Symbol.toStringTag ? "Module" : has(p) ? e[p]() : undefined, ` +
-    `has: (_t, p) => has(p), ownKeys: () => Object.keys(e), ` +
-    `getOwnPropertyDescriptor: (_t, p) => has(p) ? ` +
+    `has: (_t, p) => has(p), ` +
+    `ownKeys: () => [...Object.keys(e).sort(), Symbol.toStringTag], ` +
+    `getOwnPropertyDescriptor: (_t, p) => p === Symbol.toStringTag ? ` +
+    `{ value: "Module", writable: false, enumerable: false, configurable: false } : has(p) ? ` +
     `{ value: e[p](), writable: true, enumerable: true, configurable: false } : undefined, ` +
     `set: () => false, defineProperty: () => false, ` +
     `deleteProperty: () => false, setPrototypeOf: () => false }); }`,
