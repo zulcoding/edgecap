@@ -559,7 +559,7 @@ function loadContractHelpers(): Promise<string> {
     }
     // Namespace-wrapped: generated worker defines its own fail() helper.
     return (
-      `const __contract = (() => {\n${parts.join("\n")}\nreturn { sql, fail };\n})();\n` +
+      `const __contract = (() => {\n${parts.join("\n")}\nreturn { __proto__: null, sql, fail };\n})();\n` +
       `const __contractSql = __contract.sql;\nconst __contractFail = __contract.fail;`
     );
   })();
@@ -814,10 +814,17 @@ async function inlineModule(
   const starCandidates = new Map<string, { expr: string; origin: string }[]>();
   const inheritedAmbiguities = new Set<string>();
   if (contractStar) {
-    for (const name of ["sql", "fail"])
+    // Track ALL contract export origins for star ambiguity agreement
+    // with checker/compiler/native ESM. Only sql/fail have local
+    // runtime; defineApp/route/s get a loud throwing stub (never a
+    // silent undefined/missing binding) when they survive as the sole
+    // candidate, and are omitted when a relative star collides.
+    for (const name of ["defineApp", "route", "s", "sql", "fail"])
       if (!explicitNames.has(name))
         starCandidates.set(name, [{
-          expr: name === "sql" ? "__contractSql" : "__contractFail",
+          expr: name === "sql" ? "__contractSql"
+            : name === "fail" ? "__contractFail"
+            : `(() => { throw "@edgecap/contract export ${name} has no runtime in the local bundle (only sql/fail)"; })`,
           origin: `@edgecap/contract:${name}`,
         }]);
   }

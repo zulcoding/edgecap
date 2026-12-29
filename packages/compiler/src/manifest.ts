@@ -486,7 +486,9 @@ class Extractor {
           unproven = true;
           continue;
         }
-        if (found && (found.file !== candidate.file ||
+        const sameContract = found?.file === CONTRACT_PACKAGE &&
+          candidate.file === CONTRACT_PACKAGE;
+        if (found && !sameContract && (found.file !== candidate.file ||
             (found.entry !== candidate.entry &&
              !(found.entry.kind === "local" && candidate.entry.kind === "local" &&
                found.entry.localName === candidate.entry.localName)))) return AMBIGUOUS_EXPORT;

@@ -526,6 +526,48 @@ export { getThing };
       .rejects.toThrow(/ambiguous in .*barrel/);
   });
 
+  it("contract star tracks defineApp/route/s origins; contract namespace is prototype-safe", async () => {
+    const emitted = {
+      code: 'import { value } from "../src/app.js"; export default { fetch: async () => Response.json({ value }) };',
+      validators: "export function validateInput() { return true; }",
+    };
+    const run = async (files: Record<string, string>) => {
+      const bundle = await bundleWorker({ dir: "/tmp/edgecap-app", entry: "src/app.ts", files }, emitted);
+      const dir = await mkdtemp(join(tmpdir(), "edgecap-contract-ns-"));
+      try {
+        const path = join(dir, "bundle.mjs"); await writeFile(path, bundle);
+        const worker = (await import(pathToFileURL(path).href)).default as { fetch: (req: Request, env: object) => Promise<Response> };
+        return (await worker.fetch(new Request("http://local/"), {})).json();
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    };
+    // Local route collides with contract route: namespace omits it.
+    await expect(run({
+      "src/app.ts": 'import * as ns from "./barrel.js"; export const value = [ns.route, typeof ns.fail];',
+      "src/barrel.ts": 'export * from "@edgecap/contract"; export * from "./local.js";',
+      "src/local.ts": 'export const route = "local";',
+    })).resolves.toEqual({ value: [null, "function"] });
+    // Named import of the ambiguous route fails closed.
+    await expect(bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": 'import { route } from "./barrel.js"; export const value = route;',
+        "src/barrel.ts": 'export * from "@edgecap/contract"; export * from "./local.js";',
+        "src/local.ts": 'export const route = "local";',
+      },
+    }, emitted)).rejects.toThrow(/ambiguous/);
+    // Explicit local override wins over contract star.
+    await expect(run({
+      "src/app.ts": 'import { route } from "./barrel.js"; export const value = route;',
+      "src/barrel.ts": 'export * from "@edgecap/contract"; export { route } from "./local.js";',
+      "src/local.ts": 'export const route = "local";',
+    })).resolves.toEqual({ value: "local" });
+    // Direct + re-exported contract namespace: no inherited proto members.
+    await expect(run({
+      "src/app.ts": 'import * as ec from "@edgecap/contract"; import { ec as ec2 } from "./barrel.js"; export const value = [typeof ec.fail, ec.constructor, ec.__proto__, typeof ec2.sql, ec2.constructor, ec2.__proto__];',
+      "src/barrel.ts": 'export * as ec from "@edgecap/contract";',
+    })).resolves.toEqual({ value: ["function", null, null, "function", null, null] });
+  });
+
   it("namespace exports omit inherited ambiguity but retain explicit overrides and prototype-safe names", async () => {
     const bundle = await bundleWorker({
       dir: "/tmp/edgecap-app", entry: "src/app.ts",

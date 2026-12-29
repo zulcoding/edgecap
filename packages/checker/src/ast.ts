@@ -2037,7 +2037,10 @@ function findExportBinding(
         : follow(spec, name);
       if (candidate === undefined) continue;
       if (candidate === null) return null;
-      if (found && (found.mod !== candidate.mod ||
+      const sameContract = found?.entry.spec === "@edgecap/contract" &&
+        candidate.entry.spec === "@edgecap/contract" &&
+        found.entry.original === candidate.entry.original;
+      if (found && !sameContract && (found.mod !== candidate.mod ||
           (found.entry !== candidate.entry &&
            (found.entry.local === undefined || found.entry.local !== candidate.entry.local)))) return null;
       found = candidate;
