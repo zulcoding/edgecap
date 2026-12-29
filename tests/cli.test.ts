@@ -561,6 +561,28 @@ export { getThing };
       "src/barrel.ts": 'export * from "@edgecap/contract"; export { route } from "./local.js";',
       "src/local.ts": 'export const route = "local";',
     })).resolves.toEqual({ value: "local" });
+    // Sole unsupported contract name: named import/re-export rejects
+    // like direct contract import; namespace access throws (getter),
+    // never an observable stub value.
+    await expect(bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": 'import { s } from "./barrel.js"; export const value = typeof s;',
+        "src/barrel.ts": 'export * from "@edgecap/contract";',
+      },
+    }, emitted)).rejects.toThrow(/no runtime/);
+    await expect(bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": 'import { s } from "./outer.js"; export const value = typeof s;',
+        "src/outer.ts": 'export { s } from "./barrel.js";',
+        "src/barrel.ts": 'export * from "@edgecap/contract";',
+      },
+    }, emitted)).rejects.toThrow(/no runtime/);
+    await expect(run({
+      "src/app.ts": 'import * as ns from "./barrel.js"; let caught = ""; try { void ns.s; } catch (e) { caught = String(e); } export const value = [typeof ns.fail, caught.includes("no runtime")];',
+      "src/barrel.ts": 'export * from "@edgecap/contract";',
+    })).resolves.toEqual({ value: ["function", true] });
     // Direct + re-exported contract namespace: no inherited proto members.
     await expect(run({
       "src/app.ts": 'import * as ec from "@edgecap/contract"; import { ec as ec2 } from "./barrel.js"; export const value = [typeof ec.fail, ec.constructor, ec.__proto__, typeof ec2.sql, ec2.constructor, ec2.__proto__];',

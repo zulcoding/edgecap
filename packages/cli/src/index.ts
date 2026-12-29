@@ -577,6 +577,9 @@ interface InlinedModule {
   exportOrigins: Map<string, string>;
   /** Names omitted by ESM star ambiguity, retained for parent barrels. */
   ambiguousExportNames: Set<string>;
+  /** Contract names tracked for ambiguity but with no local runtime:
+   *  named import/re-export rejects, namespace access throws (getter). */
+  unsupportedExportNames: Set<string>;
 }
 
 const IDENT_RE = /^[A-Za-z_$][\w$]*$/;
@@ -670,6 +673,10 @@ async function inlineModule(
       for (const b of imp.bindings) {
         if (dep.ambiguousExportNames.has(b.imported))
           throw new CliError(`cannot bundle: "${b.imported}" is ambiguous in ${depRel} (imported from ${relPath})`);
+        if (dep.unsupportedExportNames.has(b.imported))
+          throw new CliError(
+            `cannot bundle: @edgecap/contract export "${b.imported}" has no runtime in the local bundle (only sql/fail)`,
+          );
         if (!dep.exportNames.includes(b.imported))
           throw new CliError(
             `cannot bundle: "${b.imported}" is not exported by ${depRel} (imported from ${relPath})`,
@@ -736,6 +743,10 @@ async function inlineModule(
       for (const b of re.bindings) {
         if (dep.ambiguousExportNames.has(b.imported))
           throw new CliError(`cannot bundle: "${b.imported}" is ambiguous in ${depRel} (re-exported from ${relPath})`);
+        if (dep.unsupportedExportNames.has(b.imported))
+          throw new CliError(
+            `cannot bundle: @edgecap/contract export "${b.imported}" has no runtime in the local bundle (only sql/fail)`,
+          );
         if (!dep.exportNames.includes(b.imported))
           throw new CliError(
             `cannot bundle: "${b.imported}" is not exported by ${depRel} (re-exported from ${relPath})`,
@@ -811,21 +822,21 @@ async function inlineModule(
   // name provided by two different bindings is ambiguous (excluded,
   // matching ESM) instead of silently taking the last star.
   const explicitNames = new Set(explicitReturns.map((e) => e.exported));
-  const starCandidates = new Map<string, { expr: string; origin: string }[]>();
+  const starCandidates = new Map<string, { expr: string; origin: string; unsupported?: boolean }[]>();
   const inheritedAmbiguities = new Set<string>();
   if (contractStar) {
     // Track ALL contract export origins for star ambiguity agreement
     // with checker/compiler/native ESM. Only sql/fail have local
-    // runtime; defineApp/route/s get a loud throwing stub (never a
-    // silent undefined/missing binding) when they survive as the sole
-    // candidate, and are omitted when a relative star collides.
+    // runtime; defineApp/route/s are unsupported: omitted when a
+    // relative star collides, named import/re-export rejects, and
+    // namespace access throws via getter (never an observable stub
+    // value whose typeof/identity could be read).
     for (const name of ["defineApp", "route", "s", "sql", "fail"])
       if (!explicitNames.has(name))
         starCandidates.set(name, [{
-          expr: name === "sql" ? "__contractSql"
-            : name === "fail" ? "__contractFail"
-            : `(() => { throw "@edgecap/contract export ${name} has no runtime in the local bundle (only sql/fail)"; })`,
+          expr: name === "sql" ? "__contractSql" : "__contractFail",
           origin: `@edgecap/contract:${name}`,
+          unsupported: name !== "sql" && name !== "fail",
         }]);
   }
   for (const { depRel, dep } of starDeps) {
@@ -837,23 +848,31 @@ async function inlineModule(
       const origin = dep.exportOrigins.get(name) ?? `${depRel}:${name}`;
       const list = starCandidates.get(name) ?? [];
       if (!list.some((c) => c.origin === origin))
-        list.push({ expr: memberExpr(dep.ownNamespace, name), origin });
+        list.push({
+          expr: memberExpr(dep.ownNamespace, name), origin,
+          unsupported: dep.unsupportedExportNames.has(name),
+        });
       starCandidates.set(name, list);
     }
   }
   for (const [name, list] of starCandidates)
     if (list.length > 1) inheritedAmbiguities.add(name);
+  const unsupportedExportNames = new Set<string>();
   const returns = [
     ...explicitReturns.map((e) => `${keyExpr(e.exported)}: ${e.expr}`),
     ...[...starCandidates.entries()]
       .filter(([name, list]) => list.length === 1 && !inheritedAmbiguities.has(name))
-      .map(([name, list]) => `${keyExpr(name)}: ${list[0]!.expr}`),
+      .map(([name, list]) => list[0]!.unsupported
+        ? `get ${keyExpr(name)}() { throw "@edgecap/contract export ${name} has no runtime in the local bundle (only sql/fail)"; }`
+        : `${keyExpr(name)}: ${list[0]!.expr}`),
   ];
   const exportOrigins = new Map<string, string>();
   for (const e of explicitReturns) exportOrigins.set(e.exported, e.origin);
   for (const [name, list] of starCandidates)
-    if (list.length === 1 && !inheritedAmbiguities.has(name))
+    if (list.length === 1 && !inheritedAmbiguities.has(name)) {
       exportOrigins.set(name, list[0]!.origin);
+      if (list[0]!.unsupported) unsupportedExportNames.add(name);
+    }
   const nsName = `__mod_${seen.size}`;
   const code =
     // Null-prototype namespace via literal __proto__ setter: no Object
@@ -867,6 +886,7 @@ async function inlineModule(
     exportNames: [...exportOrigins.keys()],
     exportOrigins,
     ambiguousExportNames: inheritedAmbiguities,
+    unsupportedExportNames,
   };
   seen.set(relPath, inlined);
   return inlined;
