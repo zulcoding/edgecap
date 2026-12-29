@@ -415,7 +415,10 @@ class Extractor {
           }
         } else if (stmt.exportClause && ts.isNamespaceExport(stmt.exportClause)) {
           addExport(stmt.exportClause.name.text, { kind: "opaque" });
-        } else if (!stmt.exportClause && specifier !== undefined) {
+        } else if (!stmt.exportClause && specifier !== undefined &&
+                   specifier !== CONTRACT_PACKAGE) {
+          // Contract runtime exports are modeled by the bundler; they must
+          // not make unrelated relative star bindings unprovable here.
           mod.starExports.push(target);
         }
       } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {

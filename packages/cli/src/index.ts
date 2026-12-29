@@ -134,15 +134,20 @@ export interface AppSources {
 const posix = (p: string): string => p.split(sep).join("/");
 
 function normalizeSpecifier(source: string): string {
-  return source
-    .replace(
-      /from\s+(["'])(?:[^"']*contract\/src\/index\.js|@edgecap\/contract)\1/g,
-      'from "@edgecap/contract"',
-    )
-    .replace(
-      /^import\s+(["'])(?:[^"']*contract\/src\/index\.js|@edgecap\/contract)\1/gm,
-      'import "@edgecap/contract"',
-    );
+  const sf = ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest, true);
+  const edits: { start: number; end: number; text: string }[] = [];
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) {
+      const spec = stmt.moduleSpecifier;
+      if (spec && ts.isStringLiteral(spec) &&
+          (spec.text === "@edgecap/contract" || /contract\/src\/index\.js$/.test(spec.text))) {
+        edits.push({ start: spec.getStart(sf), end: spec.end, text: '"@edgecap/contract"' });
+      }
+    }
+  }
+  for (const edit of edits.reverse())
+    source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
+  return source;
 }
 
 async function collectTs(dir: string, base: string, out: string[]): Promise<void> {
@@ -792,15 +797,6 @@ async function inlineModule(
       expr: defaultExpr ?? "__default",
       origin: defaultOrigin,
     });
-  if (contractStar) {
-    for (const name of ["sql", "fail"])
-      if (!explicitReturns.some((e) => e.exported === name))
-        explicitReturns.push({
-          exported: name,
-          expr: name === "sql" ? "__contractSql" : "__contractFail",
-          origin: `@edgecap/contract:${name}`,
-        });
-  }
   {
     const seenExports = new Set<string>();
     for (const e of explicitReturns) {
@@ -817,6 +813,14 @@ async function inlineModule(
   const explicitNames = new Set(explicitReturns.map((e) => e.exported));
   const starCandidates = new Map<string, { expr: string; origin: string }[]>();
   const inheritedAmbiguities = new Set<string>();
+  if (contractStar) {
+    for (const name of ["sql", "fail"])
+      if (!explicitNames.has(name))
+        starCandidates.set(name, [{
+          expr: name === "sql" ? "__contractSql" : "__contractFail",
+          origin: `@edgecap/contract:${name}`,
+        }]);
+  }
   for (const { depRel, dep } of starDeps) {
     for (const name of dep.ambiguousExportNames) {
       if (!explicitNames.has(name)) inheritedAmbiguities.add(name);
@@ -835,16 +839,17 @@ async function inlineModule(
   const returns = [
     ...explicitReturns.map((e) => `${keyExpr(e.exported)}: ${e.expr}`),
     ...[...starCandidates.entries()]
-      .filter(([, list]) => list.length === 1)
+      .filter(([name, list]) => list.length === 1 && !inheritedAmbiguities.has(name))
       .map(([name, list]) => `${keyExpr(name)}: ${list[0]!.expr}`),
   ];
   const exportOrigins = new Map<string, string>();
   for (const e of explicitReturns) exportOrigins.set(e.exported, e.origin);
   for (const [name, list] of starCandidates)
-    if (list.length === 1) exportOrigins.set(name, list[0]!.origin);
+    if (list.length === 1 && !inheritedAmbiguities.has(name))
+      exportOrigins.set(name, list[0]!.origin);
   const nsName = `__mod_${seen.size}`;
   const code =
-    [...depCodes, `const ${nsName} = (() => {\n${prelude.join("\n")}\n${body}\nreturn { ${returns.join(", ")} };\n})();`].join("\n");
+    [...depCodes, `const ${nsName} = (() => {\n${prelude.join("\n")}\n${body}\nreturn Object.assign(Object.create(null), { ${returns.join(", ")} });\n})();`].join("\n");
   const inlined: InlinedModule = {
     ownNamespace: nsName,
     code,

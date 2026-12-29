@@ -499,19 +499,73 @@ export { getThing };
     })).rejects.toThrow(/ambiguous in .*outer/);
   });
 
-  it("contract star exports do not duplicate explicit local exports", async () => {
+  it("contract star and local stars follow native ambiguity and override rules", async () => {
+    const app = (barrel: string) => ({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": 'import { fail, handler } from "./barrel.js"; export const value = [fail(), handler()];',
+        "src/barrel.ts": `${barrel} export { handler } from "./local.js";`,
+        "src/local.ts": "export function fail() { return 'local'; } export function handler() { return 'handler'; }",
+        "src/other.ts": "export function fail() { return 'other'; }",
+      },
+    });
+    const emitted = {
+      code: 'import { value } from "../src/app.js"; export default { fetch: async () => Response.json({ value }) };',
+      validators: "export function validateInput() { return true; }",
+    };
+    const bundle = await bundleWorker(app('export * from "@edgecap/contract"; export { fail } from "./local.js";'), emitted);
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-contract-star-"));
+    try {
+      const path = join(dir, "bundle.mjs");
+      await writeFile(path, bundle);
+      const worker = (await import(pathToFileURL(path).href)).default as { fetch: (req: Request, env: object) => Promise<Response> };
+      await expect((await worker.fetch(new Request("http://local/"), {})).json())
+        .resolves.toEqual({ value: ["local", "handler"] });
+    } finally { await rm(dir, { recursive: true, force: true }); }
+    await expect(bundleWorker(app('export * from "@edgecap/contract"; export * from "./local.js"; export * from "./other.js";'), emitted))
+      .rejects.toThrow(/ambiguous in .*barrel/);
+  });
+
+  it("namespace exports omit inherited ambiguity but retain explicit overrides and prototype-safe names", async () => {
     const bundle = await bundleWorker({
       dir: "/tmp/edgecap-app", entry: "src/app.ts",
       files: {
-        "src/app.ts": 'export * from "@edgecap/contract"; export { fail } from "./local.js";',
-        "src/local.ts": "export function fail() { return 'local'; }",
+        "src/app.ts": 'import * as ns from "./outer.js"; import * as clean from "./left.js"; import { constructor as ctor, __proto__ as proto, prototype } from "./outer.js"; export const value = [ns.label, clean.constructor, clean.__proto__, ns.constructor, ns.__proto__, ctor, proto, prototype];',
+        "src/outer.ts": 'export * from "./inner.js"; export * from "./left.js"; export { constructor, __proto__, prototype } from "./own.js";',
+        "src/inner.ts": 'export * from "./left.js"; export * from "./right.js";',
+        "src/left.ts": 'export const label = "left";',
+        "src/right.ts": 'export const label = "right";',
+        "src/own.ts": 'export const constructor = "own-constructor"; export const __proto__ = "own-proto"; export const prototype = "own-prototype";',
       },
     }, {
-      code: "export default true;",
+      code: 'import { value } from "../src/app.js"; export default { fetch: async () => Response.json({ value }) };',
       validators: "export function validateInput() { return true; }",
     });
-    expect(bundle).toContain("__contractFail");
-    expect(bundle).not.toMatch(/duplicate export/);
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-namespace-"));
+    try {
+      const path = join(dir, "bundle.mjs"); await writeFile(path, bundle);
+      const worker = (await import(pathToFileURL(path).href)).default as { fetch: (req: Request, env: object) => Promise<Response> };
+      await expect((await worker.fetch(new Request("http://local/"), {})).json())
+        .resolves.toEqual({ value: [null, null, null, "own-constructor", "own-proto", "own-constructor", "own-proto", "own-prototype"] });
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("keeps contract-like lines inside handler template literal data unchanged", async () => {
+    const text = "first\nimport './contract/src/index.js';\nlast";
+    const bundle = await bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: { "src/app.ts": 'import { handler } from "./handler.js"; export const value = handler();',
+        "src/handler.ts": `export const handler = () => \`${text}\`;` },
+    }, {
+      code: 'import { value } from "../src/app.js"; export default { fetch: async () => new Response(value) };',
+      validators: "export function validateInput() { return true; }",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-template-normalize-"));
+    try {
+      const path = join(dir, "bundle.mjs"); await writeFile(path, bundle);
+      const worker = (await import(pathToFileURL(path).href)).default as { fetch: (req: Request, env: object) => Promise<Response> };
+      expect(await (await worker.fetch(new Request("http://local/"), {})).text()).toBe(text);
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   it("emits re-exported __proto__ as an own property", async () => {

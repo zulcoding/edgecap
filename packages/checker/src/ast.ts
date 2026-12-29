@@ -1888,7 +1888,7 @@ function collectExports(sf: ts.SourceFile): {
     } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly) {
       const spec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
         ? stmt.moduleSpecifier.text : undefined;
-      if (!stmt.exportClause && spec !== undefined) {
+      if (!stmt.exportClause && spec !== undefined && spec !== "@edgecap/contract") {
         starExports.push(spec); // export * from "..."
       } else if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
         for (const el of stmt.exportClause.elements) {
