@@ -470,6 +470,13 @@ function transformModuleBody(
     if (ts.isExportAssignment(stmt)) {
       if (stmt.isExportEquals)
         throw new CliError(`cannot bundle: export = unsupported in ${relPath}`);
+      if (ts.isIdentifier(stmt.expression)) {
+        // `export default label;` is a live binding to label, not a
+        // snapshot const: drop the statement, thunk reads label.
+        claimDefault(stmt.expression.text);
+        removeStatement(stmt);
+        continue;
+      }
       claimDefault(freshDefaultName);
       edits.push({ start: stmt.getStart(sf), end: stmt.getStart(sf), text: `const ${freshDefaultName} = ` });
       for (const child of stmt.getChildren(sf))
@@ -559,7 +566,7 @@ function loadContractHelpers(): Promise<string> {
     }
     // Namespace-wrapped: generated worker defines its own fail() helper.
     return (
-      `const __freeze = Object.freeze;\nconst __contract = (() => {\n${parts.join("\n")}\nreturn __freeze({ __proto__: null, sql, fail });\n})();\n` +
+      `const __contract = (() => {\n${parts.join("\n")}\nreturn Object.freeze({ __proto__: null, sql, fail });\n})();\n` +
       `const __contractSql = __contract.sql;\nconst __contractFail = __contract.fail;`
     );
   })();
@@ -588,6 +595,119 @@ const memberExpr = (ns: string, name: string): string =>
 const keyExpr = (name: string): string =>
   name === "__proto__" ? `[${JSON.stringify(name)}]` :
     IDENT_RE.test(name) ? name : JSON.stringify(name);
+
+/** Rewrite references to named/default import bindings to live
+ *  namespace member reads (ESM live bindings; a prelude const would
+ *  snapshot). Scope-aware: params, block declarations, catch and
+ *  var-hoisted names shadow the import and are left alone. */
+function rewriteLiveImports(
+  body: string,
+  live: Map<string, string>,
+  relPath: string,
+): string {
+  if (live.size === 0) return body;
+  const sf = parseJsModule(body, relPath);
+  const edits: { start: number; end: number; text: string }[] = [];
+  const isRef = (node: ts.Identifier): boolean => {
+    const p = node.parent;
+    if (ts.isPropertyAccessExpression(p) && p.name === node) return false;
+    if (ts.isPropertyAssignment(p) && p.name === node) return false;
+    if (ts.isShorthandPropertyAssignment(p)) return true;
+    if (
+      (ts.isVariableDeclaration(p) || ts.isParameter(p) ||
+        ts.isBindingElement(p) || ts.isFunctionDeclaration(p) ||
+        ts.isFunctionExpression(p) || ts.isClassDeclaration(p) ||
+        ts.isClassExpression(p) || ts.isMethodDeclaration(p) ||
+        ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p) ||
+        ts.isPropertyDeclaration(p) || ts.isEnumDeclaration(p) ||
+        ts.isImportSpecifier(p) || ts.isExportSpecifier(p) ||
+        ts.isNamespaceImport(p) || ts.isLabeledStatement(p) ||
+        ts.isBreakStatement(p) || ts.isContinueStatement(p)) &&
+      p.name === node
+    ) return false;
+    return true;
+  };
+  const blockNames = (stmts: readonly ts.Statement[]): Set<string> => {
+    const out = new Set<string>();
+    for (const stmt of stmts) {
+      if (ts.isVariableStatement(stmt) &&
+          !(stmt.declarationList.flags & ts.NodeFlags.BlockScoped) === false)
+        for (const d of stmt.declarationList.declarations) {
+          const names: string[] = [];
+          collectBindingNames(d.name, names);
+          for (const n of names) out.add(n);
+        }
+      else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+          stmt.name !== undefined)
+        out.add(stmt.name.text);
+    }
+    return out;
+  };
+  const varNames = (node: ts.Node, out: Set<string>): void => {
+    if (ts.isVariableDeclarationList(node) &&
+        !(node.flags & ts.NodeFlags.BlockScoped))
+      for (const d of node.declarations) {
+        const names: string[] = [];
+        collectBindingNames(d.name, names);
+        for (const n of names) out.add(n);
+      }
+    ts.forEachChild(node, (child) => {
+      if (!ts.isFunctionLike(child) && !ts.isClassDeclaration(child) &&
+          !ts.isClassExpression(child))
+        varNames(child, out);
+    });
+  };
+  const visit = (node: ts.Node, scopes: Set<string>[]): void => {
+    let pushed = 0;
+    if (ts.isFunctionLike(node)) {
+      const scope = new Set<string>();
+      for (const param of node.parameters) {
+        const names: string[] = [];
+        collectBindingNames(param.name, names);
+        for (const n of names) scope.add(n);
+      }
+      if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) &&
+          node.name !== undefined)
+        scope.add(node.name.text);
+      if (node.body !== undefined) varNames(node.body, scope);
+      scopes.push(scope); pushed++;
+    } else if (ts.isBlock(node) || ts.isCaseBlock(node)) {
+      scopes.push(blockNames(node.statements)); pushed++;
+    } else if (ts.isCatchClause(node) && node.variableDeclaration !== undefined) {
+      const names: string[] = [];
+      collectBindingNames(node.variableDeclaration.name, names);
+      scopes.push(new Set(names)); pushed++;
+    } else if (
+      (ts.isForStatement(node) || ts.isForInStatement(node) ||
+        ts.isForOfStatement(node)) &&
+      node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)
+    ) {
+      const scope = new Set<string>();
+      for (const d of node.initializer.declarations) {
+        const names: string[] = [];
+        collectBindingNames(d.name, names);
+        for (const n of names) scope.add(n);
+      }
+      scopes.push(scope); pushed++;
+    }
+    if (ts.isIdentifier(node) && live.has(node.text) &&
+        !scopes.some((s) => s.has(node.text)) && isRef(node)) {
+      const replacement = live.get(node.text)!;
+      const shorthand = ts.isShorthandPropertyAssignment(node.parent);
+      edits.push({
+        start: node.getStart(sf), end: node.end,
+        text: shorthand ? `${node.text}: ${replacement}` : replacement,
+      });
+    }
+    ts.forEachChild(node, (child) => visit(child, scopes));
+    while (pushed-- > 0) scopes.pop();
+  };
+  visit(sf, []);
+  let out = body;
+  for (const edit of edits.sort((a, b) => b.start - a.start))
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  return out;
+}
 
 /** Inline one app module + relative deps as namespace IIFE. Fail closed
  *  on anything except relative src modules and contract {sql, fail}.
@@ -625,8 +745,10 @@ async function inlineModule(
   // Decode \u escapes first: \u005f_mod_0$ is the identifier __mod_0$.
   const decoded = js.replace(
     /\\u\{([0-9a-fA-F]+)\}|\\u([0-9a-fA-F]{4})/g,
-    (_m, braced: string | undefined, plain: string | undefined) =>
-      String.fromCodePoint(parseInt(braced ?? plain!, 16)),
+    (m, braced: string | undefined, plain: string | undefined) => {
+      const cp = parseInt(braced ?? plain!, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    },
   );
   const sourceIdents = new Set(decoded.match(/[A-Za-z_$][\w$]*/g) ?? []);
   const extAliases = new Map<string, string>();
@@ -641,7 +763,18 @@ async function inlineModule(
     }
     return alias;
   };
+  // Capture an arbitrary top-level expression (evaluated outside the
+  // module IIFE) under a fresh alias, e.g. the namespace factory.
+  const extArg = (expr: string, base: string): string => {
+    let alias = base;
+    while (localNames.has(alias) || sourceIdents.has(alias) ||
+      [...extAliases.values()].includes(alias))
+      alias += "$";
+    extAliases.set(expr, alias);
+    return alias;
+  };
   const prelude: string[] = [];
+  const liveBindings = new Map<string, string>();
   const depCodes: string[] = [];
   // Local binding -> defining identity, so `export { imported }` and
   // star re-exports keep ESM ambiguity semantics (same binding via two
@@ -714,7 +847,7 @@ async function inlineModule(
           throw new CliError(
             `cannot bundle: "${b.imported}" is not exported by ${depRel} (imported from ${relPath})`,
           );
-        prelude.push(`const ${b.local} = ${memberExpr(depNs, b.imported)};`);
+        liveBindings.set(b.local, memberExpr(depNs, b.imported));
         addLocal(b.local, dep.exportOrigins.get(b.imported) ?? `${depRel}:${b.imported}`);
       }
       if (imp.defaultBinding) {
@@ -722,7 +855,7 @@ async function inlineModule(
           throw new CliError(
             `cannot bundle: ${depRel} has no default export (imported from ${relPath})`,
           );
-        prelude.push(`const ${imp.defaultBinding} = ${depNs}.default;`);
+        liveBindings.set(imp.defaultBinding, `${depNs}.default`);
         addLocal(
           imp.defaultBinding,
           dep.exportOrigins.get("default") ?? `${depRel}:default`,
@@ -827,7 +960,7 @@ async function inlineModule(
     }
     explicitReturns.push({
       exported: e.exported,
-      expr,
+      expr: liveBindings.get(expr) ?? expr,
       origin: e.local === "default"
         ? defaultOrigin
         : (localOrigins.get(e.local) ?? `${relPath}:${e.local}`),
@@ -836,7 +969,8 @@ async function inlineModule(
   if (hasDefault)
     explicitReturns.push({
       exported: "default",
-      expr: defaultExpr ?? "__default",
+      expr: liveBindings.get(defaultExpr ?? "__default") ??
+        defaultExpr ?? "__default",
       origin: defaultOrigin,
     });
   {
@@ -892,7 +1026,7 @@ async function inlineModule(
   // Getters, not snapshots: exported let/function reassignment by an
   // updater must be visible through the namespace (ESM live binding).
   const returns = [
-    ...explicitReturns.map((e) => `get ${keyExpr(e.exported)}() { return ${e.expr}; }`),
+    ...explicitReturns.map((e) => `${keyExpr(e.exported)}: () => ${e.expr}`),
     // Unsupported contract names are omitted from the namespace
     // value (matching the direct __contract namespace, sql/fail
     // only) so spread/keys reading supported names works; named
@@ -900,7 +1034,7 @@ async function inlineModule(
     ...[...starCandidates.entries()]
       .filter(([name, list]) => list.length === 1 && !inheritedAmbiguities.has(name) &&
         !list[0]!.unsupported)
-      .map(([name, list]) => `get ${keyExpr(name)}() { return ${list[0]!.expr}; }`),
+      .map(([name, list]) => `${keyExpr(name)}: () => ${list[0]!.expr}`),
   ];
   const exportOrigins = new Map<string, string>();
   for (const e of explicitReturns) exportOrigins.set(e.exported, e.origin);
@@ -910,13 +1044,29 @@ async function inlineModule(
       if (list[0]!.unsupported) unsupportedExportNames.add(name);
     }
   const nsName = `__mod_${seen.size}`;
-  const freezeRef = extRef("__freeze"); // allocate before param list emission
+  // Module-namespace exotic emulation: live thunk entries behind a
+  // Proxy reporting data descriptors (value/writable/enumerable,
+  // non-configurable), frozen against writes, null prototype,
+  // Symbol.toStringTag "Module". Factory is captured as an IIFE
+  // argument evaluated at bundle top level, so no generated helper
+  // name can capture an ambient user reference.
+  const nsFactory = extArg(
+    `(e) => { const t = { __proto__: null }; ` +
+    `for (const k of Object.keys(e)) Object.defineProperty(t, k, ` +
+    `{ value: undefined, writable: true, enumerable: true, configurable: false }); ` +
+    `const has = (p) => Object.prototype.hasOwnProperty.call(e, p); ` +
+    `return new Proxy(t, { ` +
+    `get: (_t, p) => p === Symbol.toStringTag ? "Module" : has(p) ? e[p]() : undefined, ` +
+    `has: (_t, p) => has(p), ownKeys: () => Object.keys(e), ` +
+    `getOwnPropertyDescriptor: (_t, p) => has(p) ? ` +
+    `{ value: e[p](), writable: true, enumerable: true, configurable: false } : undefined, ` +
+    `set: () => false, defineProperty: () => false, ` +
+    `deleteProperty: () => false, setPrototypeOf: () => false }); }`,
+    "__ns",
+  );
+  const liveBody = rewriteLiveImports(body, liveBindings, relPath);
   const code =
-    // Null-prototype namespace via literal __proto__ setter: no Object
-    // intrinsic is referenced inside module scope, so a user binding
-    // named Object cannot shadow/break namespace construction. A real
-    // __proto__ export uses a computed key (own property) via keyExpr.
-    [...depCodes, `const ${nsName} = ((${[...extAliases.values()].join(", ")}) => {\n${prelude.join("\n")}\n${body}\nreturn ${freezeRef}({ __proto__: null, ${returns.join(", ")} });\n})(${[...extAliases.keys()].join(", ")});`].join("\n");
+    [...depCodes, `const ${nsName} = ((${[...extAliases.values()].join(", ")}) => {\n${prelude.join("\n")}\n${liveBody}\nreturn ${nsFactory}({ __proto__: null, ${returns.join(", ")} });\n})(${[...extAliases.keys()].join(", ")});`].join("\n");
   const inlined: InlinedModule = {
     ownNamespace: nsName,
     code,

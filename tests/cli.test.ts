@@ -633,6 +633,20 @@ export { getThing };
       "src/barrel.ts": 'export { label } from "./dep.js"; const __mod_0 = { label: "shadow" }; export const ambient = \\u005f_mod_0$;',
       "src/dep.ts": '(globalThis as Record<string, unknown>).__mod_0$ = "host"; export const label = "dependency";',
     })).resolves.toEqual({ value: ["dependency", "host"] });
+    // Named + default imports are live bindings too; descriptor data.
+    await expect(run({
+      "src/app.ts": 'import label, { rename } from "./dep.js"; import * as ns from "./dep.js"; rename(); const d = Object.getOwnPropertyDescriptor(ns, "label"); export const value = [label.name, ns.label.name, d?.value?.name, d?.writable, d?.configurable, Object.getPrototypeOf(ns), ns[Symbol.toStringTag]];',
+      "src/dep.ts": "export let label = function label() {}; export const rename = () => { label = function renamed() {}; }; export default label;",
+    })).resolves.toEqual({ value: ["renamed", "renamed", "renamed", true, false, null, "Module"] });
+    // Invalid unicode-looking literal text does not abort bundling.
+    await expect(run({
+      "src/app.ts": 'export const value = "\\\\u{110000}";',
+    })).resolves.toEqual({ value: "\\u{110000}" });
+    // Ambient __freeze reference not captured by generated helper.
+    await expect(run({
+      "src/app.ts": 'import "./dep.js"; export const value = typeof __freeze;',
+      "src/dep.ts": '(globalThis as Record<string, unknown>).__freeze = "host"; export const x = 1;',
+    })).resolves.toEqual({ value: "string" });
     // Generated-worker import of unsupported sole s rejects early.
     await expect(bundleWorker({
       dir: "/tmp/edgecap-app", entry: "src/app.ts",
