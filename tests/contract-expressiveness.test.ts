@@ -944,6 +944,29 @@ describe("checker: EC115 invalid combos, EC206 relaxed CSRF warning", () => {
     }
   });
 
+  it.each([
+    ["disjoint handler", "handler", true],
+    ["fail collision with contract star", "fail", false],
+  ] as const)("checker and extractor agree on contract-star barrel: %s", (_label, name, valid) => {
+    const entry = "src/app.ts";
+    const files = {
+      [entry]: routeSrc("status: 204,", "s.obj({})", `(barrel)["${name}"]`).replace(
+        "export const app =", `import * as barrel from "./barrel.js";\nexport default`),
+      "src/barrel.ts": `export * from "@edgecap/contract"; export * from "./handlers.js";`,
+      "src/handlers.ts": `export function ${name}() { return undefined; }`,
+    };
+    const extracted = extractManifest({ entry, files });
+    const checked = checkSourceFiles({ files: Object.entries(files).map(([path, source]) => ({ path, source })) });
+    expect(extracted.ok).toBe(valid);
+    expect(checked.ok).toBe(valid);
+    if (!valid) {
+      expect(extracted.diagnostics).toEqual([expect.objectContaining({
+        code: "EC009", message: expect.stringMatching(/fail.*ambiguous/),
+      })]);
+      expect(checked.diagnostics.map((d) => d.code)).toContain("EC110");
+    }
+  });
+
   it("does not forward default from a star export", () => {
     const entry = "src/app.ts";
     const files = {

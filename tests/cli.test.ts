@@ -550,6 +550,26 @@ export { getThing };
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
+  it("namespace construction survives a user binding named Object", async () => {
+    const bundle = await bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": 'import * as ns from "./mod.js"; export const value = [ns.Object, ns.constructor, ns.__proto__];',
+        "src/mod.ts": "const Object = 42; export { Object };",
+      },
+    }, {
+      code: 'import { value } from "../src/app.js"; export default { fetch: async () => Response.json({ value }) };',
+      validators: "export function validateInput() { return true; }",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-object-shadow-"));
+    try {
+      const path = join(dir, "bundle.mjs"); await writeFile(path, bundle);
+      const worker = (await import(pathToFileURL(path).href)).default as { fetch: (req: Request, env: object) => Promise<Response> };
+      await expect((await worker.fetch(new Request("http://local/"), {})).json())
+        .resolves.toEqual({ value: [42, null, null] });
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   it("keeps contract-like lines inside handler template literal data unchanged", async () => {
     const text = "first\nimport './contract/src/index.js';\nlast";
     const bundle = await bundleWorker({

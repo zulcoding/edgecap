@@ -415,11 +415,12 @@ class Extractor {
           }
         } else if (stmt.exportClause && ts.isNamespaceExport(stmt.exportClause)) {
           addExport(stmt.exportClause.name.text, { kind: "opaque" });
-        } else if (!stmt.exportClause && specifier !== undefined &&
-                   specifier !== CONTRACT_PACKAGE) {
-          // Contract runtime exports are modeled by the bundler; they must
-          // not make unrelated relative star bindings unprovable here.
-          mod.starExports.push(target);
+        } else if (!stmt.exportClause && specifier !== undefined) {
+          // Contract star keeps its sentinel: CONTRACT_EXPORTS names
+          // participate in star ambiguity (findExport), disjoint
+          // relative-star bindings stay provable, collisions agree
+          // with checker/bundler instead of being ignored wholesale.
+          mod.starExports.push(specifier === CONTRACT_PACKAGE ? CONTRACT_PACKAGE : target);
         }
       } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
         addExport("default", { kind: "expr", expr: stmt.expression });
@@ -474,7 +475,11 @@ class Extractor {
       let found: Extract<ExportBinding, object> | undefined;
       let unproven = false;
       for (const target of mod.starExports) {
-        const candidate = target === null ? null : this.findExport(target, name, seen);
+        const candidate = target === CONTRACT_PACKAGE
+          ? (CONTRACT_EXPORTS.has(name)
+            ? { file: CONTRACT_PACKAGE, entry: { kind: "opaque" as const } }
+            : undefined)
+          : target === null ? null : this.findExport(target, name, seen);
         if (candidate === undefined) continue;
         if (candidate === AMBIGUOUS_EXPORT) return AMBIGUOUS_EXPORT;
         if (candidate === null) {

@@ -662,6 +662,26 @@ export const r = route({ method: "GET", path: "/x", auth: "public",
         .toContain("EC110");
     });
 
+    it("contract star: disjoint local handler resolves, fail collision ambiguous", () => {
+      const barrel = `export * from "@edgecap/contract"; export * from "./handlers.js";`;
+      const disjoint: SourceFileInput[] = [
+        appWith("listProducts", `import { listProducts } from "./index.js";`),
+        { path: "src/index.ts", source: barrel },
+        cleanHandlers,
+      ];
+      expect(checkSourceFiles({ files: disjoint }).diagnostics).toEqual([]);
+      // Local `fail` collides with contract `fail`: ESM omits the name,
+      // so the checker must not resolve it as the local handler.
+      const collision: SourceFileInput[] = [
+        appWith("fail", `import { fail } from "./index.js";`),
+        { path: "src/index.ts", source: barrel },
+        { path: "src/handlers.ts",
+          source: `export async function fail(ctx) { return { items: [] }; }` },
+      ];
+      expect(checkSourceFiles({ files: collision }).diagnostics.map((d) => d.code))
+        .toContain("EC110");
+    });
+
     it("default-export handler resolves; nested-scope named handler rejected (shadowing)", () => {
       const def: SourceFileInput[] = [
         appWith("listProducts", `import listProducts from "./handlers.js";`),

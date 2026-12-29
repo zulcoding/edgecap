@@ -849,7 +849,11 @@ async function inlineModule(
       exportOrigins.set(name, list[0]!.origin);
   const nsName = `__mod_${seen.size}`;
   const code =
-    [...depCodes, `const ${nsName} = (() => {\n${prelude.join("\n")}\n${body}\nreturn Object.assign(Object.create(null), { ${returns.join(", ")} });\n})();`].join("\n");
+    // Null-prototype namespace via literal __proto__ setter: no Object
+    // intrinsic is referenced inside module scope, so a user binding
+    // named Object cannot shadow/break namespace construction. A real
+    // __proto__ export uses a computed key (own property) via keyExpr.
+    [...depCodes, `const ${nsName} = (() => {\n${prelude.join("\n")}\n${body}\nreturn { __proto__: null, ${returns.join(", ")} };\n})();`].join("\n");
   const inlined: InlinedModule = {
     ownNamespace: nsName,
     code,

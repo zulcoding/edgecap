@@ -102,6 +102,10 @@ export const FREE_EXTERNAL_SUBREQUESTS = 50;
 export const FREE_INTERNAL_SUBREQUESTS = 1000;
 
 const ALLOWED_PACKAGES = new Set(["hono", "@edgecap/contract", "@edgecap/checker"]);
+/** Actual @edgecap/contract export names, modeled for star-export
+ *  resolution so checker/compiler/bundler agree on collision vs
+ *  disjoint names (unsupported runtime exports still fail closed). */
+const CONTRACT_EXPORTS = new Set(["defineApp", "route", "s", "fail", "sql"]);
 const DB_METHODS = new Set(["prepare", "exec", "query", "run", "all", "first", "batch"]);
 const BODY_METHODS = new Set(["json", "text", "arrayBuffer", "formData", "blob"]);
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options", "all"]);
@@ -1888,7 +1892,10 @@ function collectExports(sf: ts.SourceFile): {
     } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly) {
       const spec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
         ? stmt.moduleSpecifier.text : undefined;
-      if (!stmt.exportClause && spec !== undefined && spec !== "@edgecap/contract") {
+      if (!stmt.exportClause && spec !== undefined) {
+        // Includes @edgecap/contract: its export names participate in
+        // star ambiguity exactly like a relative barrel (see
+        // findExportBinding), never ignored wholesale.
         starExports.push(spec); // export * from "..."
       } else if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
         for (const el of stmt.exportClause.elements) {
@@ -2023,7 +2030,11 @@ function findExportBinding(
     if (name === "default") return undefined;
     let found: ExportBinding;
     for (const spec of mod.starExports) {
-      const candidate = follow(spec, name);
+      const candidate: ExportBinding = spec === "@edgecap/contract"
+        ? (CONTRACT_EXPORTS.has(name)
+          ? { mod, entry: { spec, original: name } }
+          : undefined)
+        : follow(spec, name);
       if (candidate === undefined) continue;
       if (candidate === null) return null;
       if (found && (found.mod !== candidate.mod ||
