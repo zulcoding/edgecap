@@ -297,7 +297,7 @@ describe("local e2e vertical slice: UMKM fixture (no live Cloudflare)", () => {
           website: "",
         }),
       });
-      expect(inquiry.status).toBe(200);
+      expect(inquiry.status).toBe(201);
       expect(((await inquiry.json()) as { ok: boolean }).ok).toBe(true);
       const honeypot = await dev.fetch("/api/inquiries", {
         method: "POST",
@@ -309,7 +309,7 @@ describe("local e2e vertical slice: UMKM fixture (no live Cloudflare)", () => {
           website: "https://spam.example",
         }),
       });
-      expect(honeypot.status).toBe(200);
+      expect(honeypot.status).toBe(201);
       expect(((await honeypot.json()) as { ok: boolean }).ok).toBe(true);
       const stored = await dev.db
         .prepare("SELECT name, contact FROM inquiries ORDER BY id")

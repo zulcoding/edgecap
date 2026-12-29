@@ -367,6 +367,7 @@ describe("LLMS.md drift", () => {
       path: r.path,
       auth: typeof r.auth === "object" ? r.auth.role : r.auth,
       cache: r.cache === "none" ? "none" : "browser",
+      status: r.status ?? 200,
     }));
     expect(actual).toEqual(UMKM_API_ROUTES.map((r) => ({ ...r })));
   });

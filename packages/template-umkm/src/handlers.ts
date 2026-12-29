@@ -204,7 +204,8 @@ export async function deleteProduct(ctx: DeleteProductContext) {
   if (repo === null) return fail(503, "repository_unavailable");
   const changed = await repo.deleteOwnerProduct(ctx.user.id, ctx.input.params.id);
   if (changed === 0) return fail(404, "product_not_found");
-  return { ok: true };
+  // 204 No Content (declared in app.ts): no body to return.
+  return undefined;
 }
 
 export async function uploadMedia(ctx: UploadMediaContext) {
@@ -214,12 +215,11 @@ export async function uploadMedia(ctx: UploadMediaContext) {
   const file = ctx.input.body.file;
   const validation = validateMedia(file.bytes, file.type);
   if (!validation.ok) {
-    // validateMedia carries the true 413/415; the contract
-    // problem-status set has no 413/415 yet, so the generated
-    // worker maps these codes to 413/415 on the wire and
-    // the streaming body cap already rejects >256 KiB as 413
-    // before this handler runs.
-    return fail(422, validation.code);
+    // validateMedia carries the true status: 413 too large,
+    // 415 unsupported/corrupt. The streaming body cap may already
+    // have rejected an oversized wire body as 413 before this
+    // handler runs; either way the wire status is honest.
+    return fail(validation.status, validation.code);
   }
   const mediaId = await repo.putMedia({
     id: deps.newId(),

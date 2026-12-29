@@ -20,6 +20,36 @@ authoring time with a fail-closed checker, a zero-runtime contract, a
 deterministic compiler, and a zero-account local preview with quota
 simulation.
 
+## Contract expressiveness
+
+Defaults are the safe historical behavior; every relaxation is an
+explicit, checker-visible declaration:
+
+- `status: 201 | 202 | 204` on a route declares the success status
+  (omitted = 200). 204 requires `output: s.obj({})`, sends no body,
+  and the generated client resolves `undefined`. Redirects are not
+  expressible yet (no `Location` in the contract).
+- `errorShape: "error"` (per app in `defineApp`, overridable per
+  route) emits `{ error: code, detail?, diagnostics? }` as JSON for
+  handler `fail()`, validation, auth, and CSRF errors alike. The
+  default remains RFC 9457 `application/problem+json`. The generated
+  client's `EdgecapProblemError` parses both envelopes.
+- `csrf: "same-origin-or-absent"` (per app/route) relaxes the strict
+  cookie-mutation CSRF default: an absent `Origin` is allowed only
+  when `Sec-Fetch-Site` is absent/`same-origin`/`none`; cross-site
+  `Origin`/`Sec-Fetch-Site` is still rejected. With both headers
+  absent a forged cross-site form post is indistinguishable from a
+  non-browser client — that is the documented trade-off, and the
+  checker warns (EC206) wherever the relaxed policy is declared.
+- `fail()` accepts an audited status allowlist including 413/415
+  (plus 405/406/408/410/412/428/431/502/504), so media handlers
+  report the true status instead of collapsing to 422. Generated
+  file validation does the same on the wire: decoded oversize is
+  413 (`payload_too_large`), unsupported/mismatched media type is
+  415 (`unsupported_media_type`), other validation stays 422, and
+  a warm edge-cache entry whose status differs from the route's
+  declared status is treated as a miss, never served.
+
 ## Layout
 
 ```

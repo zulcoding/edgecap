@@ -6,7 +6,8 @@
  * same routes with handlers that inject `repo`/`deps` into the
  * capability ctx. Route policy/schemas are copied from the static
  * descriptors, so the two forms cannot drift in method/path/auth/
- * cache/budget/input/output — only the repository source differs
+ * cache/budget/input/output/status/errorShape/csrf and the app-level
+ * errorShape/csrf — only the repository source differs
  * (injected repo here, `ctx.db` D1 adapter in the generated Worker).
  */
 import { defineApp, route } from "../../contract/src/index.js";
@@ -25,5 +26,9 @@ export function createUmkmApp(
         handler({ ...(ctx as Record<string, unknown>), repo, deps }),
     } as never);
   });
-  return defineApp({ routes: routes as never }) as typeof umkmApp;
+  return defineApp({
+    routes: routes as never,
+    ...(umkmApp.errorShape === undefined ? {} : { errorShape: umkmApp.errorShape }),
+    ...(umkmApp.csrf === undefined ? {} : { csrf: umkmApp.csrf }),
+  }) as typeof umkmApp;
 }

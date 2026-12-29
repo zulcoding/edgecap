@@ -65,10 +65,16 @@ Images only, <= 256 KiB: JPEG/PNG/WebP sniffed from magic bytes (declared
 MIME must match), header-parsed dimensions capped at 8192px per side and
 16.7M pixels, trailing-data polyglots rejected (PNG ends at IEND, JPEG
 at EOI, WebP RIFF size exact). No SVG/PDF/GIF/AVIF in v1. Oversize is
-413, unsupported/corrupt is 415 at the validation layer; the contract
-problem-status set has no 413/415 yet, so the generated worker (#9) maps
-the media codes to those statuses on the wire, and the streaming body
-cap rejects > 256 KiB before the handler runs. This is header validation,
+413 and unsupported/corrupt is 415 on the wire at every layer: the
+generated file validator maps decoded oversize to 413 and
+unsupported/mismatched type or magic to 415 before the handler (zero
+length/malformed base64 stays 422, auth still runs before the body),
+the handler returns `fail(validation.status, validation.code)` for
+deeper media checks, and the streaming body cap may reject an
+oversized wire body as 413 before validation.
+Inquiry creation and media upload declare `status: 201`; product
+deletion declares `status: 204` with `output: s.obj({})` and no body.
+Error shape and CSRF keep the defaults (RFC 9457 problem, strict). This is header validation,
 not a full decode; blobs are served with the sniffed type, `nosniff`,
 and a sandbox CSP, never inline on the platform origin.
 

@@ -61,6 +61,13 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** An empty object schema is the only output allowed on a 204 route. */
+function isEmptyObjectSchema(schema: unknown): boolean {
+  if (!isRecord(schema) || schema.kind !== "obj" || !isRecord(schema.shape)) return false;
+  const proto = Object.getPrototypeOf(schema.shape);
+  return (proto === Object.prototype || proto === null) && Reflect.ownKeys(schema.shape).length === 0;
+}
+
 function boundIssues(
   label: string, schema: ManifestSchema, integer: boolean, nonNegative: boolean,
   issues: string[],
@@ -150,7 +157,7 @@ export function schemaIssues(
     }
     case "opt":
       if (schema.inner === undefined) issues.push(`${label}: s.opt requires inner`);
-      else if (schema.inner.kind === "opt") issues.push(`${label}: s.opt cannot wrap s.opt`);
+      else if (schema.inner?.kind === "opt") issues.push(`${label}: s.opt cannot wrap s.opt`);
       else issues.push(...schemaIssues(schema.inner, label, mode, depth + 1));
       break;
     case "file": {
@@ -182,15 +189,50 @@ export function manifestSchemaIssues(manifest: Manifest): string[] {
       manifest.routes.length === 0) {
     return ["manifest must be version 1 with at least one route"];
   }
+  if (manifest.errorShape !== undefined && manifest.errorShape !== "error" &&
+      manifest.errorShape !== "problem") {
+    issues.push(`manifest errorShape must be "problem" or "error", got ${JSON.stringify(manifest.errorShape)}`);
+  }
   const seen = new Set<string>();
   for (const route of manifest.routes) {
+    if (!isRecord(route)) {
+      issues.push("manifest route must be an object");
+      continue;
+    }
     const key = `${route.method} ${route.path}`;
     if (seen.has(key)) issues.push(`${key}: duplicate route`);
     seen.add(key);
+    // Expressiveness fields fail closed on a forged manifest too:
+    // an unknown status/shape/policy must never reach emission.
+    if (route.status !== undefined &&
+        route.status !== 200 && route.status !== 201 &&
+        route.status !== 202 && route.status !== 204) {
+      issues.push(`${key}: status must be one of 200, 201, 202, 204, got ${JSON.stringify(route.status)}`);
+    }
+    if (route.status === 204 && !isEmptyObjectSchema(route.output)) {
+      issues.push(`${key}: status 204 requires output s.obj({}) (no body)`);
+    }
+    if (route.errorShape !== undefined && route.errorShape !== "problem" &&
+        route.errorShape !== "error") {
+      issues.push(`${key}: errorShape must be "problem" or "error", got ${JSON.stringify(route.errorShape)}`);
+    }
+    if (route.csrf !== undefined && route.csrf !== "strict" &&
+        route.csrf !== "same-origin-or-absent") {
+      issues.push(`${key}: csrf must be "strict" or "same-origin-or-absent", got ${JSON.stringify(route.csrf)}`);
+    }
+    // input/output are required manifest fields: a forged/JSON manifest
+    // omitting either must fail here with a structured issue, never a
+    // raw TypeError from client/worker emission dereferencing them.
+    if (!isRecord(route.input)) {
+      issues.push(`${key}: input is required (object with optional params/query/body)`);
+    }
+    if (route.output === undefined) {
+      issues.push(`${key}: output is required (s.obj({}) for a 204 route)`);
+    }
     for (const section of ["params", "query"] as const) {
       const schema = route.input?.[section];
       if (schema !== undefined) {
-        if (schema.kind !== "obj") issues.push(`${key} input.${section} must be s.obj`);
+        if (schema?.kind !== "obj") issues.push(`${key} input.${section} must be s.obj`);
         issues.push(...schemaIssues(schema, `${key} ${section}`, "string"));
       }
     }
@@ -408,7 +450,11 @@ class Codegen {
           `  }`,
           `  const type = v["type"];`,
           `  const allowedTypes = new Set(${q(types)});`,
-          `  if (typeof type !== "string" || !allowedTypes.has(type)) {`,
+          `  const typeAllowed = typeof type === "string" && allowedTypes.has(type);`,
+          `  if (typeof type !== "string") {`,
+          `    __edgecap_validators_fail(d, "EC_VAL_TYPE", p + ".type", "expected a MIME type string", ${q(`set type to one of: ${types.join(", ")}`)});`,
+          `    bad = true;`,
+          `  } else if (!typeAllowed) {`,
           `    __edgecap_validators_fail(d, "EC_VAL_FILE_TYPE", p + ".type", ${q(`expected one of: ${types.join(", ")}`)}, ${q(`send an image of type: ${types.join(", ")}`)});`,
           `    bad = true;`,
           `  }`,
@@ -417,22 +463,15 @@ class Codegen {
           `    __edgecap_validators_fail(d, "EC_VAL_TYPE", p + ".data", "expected canonical base64 string", "base64-encode the file bytes");`,
           `    return __edgecap_validators_FAIL;`,
           `  }`,
-          // Canonical base64 length ceiling checked before decoding so
-          // an oversize payload never allocates the decoded buffer.
-          `  const maxEncoded = ${4 * Math.ceil((schema.max as number) / 3)};`,
-          `  if (data.length > maxEncoded) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
-          `    return __edgecap_validators_FAIL;`,
-          `  }`,
+          // Prove canonical encoding and exact decoded length before
+          // allocating; malformed data is never a decoded oversize.
+          `  const size = __edgecap_validators_base64Size(data);`,
+          `  if (size === null) return __edgecap_validators_fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
+          `  if (size > ${schema.max}) return __edgecap_validators_fail(d, "EC_VAL_FILE_TOO_LARGE", p + ".data", ${q(`file exceeds ${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
+          `  if (size === 0) return __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", "file must be at least 1 byte", "send a non-empty image file");`,
           `  const bytes = __edgecap_validators_decodeBase64(data);`,
-          `  if (bytes === null) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
-          `    return __edgecap_validators_FAIL;`,
-          `  }`,
-          `  if (bytes.length < 1 || bytes.length > ${schema.max}) {`,
-          `    __edgecap_validators_fail(d, "EC_VAL_FILE_SIZE", p + ".data", ${q(`file must be 1..${schema.max} bytes`)}, ${q(`send an image of at most ${schema.max} bytes`)});`,
-          `    bad = true;`,
-          `  } else if (!bad && !__edgecap_validators_magicMatches(type as string, bytes)) {`,
+          `  if (bytes === null) return __edgecap_validators_fail(d, "EC_VAL_FORMAT", p + ".data", "data is not canonical base64", "re-encode with standard base64 including padding");`,
+          `  if (typeAllowed && !__edgecap_validators_magicMatches(type, bytes)) {`,
           `    __edgecap_validators_fail(d, "EC_VAL_FILE_MAGIC", p + ".data", "file bytes do not match the declared image type", "send real image bytes matching the declared type; renamed or polyglot files are rejected");`,
           `    bad = true;`,
           `  }`,
@@ -500,7 +539,26 @@ const __edgecap_validators_FAIL: unique symbol = Symbol("edgecap.validation.fail
 const __edgecap_validators_MAX_DIAGNOSTICS = 20;
 
 function __edgecap_validators_fail(d: __edgecap_validators_Diag, code: string, path: string, reason: string, suggestedFix: string): typeof __edgecap_validators_FAIL {
-  if (d.length < __edgecap_validators_MAX_DIAGNOSTICS) d.push({ code, path, reason, suggestedFix });
+  // File diagnostics carry the wire status (413 over 415 over other
+  // file errors over non-file): at the cap a higher-status diagnostic
+  // displaces the lowest-status retained one instead of being
+  // truncated away, so retention never changes status selection —
+  // the highest-status diagnostic seen is always retained.
+  const rank = (c: string): number =>
+    c === "EC_VAL_FILE_TOO_LARGE" ? 3
+    : c === "EC_VAL_FILE_TYPE" || c === "EC_VAL_FILE_MAGIC" ? 2
+    : c.startsWith("EC_VAL_FILE_") ? 1 : 0;
+  if (d.length < __edgecap_validators_MAX_DIAGNOSTICS) {
+    d.push({ code, path, reason, suggestedFix });
+  } else if (rank(code) > 0) {
+    let lowest = 0;
+    for (let i = 1; i < d.length; i++) {
+      if (rank(d[i]!.code) <= rank(d[lowest]!.code)) lowest = i;
+    }
+    if (rank(code) > rank(d[lowest]!.code)) {
+      d[lowest] = { code, path, reason, suggestedFix };
+    }
+  }
   return __edgecap_validators_FAIL;
 }
 
@@ -514,7 +572,7 @@ function __edgecap_validators_has(v: Record<string, unknown>, key: string): bool
   return Object.prototype.hasOwnProperty.call(v, key);
 }
 
-function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
+function __edgecap_validators_base64Size(data: string): number | null {
   if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return null;
   // Canonical form only, checked in O(1) at the tail: with one "="
   // the last meaningful char carries 2 unused bits, with "==" it
@@ -522,13 +580,17 @@ function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
   // (Re-encoding the whole payload to compare cost ~19ms CPU at
   // 256KiB in the 2026-12-26 live spike -- over the 10ms Free
   // limit by itself. Alphabet/padding shape is proven by the regex
-  // above; atob below rejects anything else.)
+  // above.)
   const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
   if (pad > 0) {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const lastValue = alphabet.indexOf(data[data.length - pad - 1] as string);
     if (lastValue < 0 || (lastValue & (pad === 1 ? 0b11 : 0b1111)) !== 0) return null;
   }
+  return (data.length / 4) * 3 - pad;
+}
+
+function __edgecap_validators_decodeBase64(data: string): Uint8Array | null {
   // Native decode where the runtime offers it (workerd does):
   // strict last-chunk handling also rejects non-canonical padding
   // bits. The regex above already rejected whitespace/alternate

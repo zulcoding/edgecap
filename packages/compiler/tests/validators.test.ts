@@ -310,7 +310,7 @@ describe("compiled validators", () => {
       [{ name: "../a.jpg", type: "image/jpeg", data: b64(jpeg()) }, "EC_VAL_FILE_NAME"],
       [{ name: "a.jpg", type: "image/jpeg", data: "not!base64" }, "EC_VAL_FORMAT"],
       [{ name: "a.jpg", type: "image/jpeg", data: b64(jpeg()).replace(/=$/, "") }, "EC_VAL_FORMAT"],
-      [{ name: "a.jpg", type: "image/jpeg", data: b64(new Uint8Array(262145)) }, "EC_VAL_FILE_SIZE"],
+      [{ name: "a.jpg", type: "image/jpeg", data: b64(new Uint8Array(262145)) }, "EC_VAL_FILE_TOO_LARGE"],
       [{ name: "a.jpg", type: "image/jpeg", data: b64(jpeg()), extra: 1 }, "EC_VAL_UNKNOWN_KEY"],
       // Polyglot: valid JPEG head, trailing payload after EOI.
       [{ name: "a.jpg", type: "image/jpeg", data: b64(new Uint8Array([...jpeg(), 0x3c, 0x73])) },

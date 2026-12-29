@@ -211,7 +211,7 @@ const encodeMedia = (data: string) => JSON.stringify({ file: { name: "kopi.png",
 async function expectMediaStored(
   dev: DevHandle, res: Response, bytes: Buffer, before: Awaited<ReturnType<typeof mediaRows>>,
 ) {
-  expect(res.status).toBe(200);
+  expect(res.status).toBe(201);
   const { mediaId, mime } = await res.json() as { mediaId: string; mime: string };
   expect(mediaId).toEqual(expect.any(String));
   expect(mediaId).not.toBe("");
@@ -262,7 +262,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
         method: "POST", headers: jsonHeaders, body,
       });
       const inquiry = await postInquiry(JSON.stringify(inquiryInput));
-      expect(inquiry.status).toBe(200);
+      expect(inquiry.status).toBe(201);
       expect(await inquiry.json()).toEqual({ ok: true });
       const inquiries = await inquiryRows(dev);
       expect(inquiries).toEqual([{
@@ -274,7 +274,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       const honeypot = await postInquiry(JSON.stringify({
         name: "Bot", contact: "bot", message: "spam", website: "https://spam.example",
       }));
-      expect(honeypot.status).toBe(200);
+      expect(honeypot.status).toBe(201);
       expect(await honeypot.json()).toEqual({ ok: true });
       expect(await inquiryRows(dev)).toEqual(inquiries);
       await expectProblem(await postInquiry("{not json"), 400, "invalid_json");
@@ -336,7 +336,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       expect(firstBody.length).toBeLessThanOrEqual(MEDIA_WIRE_LIMIT);
       const first = await expectMediaStored(dev, await postMedia(firstBody), png200k, beforeMedia);
       const reupload = await postMedia(firstBody);
-      expect(reupload.status).toBe(200);
+      expect(reupload.status).toBe(201);
       expect(await reupload.json()).toEqual({ mediaId: first.mediaId, mime: "image/png" });
       expectMediaRowsUnchanged(await mediaRows(dev), first.rows);
       // Same metadata and size, different pixels: only byte-identical files dedupe.
@@ -349,7 +349,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       expect(oversized).toHaveLength(limitBody.length);
       expect(oversized.length).toBeLessThanOrEqual(MEDIA_WIRE_LIMIT);
       const { rows: storedMedia } = await expectMediaStored(dev, await postMedia(limitBody), atLimit, second.rows);
-      await expectProblem(await postMedia(oversized), 422, "validation_failed", "EC_VAL_FILE_SIZE");
+      await expectProblem(await postMedia(oversized), 413, "payload_too_large", "EC_VAL_FILE_TOO_LARGE");
       expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
       // Only the wire form exceeds the body cap; the PNG itself is valid.
       // Use an unseen PNG so a write is not hidden by dedupe.
@@ -357,7 +357,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       await expectProblem(await postMedia(fatWire), 413, "body_too_large");
       expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
       const corrupt = encodeMedia(Buffer.from("not an image at all").toString("base64"));
-      await expectProblem(await postMedia(corrupt), 422, "validation_failed", "EC_VAL_FILE_MAGIC");
+      await expectProblem(await postMedia(corrupt), 415, "unsupported_media_type", "EC_VAL_FILE_MAGIC");
       expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
       await expectProblem(await postMedia(encodeMedia("!!!not-base64!!!")),
         422, "validation_failed", "EC_VAL_FORMAT");
@@ -391,38 +391,40 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
         name: "Teh Melati Baru", description: "Segar", priceMinor: 3000000,
         stock: 9, status: "published",
       };
-      const otherUpdated = await put(
-        foreignProduct, otherHeaders, JSON.stringify(otherUpdate));
+      const otherUpdated = await put(foreignProduct, otherHeaders, JSON.stringify(otherUpdate));
       expect(otherUpdated.status).toBe(200);
       expect(await otherUpdated.json()).toEqual({ ok: true });
       const afterOtherUpdate = await productRows(dev);
-      const otherUpdatedAt =
-        afterOtherUpdate.find((row) => row.id === "prod-2")?.updated_at;
-      expect(otherUpdatedAt).toBeGreaterThan(
-        afterUpdate.find((row) => row.id === "prod-2")!.updated_at);
+      const otherUpdatedAt = afterOtherUpdate.find((row) => row.id === "prod-2")?.updated_at;
+      expect(otherUpdatedAt).toBeGreaterThan(afterUpdate.find((row) => row.id === "prod-2")!.updated_at);
       expect(afterOtherUpdate).toEqual(afterUpdate.map((row) => row.id === "prod-2" ? {
         ...row, name: "Teh Melati Baru", name_lower: "teh melati baru",
         description: "Segar", price_minor: 3000000, stock: 9,
-        status: "published", category_id: null, media_id: null,
-        updated_at: otherUpdatedAt,
+        status: "published", category_id: null, media_id: null, updated_at: otherUpdatedAt,
       } : row));
 
-      // --- DELETE owner: other owner's 404, own 200, repeat 404 ---
+      // #45 deletion assertions remain, using a published sibling for the success case.
       await expectProblem(await remove(foreignProduct, ownerHeaders), 404, "product_not_found");
       expect(await productRows(dev)).toEqual(afterOtherUpdate);
-      // Use a published sibling so the public 404 proves deletion, not the earlier archive.
       const deletePath = "/api/admin/products/bulk-0";
       const catalogPath = "/api/products/bulk-0";
       expect((await dev.fetch(catalogPath)).status).toBe(200);
       const deleted = await remove(deletePath, ownerHeaders);
-      expect(deleted.status).toBe(200);
-      expect(await deleted.json()).toEqual({ ok: true });
+      expect(deleted.status).toBe(204);
+      expect(await deleted.text()).toBe("");
       const remaining = afterOtherUpdate.filter((row) => row.id !== "bulk-0");
       expect(await productRows(dev)).toEqual(remaining);
       await expectProblem(await dev.fetch(catalogPath), 404, "product_not_found");
       await expectProblem(await remove(deletePath, ownerHeaders), 404, "product_not_found");
       expect(await productRows(dev)).toEqual(remaining);
       expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
+      // #45's response contract: successful delete is empty 204 with no content type.
+      const legacyDelete = await remove("/api/admin/products/prod-1", ownerHeaders);
+      expect(legacyDelete.status).toBe(204);
+      expect(await legacyDelete.text()).toBe("");
+      expect(legacyDelete.headers.get("content-type")).toBeNull();
+      expect((await dev.fetch("/api/products/kopi-arabika")).status).toBe(404);
+      expect((await remove("/api/admin/products/prod-1", ownerHeaders)).status).toBe(404);
 
       // Quota diagnostics recorded the D1 work (estimate-labeled).
       const quota = dev.quota();

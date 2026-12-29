@@ -1,6 +1,7 @@
 /**
  * @edgecap/checker — TypeScript AST/source rules (issue #4):
- * EC101-EC103, EC106, EC109-EC111, EC201-EC204. (EC104/EC105 are the
+ * EC101-EC103, EC106, EC109-EC111, EC115, EC201-EC204, EC206.
+ * (EC104/EC105 are the
  * EXPLAIN gate in ./explain.ts; EC107/EC108 are wrangler snapshot rules.)
  *
  * Pure, offline, deterministic: callers pass already-read source files;
@@ -101,6 +102,10 @@ export const FREE_EXTERNAL_SUBREQUESTS = 50;
 export const FREE_INTERNAL_SUBREQUESTS = 1000;
 
 const ALLOWED_PACKAGES = new Set(["hono", "@edgecap/contract", "@edgecap/checker"]);
+/** Actual @edgecap/contract export names, modeled for star-export
+ *  resolution so checker/compiler/bundler agree on collision vs
+ *  disjoint names (unsupported runtime exports still fail closed). */
+const CONTRACT_EXPORTS = new Set(["defineApp", "route", "s", "fail", "sql"]);
 const DB_METHODS = new Set(["prepare", "exec", "query", "run", "all", "first", "batch"]);
 const BODY_METHODS = new Set(["json", "text", "arrayBuffer", "formData", "blob"]);
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options", "all"]);
@@ -201,6 +206,7 @@ interface ResolvedHandler {
 interface ExportEntry {
   local?: string;
   fn?: FunctionLike;
+  expr?: ts.Expression;
   spec?: string;
   original?: string;
 }
@@ -218,8 +224,8 @@ interface ModuleCtx {
   exports: Map<string, ExportEntry>;
   ambiguousExports: Set<string>;
   starExports: string[];
-  /** Names assigned anywhere in the file: binding identity unproven. */
-  mutatedNames: Set<string>;
+  /** Assignment sites by name, for conservative or scope-aware lookups. */
+  assignmentsByName: Map<string, ts.Identifier[]>;
 }
 
 function diag(
@@ -267,11 +273,16 @@ function objectProps(node: ts.Node | undefined): Map<string, ts.Expression> | un
 }
 
 function literalString(node: ts.Expression | undefined): string | undefined {
-  return node && ts.isStringLiteral(node) ? node.text : undefined;
+  if (!node) return undefined;
+  const unwrapped = unwrapExpression(node);
+  return ts.isStringLiteral(unwrapped) ||
+    ts.isNoSubstitutionTemplateLiteral(unwrapped)
+    ? unwrapped.text : undefined;
 }
 
 function literalNumber(node: ts.Expression | undefined): number | undefined {
   if (!node) return undefined;
+  node = unwrapExpression(node);
   if (ts.isNumericLiteral(node)) return Number(node.text);
   if (ts.isBinaryExpression(node)) {
     const l = literalNumber(node.left);
@@ -280,7 +291,11 @@ function literalNumber(node: ts.Expression | undefined): number | undefined {
     if (node.operatorToken.kind === ts.SyntaxKind.AsteriskToken) return l * r;
     if (node.operatorToken.kind === ts.SyntaxKind.PlusToken) return l + r;
   }
-  if (ts.isParenthesizedExpression(node)) return literalNumber(node.expression);
+  if (ts.isPrefixUnaryExpression(node) &&
+      (node.operator === ts.SyntaxKind.PlusToken || node.operator === ts.SyntaxKind.MinusToken)) {
+    const value = literalNumber(node.operand);
+    if (value !== undefined) return node.operator === ts.SyntaxKind.MinusToken ? -value : value;
+  }
   return undefined;
 }
 
@@ -516,13 +531,16 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         const name = calleeName(node);
         const recv = receiverText(sf, node);
         // Indirect route invocation: route.call/apply/bind(null, config)
-        if (safeMode && name && ["call", "apply", "bind"].includes(name) &&
-            ts.isPropertyAccessExpression(node.expression) &&
-            ts.isIdentifier(node.expression.expression) &&
-            imports.routeNames.has(node.expression.expression.text)) {
-          diagnostics.push(diag(sf, node, "EC110", "error",
-            `route.${name}(...) invokes the route constructor indirectly: auth/cache/budget policy is UNPROVEN.`,
-            "Call route({ method, path, auth, cache, budget, input, output, handler }) directly with a literal config and an inline or named exported handler."));
+        const callee = unwrapExpression(node.expression);
+        if (safeMode && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
+          const member = accessedName(callee);
+          const receiver = unwrapExpression(callee.expression);
+          if (member && ["call", "apply", "bind"].includes(member) &&
+              ts.isIdentifier(receiver) && imports.routeNames.has(receiver.text)) {
+            diagnostics.push(diag(sf, node, "EC110", "error",
+              `route.${member}(...) invokes the route constructor indirectly: auth/cache/budget policy is UNPROVEN.`,
+              "Call route({ method, path, auth, cache, budget, input, output, handler }) directly with a literal config and an inline or named exported handler."));
+          }
         }
         if (safeMode && ts.isPropertyAccessExpression(node.expression) &&
             ts.isIdentifier(node.expression.expression) &&
@@ -535,6 +553,12 @@ export function checkSourceFiles(input: SourceCheckInput): CheckResult {
         // Requiring an object literal before calling checkEdgecapRoute let
         // route(config) skip EC101/EC110 entirely (Dot PR26 P1). A named,
         // computed, or missing config is now EC110 inside the check.
+        if (isEdgecapDefineAppCall(node, imports)) {
+          checkDefineAppConfig(mod, node, diagnostics, safeMode, modulesByCanon, duplicatePaths);
+        }
+        if (isContractCall(node, imports, "fail", imports.failNames)) {
+          checkFailCall(sf, node, diagnostics);
+        }
         if (isEdgecapRouteCall(node, imports)) {
           childRoute = checkEdgecapRoute(
             mod, node, diagnostics, safeMode, modulesByCanon, duplicatePaths, scopeDepth, proof);
@@ -880,9 +904,7 @@ function accessedName(
   node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
 ): string | undefined {
   if (ts.isPropertyAccessExpression(node)) return node.name.text;
-  return ts.isStringLiteral(node.argumentExpression)
-    ? node.argumentExpression.text
-    : undefined;
+  return literalString(node.argumentExpression);
 }
 
 interface ImportBindings {
@@ -892,13 +914,31 @@ interface ImportBindings {
   allowed: Set<string>;
   /** Local names that invoke the edgecap route constructor. */
   routeNames: Set<string>;
+  /** Local names that invoke the edgecap defineApp constructor. */
+  defineAppNames: Set<string>;
+  /** Local names that invoke the edgecap fail constructor. */
+  failNames: Set<string>;
   /** Local name -> import origin, for named-handler resolution. */
   details: Map<string, { spec: string; original: string; namespace: boolean }>;
+}
+
+/**
+ * Is this specifier the edgecap contract itself — the published
+ * package, or the repo-relative contract source the template imports?
+ * A same-named export from any other module is not the contract's.
+ */
+function isContractSpecifier(spec: string): boolean {
+  return spec === "@edgecap/contract" ||
+    (spec.startsWith(".") && /(^|\/)contract\/src\/index(\.(js|ts|mjs|mts))?$/.test(spec));
 }
 
 function collectImports(sf: ts.SourceFile): ImportBindings {
   const out: ImportBindings = {
     unproven: new Set(), allowed: new Set(), routeNames: new Set(["route"]),
+    // No name-based default: an unrelated local `defineApp` must not
+    // inherit contract app-config checks (EC115/EC206).
+    defineAppNames: new Set(),
+    failNames: new Set(),
     details: new Map(),
   };
   for (const stmt of sf.statements) {
@@ -907,10 +947,12 @@ function collectImports(sf: ts.SourceFile): ImportBindings {
     const pkg = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0] ?? spec;
     const approved = ALLOWED_PACKAGES.has(pkg);
     const clause = stmt.importClause;
-    if (!clause) continue;
+    if (!clause || clause.isTypeOnly) continue;
     const bind = (local: string, original: string, namespace = false): void => {
       (approved ? out.allowed : out.unproven).add(local);
       if (original === "route") out.routeNames.add(local);
+      if (original === "defineApp" && isContractSpecifier(spec)) out.defineAppNames.add(local);
+      if (original === "fail" && isContractSpecifier(spec)) out.failNames.add(local);
       out.details.set(local, { spec, original, namespace });
     };
     if (clause.name) bind(clause.name.text, "default");
@@ -919,7 +961,7 @@ function collectImports(sf: ts.SourceFile): ImportBindings {
       bind(bindings.name.text, "*", true);
     } else if (bindings && ts.isNamedImports(bindings)) {
       for (const el of bindings.elements) {
-        bind(el.name.text, el.propertyName ? el.propertyName.text : el.name.text);
+        if (!el.isTypeOnly) bind(el.name.text, el.propertyName ? el.propertyName.text : el.name.text);
       }
     }
   }
@@ -1716,16 +1758,18 @@ function increasesScope(node: ts.Node): boolean {
     ts.isArrowFunction(node) || ts.isMethodDeclaration(node) ||
     ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) ||
     ts.isConstructorDeclaration(node) || ts.isBlock(node) ||
-    ts.isCatchClause(node) || ts.isForStatement(node) ||
-    ts.isForOfStatement(node) || ts.isForInStatement(node);
+    ts.isCatchClause(node) || ts.isCaseBlock(node) || ts.isClassStaticBlockDeclaration(node) ||
+    ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node);
 }
 
 function isEdgecapRouteCall(node: ts.CallExpression, imports: ImportBindings): boolean {
-  return (ts.isIdentifier(node.expression) && imports.routeNames.has(node.expression.text)) ||
-    (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "route" &&
+  const callee = unwrapExpression(node.expression);
+  return (ts.isIdentifier(callee) && imports.routeNames.has(callee.text)) ||
+    ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
+      accessedName(callee) === "route" &&
       // app.route("/sub", subApp) is a Hono mount, not edgecap route();
       // the sub-app's own registrations are checked where defined.
-      !(node.arguments[0] && ts.isStringLiteral(node.arguments[0])));
+      literalString(node.arguments[0]) === undefined);
 }
 
 function handlerParamNames(fn: FunctionLike): Set<string> {
@@ -1777,7 +1821,7 @@ function buildModule(file: SourceFileInput): ModuleCtx {
   return {
     file, sf, canon: canonicalPath(file.path), imports, delegates, ioFunctions,
     functions, ambiguousFunctions: ambiguous, exports, ambiguousExports,
-    starExports, mutatedNames: collectMutatedNames(sf),
+    starExports, assignmentsByName: collectAssignments(sf),
   };
 }
 
@@ -1804,10 +1848,9 @@ function collectTopLevelFunctions(
     if (ts.isVariableStatement(stmt) &&
         (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
       for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name) && decl.initializer &&
-            (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
-          add(decl.name.text, decl.initializer);
-        }
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        const init = unwrapExpression(decl.initializer);
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) add(decl.name.text, init);
       }
     }
   }
@@ -1840,15 +1883,23 @@ function collectExports(sf: ts.SourceFile): {
       } else if (stmt.name) add(stmt.name.text, { local: stmt.name.text });
     } else if (exported && ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name)) add(decl.name.text, { local: decl.name.text });
+        for (const name of bindingNames(decl.name)) add(name, { local: name });
       }
-    } else if (ts.isExportDeclaration(stmt)) {
+    } else if (exported && (ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt) ||
+                           ts.isModuleDeclaration(stmt))) {
+      if (isDefault) add("default", {});
+      else if (stmt.name) add(stmt.name.text, {});
+    } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly) {
       const spec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
         ? stmt.moduleSpecifier.text : undefined;
       if (!stmt.exportClause && spec !== undefined) {
+        // Includes @edgecap/contract: its export names participate in
+        // star ambiguity exactly like a relative barrel (see
+        // findExportBinding), never ignored wholesale.
         starExports.push(spec); // export * from "..."
       } else if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
         for (const el of stmt.exportClause.elements) {
+          if (el.isTypeOnly) continue;
           const original = el.propertyName ? el.propertyName.text : el.name.text;
           add(el.name.text, spec !== undefined ? { spec, original } : { local: original });
         }
@@ -1857,70 +1908,72 @@ function collectExports(sf: ts.SourceFile): {
         add(stmt.exportClause.name.text, spec !== undefined ? { spec, original: "*" } : { original: "*" });
       }
     } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-      const expr = stmt.expression;
-      if (ts.isIdentifier(expr)) add("default", { local: expr.text });
-      else if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
-        add("default", { fn: expr });
-      } else add("default", {}); // unproven default export shape
+      add("default", { expr: stmt.expression }); // synthetic binding, unlike `export { x as default }`
     }
   }
   return { exports, ambiguousExports, starExports };
 }
 
 /** Every identifier rebound by an assignment target, incl. destructuring. */
-function collectAssignmentTargetNames(node: ts.Node, out: Set<string>): void {
+function visitAssignmentTargets(node: ts.Node, add: (id: ts.Identifier) => void): void {
   if (ts.isIdentifier(node)) {
-    out.add(node.text);
-  } else if (ts.isParenthesizedExpression(node)) {
-    collectAssignmentTargetNames(node.expression, out);
+    add(node);
+  } else if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
+      ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) {
+    visitAssignmentTargets(node.expression, add);
   } else if (ts.isObjectLiteralExpression(node)) {
     // ({ handler } = obj) / ({ x: handler } = obj) / ({ handler = d } = obj)
     for (const prop of node.properties) {
       if (ts.isPropertyAssignment(prop)) {
-        collectAssignmentTargetNames(prop.initializer, out);
+        visitAssignmentTargets(prop.initializer, add);
       } else if (ts.isShorthandPropertyAssignment(prop)) {
-        out.add(prop.name.text);
+        add(prop.name);
       } else if (ts.isSpreadAssignment(prop)) {
-        collectAssignmentTargetNames(prop.expression, out);
+        visitAssignmentTargets(prop.expression, add);
       }
     }
   } else if (ts.isArrayLiteralExpression(node)) {
     // [handler] = [evil] / [...handler] = evil
-    for (const el of node.elements) collectAssignmentTargetNames(el, out);
+    for (const el of node.elements) visitAssignmentTargets(el, add);
   } else if (ts.isSpreadElement(node)) {
-    collectAssignmentTargetNames(node.expression, out);
+    visitAssignmentTargets(node.expression, add);
   } else if (ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
     // Destructuring default: [handler = fallback] / ({ x: handler = f })
-    collectAssignmentTargetNames(node.left, out);
+    visitAssignmentTargets(node.left, add);
   }
   // Property/element targets (handler.foo = ...) mutate a property,
   // not the handler binding identity itself.
 }
 
-/** Names whose binding is assigned after declaration anywhere in file. */
-function collectMutatedNames(sf: ts.SourceFile): Set<string> {
-  const out = new Set<string>();
+function collectAssignments(sf: ts.SourceFile): Map<string, ts.Identifier[]> {
+  const out = new Map<string, ts.Identifier[]>();
+  const add = (id: ts.Identifier): void => {
+    const targets = out.get(id.text);
+    if (targets) targets.push(id);
+    else out.set(id.text, [id]);
+  };
   const walk = (node: ts.Node): void => {
     if (ts.isBinaryExpression(node) &&
         node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
         node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-      collectAssignmentTargetNames(node.left, out);
+      visitAssignmentTargets(node.left, add);
     }
     // for (handler of [...]) / for ({ handler } of [...]) rebinds an
     // existing binding; a declaration list would shadow instead.
     if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
         !ts.isVariableDeclarationList(node.initializer)) {
-      collectAssignmentTargetNames(node.initializer, out);
+      visitAssignmentTargets(node.initializer, add);
     }
     if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
         (node.operator === ts.SyntaxKind.PlusPlusToken ||
-          node.operator === ts.SyntaxKind.MinusMinusToken) &&
-        ts.isIdentifier(node.operand)) {
-      out.add(node.operand.text);
+          node.operator === ts.SyntaxKind.MinusMinusToken)) {
+      const operand = unwrapExpression(node.operand);
+      if (ts.isIdentifier(operand)) add(operand);
     }
-    if (ts.isDeleteExpression(node) && ts.isIdentifier(node.expression)) {
-      out.add(node.expression.text);
+    if (ts.isDeleteExpression(node)) {
+      const target = unwrapExpression(node.expression);
+      if (ts.isIdentifier(target)) add(target);
     }
     ts.forEachChild(node, walk);
   };
@@ -1928,11 +1981,10 @@ function collectMutatedNames(sf: ts.SourceFile): Set<string> {
   return out;
 }
 
-function resolveImportedHandler(
-  from: ModuleCtx, spec: string, original: string,
+function suppliedModule(
+  from: ModuleCtx, spec: string,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
-  seen: Set<string>,
-): ResolvedHandler | undefined {
+): ModuleCtx | undefined {
   if (!spec.startsWith(".")) return undefined; // package body not supplied
   const { resolved, escapes, explicitExtension } = resolveRelativeSpecifier(from.sf, spec);
   if (escapes || resolved === undefined) return undefined;
@@ -1940,10 +1992,80 @@ function resolveImportedHandler(
     : !explicitExtension && modulesByCanon.has(`${resolved}/index`)
       ? `${resolved}/index` : undefined;
   if (canon === undefined || duplicatePaths.has(canon)) return undefined;
-  const target = modulesByCanon.get(canon);
-  return target
-    ? resolveExportedHandler(target, original, modulesByCanon, duplicatePaths, seen)
-    : undefined;
+  return modulesByCanon.get(canon);
+}
+
+// Resolve binding identity before filtering by value kind. A competing export
+// must contribute to ambiguity even if it isn't a handler or static const.
+type ExportBinding = { mod: ModuleCtx; entry: ExportEntry } | null | undefined;
+
+function findExportBinding(
+  mod: ModuleCtx, name: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen = new Set<string>(),
+): ExportBinding {
+  const key = `${mod.canon ?? mod.file.path}#${name}`;
+  if (seen.has(key)) return undefined;
+  if (mod.ambiguousExports.has(name)) return null;
+  seen.add(key);
+  const follow = (spec: string, original: string): ExportBinding => {
+    const target = suppliedModule(mod, spec, modulesByCanon, duplicatePaths);
+    return target ? findExportBinding(target, original, modulesByCanon, duplicatePaths, seen) : null;
+  };
+  try {
+    const entry = mod.exports.get(name);
+    if (entry) {
+      if (entry.spec !== undefined && entry.original !== undefined && entry.original !== "*") {
+        return follow(entry.spec, entry.original) ?? null;
+      }
+      if (entry.local !== undefined) {
+        const detail = mod.imports.details.get(entry.local);
+        if (detail && !detail.namespace) {
+          return hasUnshadowedAssignment(mod, entry.local) ? null
+            : follow(detail.spec, detail.original) ?? null;
+        }
+      }
+      return { mod, entry };
+    }
+    if (name === "default") return undefined;
+    let found: ExportBinding;
+    for (const spec of mod.starExports) {
+      const candidate: ExportBinding = spec === "@edgecap/contract"
+        ? (CONTRACT_EXPORTS.has(name)
+          ? { mod, entry: { spec, original: name } }
+          : undefined)
+        : follow(spec, name);
+      if (candidate === undefined) continue;
+      if (candidate === null) return null;
+      const sameContract = found?.entry.spec === "@edgecap/contract" &&
+        candidate.entry.spec === "@edgecap/contract" &&
+        found.entry.original === candidate.entry.original;
+      if (found && !sameContract && (found.mod !== candidate.mod ||
+          (found.entry !== candidate.entry &&
+           (found.entry.local === undefined || found.entry.local !== candidate.entry.local)))) return null;
+      found = candidate;
+    }
+    return found;
+  } finally {
+    seen.delete(key);
+  }
+}
+
+function resolveImportedHandler(
+  from: ModuleCtx, spec: string, original: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): ResolvedHandler | undefined {
+  const target = suppliedModule(from, spec, modulesByCanon, duplicatePaths);
+  const found = target && findExportBinding(target, original, modulesByCanon, duplicatePaths);
+  if (!found) return undefined;
+  const { mod, entry } = found;
+  if (entry.fn) return { mod, fn: entry.fn };
+  const expr = entry.expr && unwrapExpression(entry.expr);
+  if (expr && (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr))) return { mod, fn: expr };
+  const local = entry.local ?? (expr && ts.isIdentifier(expr) ? expr.text : undefined);
+  return local === undefined ? undefined
+    : resolveLocalHandler(mod, local, modulesByCanon, duplicatePaths, seen);
 }
 
 function resolveLocalHandler(
@@ -1951,7 +2073,11 @@ function resolveLocalHandler(
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
   seen: Set<string>,
 ): ResolvedHandler | undefined {
-  if (mod.mutatedNames.has(local) || mod.ambiguousFunctions.has(local)) return undefined;
+  const key = `${mod.canon ?? mod.file.path}@${local}`;
+  if (seen.has(key) || hasUnshadowedAssignment(mod, local) || mod.ambiguousFunctions.has(local)) {
+    return undefined;
+  }
+  seen.add(key);
   const fn = mod.functions.get(local);
   if (fn) return { mod, fn };
   const detail = mod.imports.details.get(local);
@@ -1960,36 +2086,6 @@ function resolveLocalHandler(
       mod, detail.spec, detail.original, modulesByCanon, duplicatePaths, seen);
   }
   return undefined;
-}
-
-function resolveExportedHandler(
-  mod: ModuleCtx, name: string,
-  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
-  seen: Set<string>,
-): ResolvedHandler | undefined {
-  const key = `${mod.canon ?? mod.file.path}#${name}`;
-  if (seen.has(key) || mod.ambiguousExports.has(name)) return undefined;
-  seen.add(key);
-  const entry = mod.exports.get(name);
-  if (entry) {
-    if (entry.fn) return { mod, fn: entry.fn };
-    if (entry.local !== undefined) {
-      return resolveLocalHandler(mod, entry.local, modulesByCanon, duplicatePaths, seen);
-    }
-    if (entry.spec !== undefined && entry.original !== undefined && entry.original !== "*") {
-      return resolveImportedHandler(
-        mod, entry.spec, entry.original, modulesByCanon, duplicatePaths, seen);
-    }
-    return undefined;
-  }
-  if (name === "default") return undefined; // star re-exports carry no default
-  const found: ResolvedHandler[] = [];
-  for (const spec of mod.starExports) {
-    const resolved = resolveImportedHandler(
-      mod, spec, name, modulesByCanon, duplicatePaths, new Set(seen));
-    if (resolved && !found.some((f) => f.fn === resolved.fn)) found.push(resolved);
-  }
-  return found.length === 1 ? found[0] : undefined;
 }
 
 /**
@@ -2008,15 +2104,15 @@ function resolveHandler(
   scopeDepth: number,
 ): ResolvedHandler | undefined {
   if (scopeDepth > 0) return undefined;
-  let node: ts.Expression = expr;
-  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  const node = unwrapExpression(expr);
   if (ts.isIdentifier(node)) {
     return resolveLocalHandler(mod, node.text, modulesByCanon, duplicatePaths, new Set());
   }
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
     const member = accessedName(node);
-    if (member === undefined || !ts.isIdentifier(node.expression)) return undefined;
-    const detail = mod.imports.details.get(node.expression.text);
+    const receiver = unwrapExpression(node.expression);
+    if (member === undefined || !ts.isIdentifier(receiver)) return undefined;
+    const detail = mod.imports.details.get(receiver.text);
     if (!detail || !detail.namespace) return undefined;
     return resolveImportedHandler(
       mod, detail.spec, member, modulesByCanon, duplicatePaths, new Set());
@@ -2075,6 +2171,336 @@ function handlerTextHasCache(sf: ts.SourceFile, handler: ts.Node | undefined): b
   return /Cache-Control|cache\s*\(|caches\.|header\(['"]cache/i.test(text);
 }
 
+/**
+ * Contract export only, bound by import — never by name alone.
+ * Plain/aliased named import from the contract, or `ns.<export>` /
+ * `ns["<export>"]` on a contract namespace import; a local function,
+ * an unrelated object's method, a same-named import from another
+ * module, or a shadowed binding is not the contract's export and
+ * gets no contract EC115/EC206 checks.
+ */
+function isContractCall(
+  node: ts.CallExpression, imports: ImportBindings,
+  exportName: string, localNames: Set<string>,
+): boolean {
+  const callee = unwrapExpression(node.expression);
+  if (ts.isIdentifier(callee)) {
+    return localNames.has(callee.text) && !lexicallyBound(callee, callee.text, false);
+  }
+  if ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
+      accessedName(callee) === exportName) {
+    const receiver = unwrapExpression(callee.expression);
+    if (!ts.isIdentifier(receiver)) return false;
+    const detail = imports.details.get(receiver.text);
+    return detail !== undefined && detail.namespace &&
+      isContractSpecifier(detail.spec) && !lexicallyBound(receiver, receiver.text, false);
+  }
+  return false;
+}
+
+function isEdgecapDefineAppCall(node: ts.CallExpression, imports: ImportBindings): boolean {
+  return isContractCall(node, imports, "defineApp", imports.defineAppNames);
+}
+
+const FAIL_STATUSES = new Set([
+  400, 401, 403, 404, 405, 406, 408, 409, 410, 412,
+  413, 415, 422, 428, 429, 431, 500, 502, 503, 504,
+]);
+
+/**
+ * Literal fail(status, code) alignment: the same status allowlist and
+ * `[A-Za-z0-9_-]{1,64}` code format contract construction and the
+ * generated Worker enforce, caught at check time as EC115 instead of
+ * a runtime throw / wire 500. Non-literal arguments are left to the
+ * contract type + runtime validation.
+ */
+function checkFailCall(
+  sf: ts.SourceFile, node: ts.CallExpression, out: Diagnostic[],
+): void {
+  const status = literalNumber(node.arguments[0]);
+  if (status !== undefined && !FAIL_STATUSES.has(status)) {
+    out.push(diag(sf, node.arguments[0] ?? node, "EC115", "error",
+      `fail() status ${status} is not an expressible failure status.`,
+      "Use an allowlisted fail status (400/401/403/404/405/406/408/409/410/412/413/415/422/428/429/431/500/502/503/504)."));
+  }
+  const code = literalString(node.arguments[1]);
+  if (code !== undefined && !/^[A-Za-z0-9_-]{1,64}$/.test(code)) {
+    out.push(diag(sf, node.arguments[1] ?? node, "EC115", "error",
+      `fail() code ${JSON.stringify(code)} does not match [A-Za-z0-9_-]{1,64}: contract construction rejects it and the generated Worker would collapse it to a 500.`,
+      "Use a stable machine code like \"media_too_large\" or \"unsupported-media-type\" (letters, digits, underscore, hyphen; max 64 chars)."));
+  }
+}
+
+const ROUTE_FIELDS = new Set([
+  "method", "path", "auth", "cache", "budget", "input", "output", "handler",
+  "status", "errorShape", "csrf",
+]);
+const APP_FIELDS = new Set(["routes", "errorShape", "csrf"]);
+
+/**
+ * errorShape/csrf literal validation shared by route() and defineApp().
+ * Invalid values are EC115 errors; non-literal values are EC110 in
+ * safe mode (unproven policy); the relaxed CSRF opt-in is always an
+ * EC206 warning with a concrete suggestedFix, never silent.
+ */
+function checkErrorShapeAndCsrf(
+  sf: ts.SourceFile, props: Map<string, ts.Expression>, out: Diagnostic[],
+  safeMode: boolean, where: string,
+): void {
+  const errorShapeNode = props.get("errorShape");
+  if (errorShapeNode !== undefined) {
+    const value = literalString(errorShapeNode);
+    if (value === undefined) {
+      if (safeMode) out.push(diag(sf, errorShapeNode, "EC110", "error",
+        `${where} errorShape is not a static literal: the error envelope is UNPROVEN.`,
+        "Write errorShape: \"problem\" (RFC 9457, default) or errorShape: \"error\" ({ error: code }) as a literal, or omit it."));
+    } else if (value !== "problem" && value !== "error") {
+      out.push(diag(sf, errorShapeNode, "EC115", "error",
+        `${where} errorShape ${JSON.stringify(value)} is not a known error envelope.`,
+        "Use errorShape: \"problem\" for RFC 9457 problem+json (default) or errorShape: \"error\" for { error: code }; omit the field for the default."));
+    }
+  }
+  const csrfNode = props.get("csrf");
+  if (csrfNode !== undefined) {
+    const value = literalString(csrfNode);
+    if (value === undefined) {
+      if (safeMode) out.push(diag(sf, csrfNode, "EC110", "error",
+        `${where} csrf is not a static literal: the CSRF policy is UNPROVEN.`,
+        "Write csrf: \"strict\" (default) or csrf: \"same-origin-or-absent\" as a literal, or omit it for strict."));
+    } else if (value !== "strict" && value !== "same-origin-or-absent") {
+      out.push(diag(sf, csrfNode, "EC115", "error",
+        `${where} csrf ${JSON.stringify(value)} is not a known CSRF policy.`,
+        "Use csrf: \"strict\" (default) or csrf: \"same-origin-or-absent\" (relaxed, EC206); omit the field for strict."));
+    } else if (value === "same-origin-or-absent") {
+      out.push(diag(sf, csrfNode, "EC206", "warning",
+        `${where} declares csrf: "same-origin-or-absent": cookie-authenticated mutations with absent Origin and absent Sec-Fetch-Site are allowed, so the Worker cannot distinguish a forged cross-site form post from a legitimate non-browser client (cross-site Origin/Sec-Fetch-Site is still rejected).`,
+        "Suggested fix: prefer csrf: \"strict\" (or omit csrf) so cookie mutations require a same-origin Origin or Sec-Fetch-Site; keep \"same-origin-or-absent\" only for routes that must accept non-browser clients without those headers, and document that trade-off."));
+    }
+  }
+}
+
+/** A static expression with its declaring module for further lookups. */
+interface StaticExpression {
+  mod: ModuleCtx;
+  expr: ts.Expression;
+}
+
+function hasUnshadowedAssignment(mod: ModuleCtx, name: string): boolean {
+  return mod.assignmentsByName.get(name)?.some((id) => !shadowedAt(id, name)) === true;
+}
+
+function resolveImportedStaticExpression(
+  from: ModuleCtx, spec: string, original: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): StaticExpression | undefined {
+  const target = suppliedModule(from, spec, modulesByCanon, duplicatePaths);
+  const found = target && findExportBinding(target, original, modulesByCanon, duplicatePaths);
+  if (!found) return undefined;
+  const { mod, entry } = found;
+  if (entry.local !== undefined) {
+    return resolveLocalStaticExpression(mod, entry.local, modulesByCanon, duplicatePaths, seen);
+  }
+  if (entry.expr === undefined) return undefined;
+  const key = `${mod.canon ?? mod.file.path}#default`;
+  if (seen.has(key)) return undefined;
+  seen.add(key);
+  return resolveStaticExpression(mod, entry.expr, modulesByCanon, duplicatePaths, seen);
+}
+
+function resolveLocalStaticExpression(
+  mod: ModuleCtx, name: string,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen: Set<string>,
+): StaticExpression | undefined {
+  const key = `${mod.canon ?? mod.file.path}@${name}`;
+  if (seen.has(key) || hasUnshadowedAssignment(mod, name)) {
+    return undefined;
+  }
+  seen.add(key);
+  let found: ts.VariableDeclaration | undefined;
+  let count = 0;
+  for (const stmt of mod.sf.statements) {
+    if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+        stmt.name?.text === name) return undefined;
+    if (!ts.isVariableStatement(stmt)) continue;
+    const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!bindingNames(decl.name).includes(name)) continue;
+      count++;
+      if (!isConst || !ts.isIdentifier(decl.name)) return undefined;
+      found = decl;
+    }
+  }
+  if (count > 1) return undefined;
+  if (count === 1) {
+    if (found?.initializer === undefined) return undefined;
+    return resolveStaticExpression(mod, found.initializer, modulesByCanon, duplicatePaths, seen);
+  }
+  const detail = mod.imports.details.get(name);
+  if (detail && !detail.namespace) {
+    return resolveImportedStaticExpression(
+      mod, detail.spec, detail.original, modulesByCanon, duplicatePaths, seen);
+  }
+  return undefined;
+}
+
+/** Is `name` shadowed by a nested binding enclosing `node`? */
+function shadowedAt(node: ts.Node, name: string): boolean {
+  return lexicallyBound(node, name, false, false);
+}
+
+/** Unwrap static expressions and follow unshadowed, top-level const aliases. */
+function resolveStaticExpression(
+  mod: ModuleCtx, arg: ts.Expression | undefined,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+  seen = new Set<string>(),
+): StaticExpression | undefined {
+  if (arg === undefined) return undefined;
+  const node = unwrapExpression(arg);
+  if (ts.isIdentifier(node)) {
+    if (shadowedAt(node, node.text)) return undefined;
+    return resolveLocalStaticExpression(
+      mod, node.text, modulesByCanon, duplicatePaths, seen);
+  }
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    const receiver = unwrapExpression(node.expression);
+    if (!ts.isIdentifier(receiver)) return undefined;
+    const member = accessedName(node);
+    const detail = mod.imports.details.get(receiver.text);
+    if (member === undefined || !detail?.namespace || shadowedAt(receiver, receiver.text) ||
+        hasUnshadowedAssignment(mod, receiver.text)) return undefined;
+    return resolveImportedStaticExpression(mod, detail.spec, member, modulesByCanon, duplicatePaths, seen);
+  }
+  return { mod, expr: node };
+}
+
+function checkDefineAppConfig(
+  mod: ModuleCtx, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+): void {
+  const sf = mod.sf;
+  const resolved = resolveStaticExpression(
+    mod, node.arguments[0], modulesByCanon, duplicatePaths);
+  const props = objectProps(resolved?.expr);
+  if (!resolved || !props) {
+    if (safeMode) out.push(diag(sf, node, "EC110", "error",
+      "defineApp() config is not a static object literal or top-level const config: app errorShape/csrf policy is UNPROVEN.",
+      "Write defineApp({ routes: [...], errorShape?, csrf? }) inline, or pass a top-level/imported const config object literal from a supplied file, with literal policy fields."));
+    return;
+  }
+  for (const key of props.keys()) {
+    if (!APP_FIELDS.has(key)) {
+      out.push(diag(sf, node, "EC115", "error",
+        `defineApp() declares unknown field ${JSON.stringify(key)}: it is ignored at runtime, so a typo here silently drops policy.`,
+        "defineApp fields are routes, errorShape, csrf; fix the spelling or remove the field."));
+    }
+  }
+  checkErrorShapeAndCsrf(resolved.mod.sf, props, out, safeMode, "defineApp()");
+}
+
+/**
+ * Flag definite body returns from a 204 handler. Spread-only literals
+ * aren't inherently bodies: spreading an empty object contributes no
+ * keys. If a spread's keys depend on a binding or on computed data,
+ * defer to the contract type and the Worker's runtime check.
+ */
+function check204HandlerReturns(
+  sf: ts.SourceFile, fn: FunctionLike, out: Diagnostic[],
+): void {
+  const returns: ts.Expression[] = [];
+  if (fn.body !== undefined && !ts.isBlock(fn.body)) {
+    returns.push(fn.body);
+  } else if (fn.body !== undefined) {
+    const walk = (node: ts.Node): void => {
+      if (node !== fn.body && isFunctionLikeNode(node)) return;
+      if (ts.isReturnStatement(node) && node.expression !== undefined) {
+        returns.push(node.expression);
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(fn.body);
+  }
+  const spreadAddsKeys = (expr: ts.Expression): boolean => {
+    const node = unwrapExpression(expr);
+    if (ts.isObjectLiteralExpression(node)) return node.properties.some(addsOwnKey);
+    if (ts.isConditionalExpression(node)) {
+      return spreadAddsKeys(node.whenTrue) && spreadAddsKeys(node.whenFalse);
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      return node.elements.some((el) => !ts.isOmittedExpression(el) && !ts.isSpreadElement(el));
+    }
+    return (literalString(node)?.length ?? 0) > 0;
+  };
+  const addsOwnKey = (prop: ts.ObjectLiteralElementLike): boolean => {
+    if (ts.isSpreadAssignment(prop)) return spreadAddsKeys(prop.expression);
+    // A literal __proto__ setter sets the prototype, not an own key.
+    return !(ts.isPropertyAssignment(prop) &&
+      (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) && prop.name.text === "__proto__");
+  };
+  const inspect = (expr: ts.Expression): void => {
+    const node = unwrapExpression(expr);
+    if (ts.isConditionalExpression(node)) {
+      inspect(node.whenTrue);
+      inspect(node.whenFalse);
+      return;
+    }
+    // Direct return: a __proto__ setter with a null/primitive value is
+    // ignored or nulls the prototype (empty, Worker-accepted); an
+    // object value installs a custom prototype the Worker rejects.
+    const isBodyProp = (prop: ts.ObjectLiteralElementLike): boolean => {
+      if (addsOwnKey(prop)) return true;
+      if (!ts.isPropertyAssignment(prop)) return false;
+      const value = unwrapExpression(prop.initializer);
+      return !(value.kind === ts.SyntaxKind.NullKeyword ||
+        value.kind === ts.SyntaxKind.TrueKeyword ||
+        value.kind === ts.SyntaxKind.FalseKeyword ||
+        ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value) ||
+        ts.isNumericLiteral(value) ||
+        (ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand)));
+    };
+    const isBody =
+      (ts.isObjectLiteralExpression(node) && node.properties.some(isBodyProp)) ||
+      ts.isArrayLiteralExpression(node) ||
+      ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
+      ts.isTemplateExpression(node) || ts.isNumericLiteral(node) ||
+      node.kind === ts.SyntaxKind.TrueKeyword ||
+      node.kind === ts.SyntaxKind.FalseKeyword ||
+      node.kind === ts.SyntaxKind.NullKeyword;
+    if (isBody) {
+      out.push(diag(sf, node, "EC115", "error",
+        "route() status 204 (No Content) handler returns a body value: a 204 response has no body to send, so the generated Worker rejects this result with a 500.",
+        "Return undefined (or {}) on success and fail(...) on failure for a 204 route, or declare a body-carrying status (200/201/202)."));
+    }
+  };
+  for (const expr of returns) inspect(expr);
+}
+
+/** A 204 output must resolve to `s.obj` with an empty object shape. */
+function isEmptyObjSchema(
+  mod: ModuleCtx, output: ts.Expression | undefined,
+  modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
+): boolean {
+  const schema = resolveStaticExpression(mod, output, modulesByCanon, duplicatePaths);
+  if (!schema || !ts.isCallExpression(schema.expr)) return false;
+  const call = schema.expr;
+  const callee = unwrapExpression(call.expression);
+  if ((!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) ||
+      accessedName(callee) !== "obj" || call.arguments.length !== 1) return false;
+  const receiver = unwrapExpression(callee.expression);
+  const namespace = ts.isPropertyAccessExpression(receiver) || ts.isElementAccessExpression(receiver);
+  if (namespace && accessedName(receiver) !== "s") return false;
+  const binding = namespace ? unwrapExpression(receiver.expression) : receiver;
+  if (!ts.isIdentifier(binding) || shadowedAt(binding, binding.text) ||
+      hasUnshadowedAssignment(schema.mod, binding.text)) return false;
+  const imported = schema.mod.imports.details.get(binding.text);
+  if (!imported || !isContractSpecifier(imported.spec) ||
+      (namespace ? !imported.namespace : imported.original !== "s")) return false;
+  const shape = resolveStaticExpression(schema.mod, call.arguments[0], modulesByCanon, duplicatePaths);
+  return shape !== undefined && ts.isObjectLiteralExpression(shape.expr) &&
+    shape.expr.properties.length === 0;
+}
+
 function checkEdgecapRoute(
   mod: ModuleCtx, node: ts.CallExpression, out: Diagnostic[], safeMode: boolean,
   modulesByCanon: Map<string, ModuleCtx>, duplicatePaths: Set<string>,
@@ -2124,6 +2550,37 @@ function checkEdgecapRoute(
   }
   ctx.handler = props.get("handler");
 
+  // Expressiveness fields (status/errorShape/csrf): unknown fields are
+  // EC115 (a typo silently drops policy at runtime), invalid values
+  // EC115, non-literals EC110 in safe mode, relaxed CSRF EC206.
+  for (const key of props.keys()) {
+    if (!ROUTE_FIELDS.has(key)) {
+      out.push(diag(sf, node, "EC115", "error",
+        `route() declares unknown field ${JSON.stringify(key)}: it is ignored at runtime, so a typo here silently drops policy.`,
+        "route fields are method, path, auth, cache, budget, input, output, handler, status, errorShape, csrf; fix the spelling or remove the field."));
+    }
+  }
+  const statusNode = props.get("status");
+  const declaredStatus = literalNumber(statusNode);
+  if (statusNode !== undefined) {
+    const status = declaredStatus;
+    if (status === undefined) {
+      if (safeMode) out.push(diag(sf, statusNode, "EC110", "error",
+        "route() status is not a static numeric literal: the success status is UNPROVEN.",
+        "Write status: 201, 202, or 204 as a literal, or omit it for 200."));
+    } else if (status !== 200 && status !== 201 && status !== 202 && status !== 204) {
+      out.push(diag(sf, statusNode, "EC115", "error",
+        `route() status ${status} is not an expressible success status (redirects need a Location the contract cannot express yet).`,
+        "Use status: 201 for creates, 202 for accepted work, 204 for no-content, or omit status for 200."));
+    } else if (status === 204 &&
+        !isEmptyObjSchema(mod, props.get("output"), modulesByCanon, duplicatePaths)) {
+      out.push(diag(sf, props.get("output") ?? statusNode, "EC115", "error",
+        "route() status 204 (No Content) requires an empty object output schema: a 204 response has no body to describe or send.",
+        "Set output: s.obj({}) (inline or through a static const) and return undefined from the handler, or declare a body-carrying status (200/201/202)."));
+    }
+  }
+  checkErrorShapeAndCsrf(sf, props, out, safeMode, "route()");
+
   if (safeMode && (ctx.method === undefined || path === undefined || !path.startsWith("/") ||
       ctx.auth === undefined || ctx.cacheNone === undefined ||
       !props.has("input") || !props.has("output"))) {
@@ -2136,10 +2593,12 @@ function checkEdgecapRoute(
   // is visited with this route context by the caller, so raw
   // env/caches/Response/fetch in its declaration cannot false-pass
   // (Dot PR26 P1). Anything unresolvable/dynamic is EC110 fail-closed.
-  const inlineHandler = ctx.handler &&
-    (ts.isArrowFunction(ctx.handler) || ts.isFunctionExpression(ctx.handler))
-    ? ctx.handler : undefined;
+  const handlerExpr = ctx.handler && unwrapExpression(ctx.handler as ts.Expression);
+  const inlineHandler = handlerExpr &&
+    (ts.isArrowFunction(handlerExpr) || ts.isFunctionExpression(handlerExpr))
+    ? handlerExpr : undefined;
   if (inlineHandler) {
+    ctx.handler = inlineHandler;
     ctx.handlerParams = handlerParamNames(inlineHandler);
   } else if (ctx.handler) {
     const resolved = resolveHandler(
@@ -2153,6 +2612,13 @@ function checkEdgecapRoute(
     out.push(diag(sf, ctx.handler ?? node, "EC110", "error",
       "route() handler must be an inline function or a named exported handler whose body is supplied and resolvable (identifier, imported named/default, or namespace member from a supplied file) in safe mode; an unsupplied, unresolvable, mutated, or computed handler reference cannot be visited with route context, so raw capability use in its declaration is UNPROVEN.",
       "Inline the handler (handler: async (ctx) => { ... }) or export it by name from a supplied file (export async function listProducts(ctx) { ... }) and reference it directly; include every transitive file in checkSourceFiles({ files })."));
+  }
+  if (declaredStatus === 204 && (inlineHandler || ctx.resolvedHandler)) {
+    check204HandlerReturns(
+      ctx.resolvedHandler?.mod.sf ?? sf,
+      ctx.resolvedHandler?.fn ?? inlineHandler!,
+      out,
+    );
   }
   // Governed repository/deps capability bindings for this handler body
   // (verified factory/deps declarations anchored in the handler module).
@@ -2818,38 +3284,107 @@ function checkCall(
  * Used to prove a builtin global (crypto) is unshadowed at the call
  * site; any enclosing binding fails closed.
  */
-function lexicallyBound(node: ts.Node, name: string, includeImports = true): boolean {
+const hoistedVars = new WeakMap<ts.Node, Set<string>>();
+
+function bindsHoistedVar(scope: ts.Node, name: string): boolean {
+  let names = hoistedVars.get(scope);
+  if (names === undefined) {
+    const bindings = new Set<string>();
+    const visit = (node: ts.Node): void => {
+      if (node !== scope && (isFunctionLikeNode(node) || ts.isModuleBlock(node) ||
+          ts.isClassStaticBlockDeclaration(node))) return;
+      if (ts.isVariableDeclarationList(node) && !(node.flags & ts.NodeFlags.BlockScoped)) {
+        for (const decl of node.declarations) {
+          for (const n of bindingNames(decl.name)) bindings.add(n);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(scope);
+    hoistedVars.set(scope, names = bindings);
+  }
+  return names.has(name);
+}
+
+function lexicallyBound(node: ts.Node, name: string, includeImports = true, includeModule = true): boolean {
+  let child = node;
   let cursor: ts.Node | undefined = node.parent;
   while (cursor !== undefined) {
+    if (!includeModule && ts.isSourceFile(cursor)) break;
     if (isFunctionLikeNode(cursor)) {
       const fn = cursor as ts.FunctionLikeDeclaration;
-      for (const param of fn.parameters) {
-        if (bindingNames(param.name).includes(name)) return true;
+      // Computed names evaluate outside the function; body vars are not
+      // visible to default parameter initializers.
+      if (child !== fn.name && fn.parameters.some((param) => bindingNames(param.name).includes(name))) {
+        return true;
       }
+      if (fn.body && child === fn.body && bindsHoistedVar(fn.body, name)) return true;
+    } else if ((ts.isClassStaticBlockDeclaration(cursor) || ts.isModuleBlock(cursor) ||
+                ts.isSourceFile(cursor)) && bindsHoistedVar(cursor, name)) {
+      return true;
     }
+    if ((ts.isFunctionExpression(cursor) || ts.isFunctionDeclaration(cursor)) &&
+        cursor.name?.text === name && child !== cursor.name) return true;
+    // Class/enum/namespace name binds inside its own body, but heritage,
+    // decorators, and computed member names evaluate outside it.
+    if ((ts.isClassDeclaration(cursor) || ts.isClassExpression(cursor) ||
+         ts.isEnumDeclaration(cursor) || ts.isModuleDeclaration(cursor)) &&
+        cursor.name?.text === name) {
+      let insideOutsidePart = false;
+      for (let n: ts.Node | undefined = node; n && n !== cursor; n = n.parent) {
+        if (ts.isHeritageClause(n) || ts.isComputedPropertyName(n) ||
+            n.kind === ts.SyntaxKind.Decorator) { insideOutsidePart = true; break; }
+      }
+      if (!insideOutsidePart && child !== cursor.name) return true;
+    }
+    // for-in/of iterable evaluates outside the loop binding.
+    if ((ts.isForStatement(cursor) ||
+         ((ts.isForOfStatement(cursor) || ts.isForInStatement(cursor)) &&
+          child !== cursor.expression)) &&
+        cursor.initializer !== undefined &&
+        ts.isVariableDeclarationList(cursor.initializer) &&
+        (cursor.initializer.flags & ts.NodeFlags.BlockScoped) !== 0 &&
+        cursor.initializer.declarations.some((decl) =>
+          bindingNames(decl.name).includes(name))) return true;
     if (ts.isCatchClause(cursor) && cursor.variableDeclaration &&
         bindingNames(cursor.variableDeclaration.name).includes(name)) return true;
-    if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor)) {
-      for (const stmt of cursor.statements) {
-        if (ts.isVariableStatement(stmt)) {
-          for (const decl of stmt.declarationList.declarations) {
-            if (bindingNames(decl.name).includes(name)) return true;
-          }
-        }
-        if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
-            stmt.name?.text === name) return true;
-        if (includeImports && ts.isImportDeclaration(stmt) && stmt.importClause) {
-          const clause = stmt.importClause;
-          if (clause.name?.text === name) return true;
-          const bindings = clause.namedBindings;
-          if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === name) {
-            return true;
-          }
-          if (bindings && ts.isNamedImports(bindings) &&
-              bindings.elements.some((el) => el.name.text === name)) return true;
-        }
+    const bindsInList = (statements: readonly ts.Statement[]): boolean => statements.some((stmt) => {
+      if (ts.isVariableStatement(stmt)) {
+        return (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0 &&
+          stmt.declarationList.declarations.some((decl) => bindingNames(decl.name).includes(name));
       }
+      if (ts.isImportEqualsDeclaration(stmt)) {
+        // RHS resolves outside the imported alias binding.
+        return stmt.name.text === name &&
+          !(node.pos >= stmt.moduleReference.pos && node.end <= stmt.moduleReference.end);
+      }
+      if (ts.isClassDeclaration(stmt) && stmt.name?.text === name) {
+        // Heritage/decorators/computed names see the outer binding.
+        for (let n: ts.Node | undefined = node; n && n !== stmt; n = n.parent) {
+          if (ts.isHeritageClause(n) || ts.isComputedPropertyName(n) ||
+              n.kind === ts.SyntaxKind.Decorator) return false;
+        }
+        return true;
+      }
+      if (ts.isFunctionDeclaration(stmt) || ts.isEnumDeclaration(stmt) ||
+          ts.isModuleDeclaration(stmt)) return stmt.name?.text === name;
+      if (!includeImports || !ts.isImportDeclaration(stmt) || !stmt.importClause ||
+          stmt.importClause.isTypeOnly) return false;
+      const clause = stmt.importClause;
+      if (clause.name?.text === name) return true;
+      const bindings = clause.namedBindings;
+      return bindings !== undefined && (ts.isNamespaceImport(bindings)
+        ? bindings.name.text === name
+        : bindings.elements.some((el) => !el.isTypeOnly && el.name.text === name));
+    });
+    if (ts.isCaseBlock(cursor)) {
+      if (cursor.clauses.some((clause) => bindsInList(clause.statements))) return true;
+    } else if (ts.isClassStaticBlockDeclaration(cursor)) {
+      if (bindsInList(cursor.body.statements)) return true;
+    } else if (ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor)) {
+      if (bindsInList(cursor.statements)) return true;
     }
+    child = cursor;
     cursor = cursor.parent;
   }
   return false;
@@ -3179,7 +3714,7 @@ function verifyRepositoryCapabilityUncached(
 function localConstObject(
   mod: ModuleCtx, name: string,
 ): { mod: ModuleCtx; object: ts.ObjectLiteralExpression } | undefined {
-  if (mod.mutatedNames.has(name)) return undefined;
+  if (hasUnshadowedAssignment(mod, name)) return undefined;
   let found: ts.ObjectLiteralExpression | undefined;
   for (const stmt of mod.sf.statements) {
     if (!ts.isVariableStatement(stmt) ||
@@ -3196,54 +3731,13 @@ function localConstObject(
 }
 
 /** Resolve an exported const object literal across supplied modules. */
-function resolveExportedConstObject(
-  mod: ModuleCtx, name: string, proof: CapabilityProof, seen: Set<string>,
-): { mod: ModuleCtx; object: ts.ObjectLiteralExpression } | undefined {
-  const key = `${mod.canon ?? mod.file.path}#${name}`;
-  if (seen.has(key) || mod.ambiguousExports.has(name)) return undefined;
-  seen.add(key);
-  const entry = mod.exports.get(name);
-  if (entry !== undefined) {
-    if (entry.local !== undefined) {
-      const local = localConstObject(mod, entry.local);
-      if (local !== undefined) return local;
-      const detail = mod.imports.details.get(entry.local);
-      if (detail !== undefined && !detail.namespace) {
-        return resolveImportedConstObject(mod, detail.spec, detail.original, proof, seen);
-      }
-      return undefined;
-    }
-    if (entry.spec !== undefined && entry.original !== undefined && entry.original !== "*") {
-      return resolveImportedConstObject(mod, entry.spec, entry.original, proof, seen);
-    }
-    return undefined;
-  }
-  if (name === "default") return undefined;
-  const found: { mod: ModuleCtx; object: ts.ObjectLiteralExpression }[] = [];
-  for (const spec of mod.starExports) {
-    const resolved = resolveImportedConstObject(mod, spec, name, proof, new Set(seen));
-    if (resolved !== undefined && !found.some((f) => f.object === resolved.object)) {
-      found.push(resolved);
-    }
-  }
-  return found.length === 1 ? found[0] : undefined;
-}
-
 function resolveImportedConstObject(
-  from: ModuleCtx, spec: string, original: string,
-  proof: CapabilityProof, seen: Set<string>,
+  from: ModuleCtx, spec: string, original: string, proof: CapabilityProof,
 ): { mod: ModuleCtx; object: ts.ObjectLiteralExpression } | undefined {
-  if (!spec.startsWith(".")) return undefined;
-  const { resolved, escapes, explicitExtension } = resolveRelativeSpecifier(from.sf, spec);
-  if (escapes || resolved === undefined) return undefined;
-  const canon = proof.modulesByCanon.has(resolved) ? resolved
-    : !explicitExtension && proof.modulesByCanon.has(`${resolved}/index`)
-      ? `${resolved}/index` : undefined;
-  if (canon === undefined || proof.duplicatePaths.has(canon)) return undefined;
-  const target = proof.modulesByCanon.get(canon);
-  return target === undefined
-    ? undefined
-    : resolveExportedConstObject(target, original, proof, seen);
+  const { modulesByCanon, duplicatePaths } = proof;
+  const target = suppliedModule(from, spec, modulesByCanon, duplicatePaths);
+  const found = target && findExportBinding(target, original, modulesByCanon, duplicatePaths);
+  return found && found.entry.local !== undefined ? localConstObject(found.mod, found.entry.local) : undefined;
 }
 
 /**
@@ -3263,7 +3757,7 @@ function verifyDepsCapability(
   const resolved = detail !== undefined
     ? (detail.namespace || detail.original !== "defaultUmkmDeps"
         ? undefined
-        : resolveImportedConstObject(mod, detail.spec, detail.original, proof, new Set()))
+        : resolveImportedConstObject(mod, detail.spec, detail.original, proof))
     : localName === "defaultUmkmDeps"
       ? localConstObject(mod, localName)
       : undefined;
@@ -3390,7 +3884,7 @@ function analyzeCapabilityBindings(
       ts.forEachChild(node, walkCtx);
     };
     walkCtx(fn.body);
-    if (ctxBindings > 0 || mod.mutatedNames.has(ctxName)) {
+    if (ctxBindings > 0 || mod.assignmentsByName.has(ctxName)) {
       out.repoMethods = undefined; out.depsMethods = undefined; out.repositoryResolvers.clear(); return out;
     }
   }
@@ -3440,7 +3934,7 @@ function analyzeCapabilityBindings(
   // parameter, catch) means a call site may not reach the governed
   // value, so the name proves nothing.
   for (const [name, candidate] of candidates) {
-    if (mod.mutatedNames.has(name)) continue;
+    if (mod.assignmentsByName.has(name)) continue;
     let bindings = 0;
     const walk = (node: ts.Node): void => {
       if (ts.isVariableDeclaration(node) && bindingNames(node.name).includes(name)) {

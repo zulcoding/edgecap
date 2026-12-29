@@ -39,7 +39,9 @@ export type DiagnosticCode =
   | "EC108"
   | "EC112"
   | "EC113"
-  | "EC114";
+  | "EC114"
+  | "EC115"
+  | "EC206";
 
 export interface Diagnostic {
   code: DiagnosticCode;
@@ -115,6 +117,18 @@ export const RULES: readonly RuleInfo[] = [
     code: "EC113",
     severity: "error",
     title: "Paid-plan configuration refused (edgecap targets $0 Free only)",
+    aliases: [],
+  },
+  {
+    code: "EC115",
+    severity: "error",
+    title: "Invalid contract expressiveness field (status/errorShape/csrf value, 204 with a body schema, or unknown route/app field)",
+    aliases: [],
+  },
+  {
+    code: "EC206",
+    severity: "warning",
+    title: "Relaxed CSRF policy (same-origin-or-absent) allows cookie mutations with absent Origin/Sec-Fetch-Site",
     aliases: [],
   },
 ];
@@ -540,5 +554,5 @@ export function formatCheckResult(result: CheckResult): string {
 
 /** SQL EXPLAIN gate EC104/EC105 (issue #5); see ./explain.ts. */
 export * from "./explain.js";
-/** TS AST/source rules EC101-EC111/EC201-EC204 (issue #4); see ./ast.ts. */
+/** TS AST/source rules EC101-EC111/EC115/EC201-EC204/EC206 (issue #4); see ./ast.ts. */
 export * from "./ast.js";

@@ -193,3 +193,115 @@ type _Routes = Expect<Equal<(typeof app.routes)[number]["path"], "/health">>;
 defineApp({});
 // @ts-expect-error routes must be route(...) descriptors.
 defineApp({ routes: [{ method: "GET", path: "/x" }] });
+
+// --- expressiveness: status / errorShape / csrf / fail statuses ---
+route({
+  method: "POST",
+  path: "/created",
+  auth: "public",
+  cache: "none",
+  budget,
+  input: {},
+  output,
+  status: 201,
+  errorShape: "error",
+  csrf: "same-origin-or-absent",
+  handler,
+});
+route({
+  method: "DELETE",
+  path: "/gone",
+  auth: "session",
+  cache: "none",
+  budget,
+  input: {},
+  output: s.obj({}),
+  status: 204,
+  // 204 handler may return undefined/{} (no body) or fail(...), nothing else:
+  // the Worker 500s a body result, so the type must reject it up front.
+  handler: () => undefined,
+});
+route({
+  method: "DELETE", path: "/gone-empty", auth: "session", cache: "none",
+  budget, input: {}, output: s.obj({}), status: 204,
+  handler: async () => ({}),
+});
+route({
+  method: "DELETE", path: "/gone-fail", auth: "session", cache: "none",
+  budget, input: {}, output: s.obj({}), status: 204,
+  handler: () => fail(404, "gone_missing"),
+});
+route({
+  method: "DELETE", path: "/gone-body", auth: "session", cache: "none",
+  budget, input: {}, output: s.obj({}), status: 204,
+  // @ts-expect-error 204 handler cannot return a body object.
+  handler: () => ({ ok: true }),
+});
+route({
+  method: "DELETE", path: "/gone-async-body", auth: "session", cache: "none",
+  budget, input: {}, output: s.obj({}), status: 204,
+  // @ts-expect-error async 204 handler cannot resolve a body object.
+  handler: async () => ({ ok: true }),
+});
+// Empty output schema on a body status is Record<string, never> too:
+// {} resolves, a body object does not typecheck.
+route({
+  method: "GET", path: "/empty", auth: "public", cache: "none",
+  budget, input: {}, output: s.obj({}),
+  handler: () => ({}),
+});
+route({
+  method: "GET", path: "/empty-body", auth: "public", cache: "none",
+  budget, input: {}, output: s.obj({}),
+  // @ts-expect-error s.obj({}) output cannot return { ok: true }.
+  handler: () => ({ ok: true }),
+});
+route({
+  method: "POST",
+  path: "/bad-status",
+  auth: "public",
+  cache: "none",
+  budget,
+  input: {},
+  output,
+  // @ts-expect-error redirect status is not expressible (no Location).
+  status: 301,
+  handler,
+});
+route({
+  method: "POST",
+  path: "/bad-shape",
+  auth: "public",
+  cache: "none",
+  budget,
+  input: {},
+  output,
+  // @ts-expect-error unknown error envelope.
+  errorShape: "envelope",
+  handler,
+});
+route({
+  method: "POST",
+  path: "/bad-csrf",
+  auth: "session",
+  cache: "none",
+  budget,
+  input: {},
+  output,
+  // @ts-expect-error CSRF cannot be switched off.
+  csrf: "off",
+  handler,
+});
+defineApp({
+  routes: [
+    route({ method: "GET", path: "/health2", auth: "public", cache: "none", budget, input: {}, output, handler }),
+  ],
+  errorShape: "error",
+  csrf: "strict",
+});
+// fail() audited statuses typecheck; others do not.
+fail(413, "media_too_large");
+fail(415, "media_unsupported");
+fail(410, "gone");
+// @ts-expect-error teapot is not a fail status.
+fail(418, "teapot");
