@@ -617,6 +617,22 @@ export { getThing };
       "src/app.ts": 'import * as ns from "./dep.js"; let caught = false; try { (ns as { x: number }).x = 2; } catch { caught = true; } export const value = [caught, ns.x];',
       "src/dep.ts": "export const x = 1;",
     })).resolves.toEqual({ value: [true, 1] });
+    // Live export through namespace getter after updater reassigns.
+    await expect(run({
+      "src/app.ts": 'import * as ns from "./dep.js"; ns.rename(); export const value = ns.label.name;',
+      "src/dep.ts": "export let label = function label() {}; export const rename = () => { label = function renamed() {}; };",
+    })).resolves.toEqual({ value: "renamed" });
+    // User __freeze binding does not break generated freeze alias.
+    await expect(run({
+      "src/app.ts": 'import { value } from "./dep.js"; export { value };',
+      "src/dep.ts": "const __freeze = 1; export const value = __freeze;",
+    })).resolves.toEqual({ value: 1 });
+    // Escaped identifier ambient reference not captured by alias.
+    await expect(run({
+      "src/app.ts": 'import { label, ambient } from "./barrel.js"; export const value = [label, ambient];',
+      "src/barrel.ts": 'export { label } from "./dep.js"; const __mod_0 = { label: "shadow" }; export const ambient = \\u005f_mod_0$;',
+      "src/dep.ts": '(globalThis as Record<string, unknown>).__mod_0$ = "host"; export const label = "dependency";',
+    })).resolves.toEqual({ value: ["dependency", "host"] });
     // Generated-worker import of unsupported sole s rejects early.
     await expect(bundleWorker({
       dir: "/tmp/edgecap-app", entry: "src/app.ts",

@@ -622,7 +622,13 @@ async function inlineModule(
     if (stmt.spec.defaultBinding) localNames.add(stmt.spec.defaultBinding);
     if (stmt.spec.namespaceBinding) localNames.add(stmt.spec.namespaceBinding);
   }
-  const sourceIdents = new Set(js.match(/[A-Za-z_$][\w$]*/g) ?? []);
+  // Decode \u escapes first: \u005f_mod_0$ is the identifier __mod_0$.
+  const decoded = js.replace(
+    /\\u\{([0-9a-fA-F]+)\}|\\u([0-9a-fA-F]{4})/g,
+    (_m, braced: string | undefined, plain: string | undefined) =>
+      String.fromCodePoint(parseInt(braced ?? plain!, 16)),
+  );
+  const sourceIdents = new Set(decoded.match(/[A-Za-z_$][\w$]*/g) ?? []);
   const extAliases = new Map<string, string>();
   const extRef = (name: string): string => {
     let alias = extAliases.get(name);
@@ -883,8 +889,10 @@ async function inlineModule(
   for (const [name, list] of starCandidates)
     if (list.length > 1) inheritedAmbiguities.add(name);
   const unsupportedExportNames = new Set<string>();
+  // Getters, not snapshots: exported let/function reassignment by an
+  // updater must be visible through the namespace (ESM live binding).
   const returns = [
-    ...explicitReturns.map((e) => `${keyExpr(e.exported)}: ${e.expr}`),
+    ...explicitReturns.map((e) => `get ${keyExpr(e.exported)}() { return ${e.expr}; }`),
     // Unsupported contract names are omitted from the namespace
     // value (matching the direct __contract namespace, sql/fail
     // only) so spread/keys reading supported names works; named
@@ -892,7 +900,7 @@ async function inlineModule(
     ...[...starCandidates.entries()]
       .filter(([name, list]) => list.length === 1 && !inheritedAmbiguities.has(name) &&
         !list[0]!.unsupported)
-      .map(([name, list]) => `${keyExpr(name)}: ${list[0]!.expr}`),
+      .map(([name, list]) => `get ${keyExpr(name)}() { return ${list[0]!.expr}; }`),
   ];
   const exportOrigins = new Map<string, string>();
   for (const e of explicitReturns) exportOrigins.set(e.exported, e.origin);
@@ -902,12 +910,13 @@ async function inlineModule(
       if (list[0]!.unsupported) unsupportedExportNames.add(name);
     }
   const nsName = `__mod_${seen.size}`;
+  const freezeRef = extRef("__freeze"); // allocate before param list emission
   const code =
     // Null-prototype namespace via literal __proto__ setter: no Object
     // intrinsic is referenced inside module scope, so a user binding
     // named Object cannot shadow/break namespace construction. A real
     // __proto__ export uses a computed key (own property) via keyExpr.
-    [...depCodes, `const ${nsName} = ((${[...extAliases.values()].join(", ")}) => {\n${prelude.join("\n")}\n${body}\nreturn ${extRef("__freeze")}({ __proto__: null, ${returns.join(", ")} });\n})(${[...extAliases.keys()].join(", ")});`].join("\n");
+    [...depCodes, `const ${nsName} = ((${[...extAliases.values()].join(", ")}) => {\n${prelude.join("\n")}\n${body}\nreturn ${freezeRef}({ __proto__: null, ${returns.join(", ")} });\n})(${[...extAliases.keys()].join(", ")});`].join("\n");
   const inlined: InlinedModule = {
     ownNamespace: nsName,
     code,
