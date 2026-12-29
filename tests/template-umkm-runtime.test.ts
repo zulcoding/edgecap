@@ -211,7 +211,7 @@ const encodeMedia = (data: string) => JSON.stringify({ file: { name: "kopi.png",
 async function expectMediaStored(
   dev: DevHandle, res: Response, bytes: Buffer, before: Awaited<ReturnType<typeof mediaRows>>,
 ) {
-  expect(res.status).toBe(200);
+  expect(res.status).toBe(201);
   const { mediaId, mime } = await res.json() as { mediaId: string; mime: string };
   expect(mediaId).toEqual(expect.any(String));
   expect(mediaId).not.toBe("");
@@ -262,7 +262,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
         method: "POST", headers: jsonHeaders, body,
       });
       const inquiry = await postInquiry(JSON.stringify(inquiryInput));
-      expect(inquiry.status).toBe(200);
+      expect(inquiry.status).toBe(201);
       expect(await inquiry.json()).toEqual({ ok: true });
       const inquiries = await inquiryRows(dev);
       expect(inquiries).toEqual([{
@@ -274,7 +274,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       const honeypot = await postInquiry(JSON.stringify({
         name: "Bot", contact: "bot", message: "spam", website: "https://spam.example",
       }));
-      expect(honeypot.status).toBe(200);
+      expect(honeypot.status).toBe(201);
       expect(await honeypot.json()).toEqual({ ok: true });
       expect(await inquiryRows(dev)).toEqual(inquiries);
       await expectProblem(await postInquiry("{not json"), 400, "invalid_json");
@@ -336,7 +336,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       expect(firstBody.length).toBeLessThanOrEqual(MEDIA_WIRE_LIMIT);
       const first = await expectMediaStored(dev, await postMedia(firstBody), png200k, beforeMedia);
       const reupload = await postMedia(firstBody);
-      expect(reupload.status).toBe(200);
+      expect(reupload.status).toBe(201);
       expect(await reupload.json()).toEqual({ mediaId: first.mediaId, mime: "image/png" });
       expectMediaRowsUnchanged(await mediaRows(dev), first.rows);
       // Same metadata and size, different pixels: only byte-identical files dedupe.
@@ -349,7 +349,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       expect(oversized).toHaveLength(limitBody.length);
       expect(oversized.length).toBeLessThanOrEqual(MEDIA_WIRE_LIMIT);
       const { rows: storedMedia } = await expectMediaStored(dev, await postMedia(limitBody), atLimit, second.rows);
-      await expectProblem(await postMedia(oversized), 422, "validation_failed", "EC_VAL_FILE_SIZE");
+      await expectProblem(await postMedia(oversized), 413, "payload_too_large", "EC_VAL_FILE_TOO_LARGE");
       expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
       // Only the wire form exceeds the body cap; the PNG itself is valid.
       // Use an unseen PNG so a write is not hidden by dedupe.
@@ -357,7 +357,7 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       await expectProblem(await postMedia(fatWire), 413, "body_too_large");
       expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
       const corrupt = encodeMedia(Buffer.from("not an image at all").toString("base64"));
-      await expectProblem(await postMedia(corrupt), 422, "validation_failed", "EC_VAL_FILE_MAGIC");
+      await expectProblem(await postMedia(corrupt), 415, "unsupported_media_type", "EC_VAL_FILE_MAGIC");
       expectMediaRowsUnchanged(await mediaRows(dev), storedMedia);
       await expectProblem(await postMedia(encodeMedia("!!!not-base64!!!")),
         422, "validation_failed", "EC_VAL_FORMAT");
@@ -410,8 +410,8 @@ describe("template-umkm six routes over Miniflare HTTP + D1 (local only)", () =>
       const catalogPath = "/api/products/bulk-0";
       expect((await dev.fetch(catalogPath)).status).toBe(200);
       const deleted = await remove(deletePath, ownerHeaders);
-      expect(deleted.status).toBe(200);
-      expect(await deleted.json()).toEqual({ ok: true });
+      expect(deleted.status).toBe(204);
+      expect(await deleted.text()).toBe("");
       const remaining = afterOtherUpdate.filter((row) => row.id !== "bulk-0");
       expect(await productRows(dev)).toEqual(remaining);
       await expectProblem(await dev.fetch(catalogPath), 404, "product_not_found");

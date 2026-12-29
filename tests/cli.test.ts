@@ -483,6 +483,63 @@ export { getThing };
     await expect(ok.json()).resolves.toEqual({ ok: true });
   }, 60_000);
 
+  it("propagates nested star-export ambiguity and rejects named imports", async () => {
+    await expect(bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": 'import { label } from "./outer.js"; export const value = label;',
+        "src/outer.ts": 'export * from "./inner.js"; export * from "./left.js";',
+        "src/inner.ts": 'export * from "./left.js"; export * from "./right.js";',
+        "src/left.ts": 'export const label = "left";',
+        "src/right.ts": 'export const label = "right";',
+      },
+    }, {
+      code: 'import { value } from "../src/app.js"; export default value;',
+      validators: "export function validateInput() { return true; }",
+    })).rejects.toThrow(/ambiguous in .*outer/);
+  });
+
+  it("contract star exports do not duplicate explicit local exports", async () => {
+    const bundle = await bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": 'export * from "@edgecap/contract"; export { fail } from "./local.js";',
+        "src/local.ts": "export function fail() { return 'local'; }",
+      },
+    }, {
+      code: "export default true;",
+      validators: "export function validateInput() { return true; }",
+    });
+    expect(bundle).toContain("__contractFail");
+    expect(bundle).not.toMatch(/duplicate export/);
+  });
+
+  it("emits re-exported __proto__ as an own property", async () => {
+    const bundle = await bundleWorker({
+      dir: "/tmp/edgecap-app", entry: "src/app.ts",
+      files: {
+        "src/app.ts": 'import { __proto__ } from "./barrel.js"; export const value = __proto__;',
+        "src/barrel.ts": 'export * from "./value.js";',
+        "src/value.ts": 'export const __proto__ = "declared-string";',
+      },
+    }, {
+      code: 'import { value } from "../src/app.js"; export default { fetch: async () => Response.json({ value }) };',
+      validators: "export function validateInput() { return true; }",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "edgecap-bundle-proto-"));
+    try {
+      const path = join(dir, "bundle.mjs");
+      await writeFile(path, bundle);
+      const worker = (await import(pathToFileURL(path).href)).default as {
+        fetch: (req: Request, env: object) => Promise<Response>;
+      };
+      await expect((await worker.fetch(new Request("http://local/"), {})).json())
+        .resolves.toEqual({ value: "declared-string" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("bundle inlines single-quoted side-effect imports", async () => {
     const bundle = await bundleWorker(
       {

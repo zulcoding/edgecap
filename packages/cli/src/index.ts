@@ -570,13 +570,16 @@ interface InlinedModule {
   exportNames: string[];
   /** Exported name -> defining binding identity, for star ambiguity. */
   exportOrigins: Map<string, string>;
+  /** Names omitted by ESM star ambiguity, retained for parent barrels. */
+  ambiguousExportNames: Set<string>;
 }
 
 const IDENT_RE = /^[A-Za-z_$][\w$]*$/;
 const memberExpr = (ns: string, name: string): string =>
   IDENT_RE.test(name) ? `${ns}.${name}` : `${ns}[${JSON.stringify(name)}]`;
 const keyExpr = (name: string): string =>
-  IDENT_RE.test(name) ? name : JSON.stringify(name);
+  name === "__proto__" ? `[${JSON.stringify(name)}]` :
+    IDENT_RE.test(name) ? name : JSON.stringify(name);
 
 /** Inline one app module + relative deps as namespace IIFE. Fail closed
  *  on anything except relative src modules and contract {sql, fail}.
@@ -622,6 +625,7 @@ async function inlineModule(
   };
   const explicitReturns: { exported: string; expr: string; origin: string }[] = [];
   const starDeps: { depRel: string; dep: InlinedModule }[] = [];
+  let contractStar = false;
   const addLocal = (local: string, origin: string): void => {
     if (localOrigins.has(local))
       throw new CliError(`cannot bundle: duplicate import binding "${local}" in ${relPath}`);
@@ -659,6 +663,8 @@ async function inlineModule(
       const { depRel, dep } = await inlineDep(imp.specifier);
       const depNs = dep.ownNamespace;
       for (const b of imp.bindings) {
+        if (dep.ambiguousExportNames.has(b.imported))
+          throw new CliError(`cannot bundle: "${b.imported}" is ambiguous in ${depRel} (imported from ${relPath})`);
         if (!dep.exportNames.includes(b.imported))
           throw new CliError(
             `cannot bundle: "${b.imported}" is not exported by ${depRel} (imported from ${relPath})`,
@@ -690,12 +696,7 @@ async function inlineModule(
     const re = depStmt.spec;
     if (re.specifier === "@edgecap/contract") {
       if (re.star) {
-        for (const name of ["sql", "fail"])
-          explicitReturns.push({
-            exported: name,
-            expr: name === "sql" ? "__contractSql" : "__contractFail",
-            origin: `@edgecap/contract:${name}`,
-          });
+        contractStar = true;
       } else if (re.namespaceExport !== undefined) {
         explicitReturns.push({
           exported: re.namespaceExport,
@@ -728,6 +729,8 @@ async function inlineModule(
       });
     } else {
       for (const b of re.bindings) {
+        if (dep.ambiguousExportNames.has(b.imported))
+          throw new CliError(`cannot bundle: "${b.imported}" is ambiguous in ${depRel} (re-exported from ${relPath})`);
         if (!dep.exportNames.includes(b.imported))
           throw new CliError(
             `cannot bundle: "${b.imported}" is not exported by ${depRel} (re-exported from ${relPath})`,
@@ -789,6 +792,15 @@ async function inlineModule(
       expr: defaultExpr ?? "__default",
       origin: defaultOrigin,
     });
+  if (contractStar) {
+    for (const name of ["sql", "fail"])
+      if (!explicitReturns.some((e) => e.exported === name))
+        explicitReturns.push({
+          exported: name,
+          expr: name === "sql" ? "__contractSql" : "__contractFail",
+          origin: `@edgecap/contract:${name}`,
+        });
+  }
   {
     const seenExports = new Set<string>();
     for (const e of explicitReturns) {
@@ -804,7 +816,11 @@ async function inlineModule(
   // matching ESM) instead of silently taking the last star.
   const explicitNames = new Set(explicitReturns.map((e) => e.exported));
   const starCandidates = new Map<string, { expr: string; origin: string }[]>();
+  const inheritedAmbiguities = new Set<string>();
   for (const { depRel, dep } of starDeps) {
+    for (const name of dep.ambiguousExportNames) {
+      if (!explicitNames.has(name)) inheritedAmbiguities.add(name);
+    }
     for (const name of dep.exportNames) {
       if (name === "default" || explicitNames.has(name)) continue;
       const origin = dep.exportOrigins.get(name) ?? `${depRel}:${name}`;
@@ -814,6 +830,8 @@ async function inlineModule(
       starCandidates.set(name, list);
     }
   }
+  for (const [name, list] of starCandidates)
+    if (list.length > 1) inheritedAmbiguities.add(name);
   const returns = [
     ...explicitReturns.map((e) => `${keyExpr(e.exported)}: ${e.expr}`),
     ...[...starCandidates.entries()]
@@ -832,6 +850,7 @@ async function inlineModule(
     code,
     exportNames: [...exportOrigins.keys()],
     exportOrigins,
+    ambiguousExportNames: inheritedAmbiguities,
   };
   seen.set(relPath, inlined);
   return inlined;
